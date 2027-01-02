@@ -3865,12 +3865,13 @@ func cli_entity_error(path: str, driver: bool) uses /io/stderr:wo {
 func cli_ent_is_regular_non_symlink(path: str, must_exist: bool) -> bool uses /fs:ro {
     var link_probe: [16]u8
     let lr = fs.readlink(path, link_probe[..])
-    // 22 = EINVAL (not a symlink), 2 = ENOENT (missing), 38 = ENOSYS (Windows).
+    // 22 = EINVAL (confirmed not a symlink), 2 = ENOENT (missing).
+    // Fail closed on ENOSYS (38) or any other error where symlink inspection is unavailable.
     if must_exist {
-        if lr.err != 22 && lr.err != 38 {
+        if lr.err != 22 {
             return false
         }
-    } else if lr.err != 22 && lr.err != 2 && lr.err != 38 {
+    } else if lr.err != 22 && lr.err != 2 {
         return false
     }
     let st = fs.mode(path)
@@ -3881,6 +3882,75 @@ func cli_ent_is_regular_non_symlink(path: str, must_exist: bool) -> bool uses /f
         return false
     }
     return st.err == 2
+}
+
+// Resolve an existing path via /proc/self/fd/<fd> readlink.
+// Returns 0 on success, 1 on ENOENT, -1 on any other error (fail-closed).
+func cli_ent_resolve_fd(fd: i32, buf: []mut u8, out_len: &mut usize) -> i32 uses /fs:ro {
+    var pbuf: [64]u8
+    var ppos: usize
+    if !cli_ent_append_str(pbuf[..], &mut ppos, "/proc/self/fd/") || !cli_ent_append_dec(pbuf[..], &mut ppos, fd as usize) {
+        return -1
+    }
+    let r = fs.readlink(pbuf[0..ppos].as_str(), buf)
+    if r.err != 0 || r.val == 0 || r.val >= buf.len {
+        return -1
+    }
+    let resolved = buf[0..r.val].as_str()
+    if resolved.ends_with(" (deleted)") {
+        return -1
+    }
+    * out_len = r.val
+    return 0
+}
+
+func cli_ent_resolve_path(path: str, buf: []mut u8, out_len: &mut usize) -> i32 uses /fs:ro {
+    let opened = fs.open_ro(path)
+    if opened.err != 0 {
+        if opened.err == 2 {
+            return 1
+        }
+        return -1
+    }
+    defer fs.close(opened.val)
+    return cli_ent_resolve_fd(opened.val, buf, out_len)
+}
+
+func cli_ent_same_canonical(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func cli_ent_basename(path: str) -> str {
+    var i = path.len
+    while i > 0 {
+        i -= 1
+        if path[i] == ASCII_SLASH || (os.windows() && path[i] == ASCII_BSLASH) {
+            return str.slice(path, i + 1, path.len)
+        }
+    }
+    return path
+}
+
+func cli_ent_parent_dir(path: str) -> str {
+    var i = path.len
+    while i > 0 {
+        i -= 1
+        if path[i] == ASCII_SLASH || (os.windows() && path[i] == ASCII_BSLASH) {
+            if i == 0 {
+                return "/"
+            }
+            return str.slice(path, 0, i)
+        }
+    }
+    return "."
 }
 
 func cli_ent_split_dir_base(path: str, dir_buf: []mut u8, dir_len: &mut usize, base_start: &mut usize) -> bool {
@@ -4015,6 +4085,15 @@ func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool) -> bool u
     if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
         return false
     }
+    var orig_canon: [4096]u8
+    var orig_canon_len: usize
+    let orig_res = cli_ent_resolve_path(out_path, orig_canon[..], &mut orig_canon_len)
+    if must_exist && orig_res != 0 {
+        return false
+    }
+    if !must_exist && orig_res == -1 {
+        return false
+    }
     var mode: usize = 420
     let old_mode = fs.mode(out_path)
     if old_mode.err == 0 {
@@ -4059,32 +4138,66 @@ func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool) -> bool u
         return false
     }
     let tmp_path = tmp_buf[0..tmp_len].as_str()
+    let tmp_base = cli_ent_basename(tmp_path)
+    if !cli_ent_write_atomic_inner(fd, tmp_path, tmp_base, out_path, data, must_exist, old_mode.err == 0, mode, orig_res == 0, orig_canon[0..orig_canon_len]) {
+        return false
+    }
+    let _ds = fs.sync_dir(cli_ent_parent_dir(out_path))
+    return true
+}
+
+func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path: str, data: []u8, must_exist: bool, has_old_mode: bool, mode: usize, has_orig_canon: bool, orig_canon: []u8) -> bool uses /fs:rw {
+    defer fs.close(fd)
     var written: usize
     while written < data.len {
         let wr = fs.write_fd(fd, data[written..data.len])
         if wr.err != 0 || wr.val == 0 {
-            fs.close(fd)
             let _rm = fs.unlink_checked(tmp_path)
             return false
         }
         written += wr.val
     }
-    let synced = fs.fsync(fd)
-    fs.close(fd)
-    if synced.err != 0 {
+    // Keep fd open through chmod + fsync + identity verification before rename
+    // so the inode cannot be replaced or recycled under the temp pathname.
+    var tmp_canon: [4096]u8
+    var tmp_canon_len: usize
+    if cli_ent_resolve_fd(fd, tmp_canon[..], &mut tmp_canon_len) != 0 || cli_ent_basename(tmp_canon[0..tmp_canon_len].as_str()) != tmp_base {
         let _rm = fs.unlink_checked(tmp_path)
         return false
     }
-    if old_mode.err == 0 {
+    if !cli_ent_is_regular_non_symlink(tmp_path, true) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
+    if has_old_mode {
         let ch = fs.chmod(tmp_path, mode)
-        if ch.err != 0 && ch.err != 38 {
+        if ch.err != 0 {
             let _rm = fs.unlink_checked(tmp_path)
             return false
         }
     }
+    let synced = fs.fsync(fd)
+    if synced.err != 0 {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
+    var tmp_canon2: [4096]u8
+    var tmp_canon2_len: usize
+    if cli_ent_resolve_fd(fd, tmp_canon2[..], &mut tmp_canon2_len) != 0 || !cli_ent_same_canonical(tmp_canon[0..tmp_canon_len], tmp_canon2[0..tmp_canon2_len]) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
     if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
         let _rm = fs.unlink_checked(tmp_path)
         return false
+    }
+    if has_orig_canon {
+        var cur_canon: [4096]u8
+        var cur_canon_len: usize
+        if cli_ent_resolve_path(out_path, cur_canon[..], &mut cur_canon_len) != 0 || !cli_ent_same_canonical(orig_canon, cur_canon[0..cur_canon_len]) {
+            let _rm = fs.unlink_checked(tmp_path)
+            return false
+        }
     }
     let renamed = fs.rename(tmp_path, out_path)
     if renamed.err != 0 {
@@ -4219,9 +4332,40 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
         eprintln("{}: stdin (-) can only be used for one input", cli_program())
         return 2
     }
-    if out_path != "" && (out_path == file_path || (src_path != "" && out_path == src_path)) {
-        eprintln("{}: -o path must differ from input files (use -i for in-place edits)", cli_program())
-        return 2
+    if out_path != "" {
+        if out_path == file_path || (src_path != "" && out_path == src_path) {
+            eprintln("{}: -o path must differ from input files (use -i for in-place edits)", cli_program())
+            return 2
+        }
+        if !cli_ent_is_regular_non_symlink(out_path, false) {
+            eprintln("{}: {}: cannot write file atomically (target may be a symlink or non-regular file)", cli_program(), out_path)
+            return 1
+        }
+        var out_canon: [4096]u8
+        var out_canon_len: usize
+        let out_res = cli_ent_resolve_path(out_path, out_canon[..], &mut out_canon_len)
+        if out_res == -1 {
+            eprintln("{}: {}: cannot inspect output path", cli_program(), out_path)
+            return 1
+        }
+        if out_res == 0 {
+            if file_path != "-" {
+                var in_canon: [4096]u8
+                var in_canon_len: usize
+                if cli_ent_resolve_path(file_path, in_canon[..], &mut in_canon_len) == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], in_canon[0..in_canon_len]) {
+                    eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
+                    return 2
+                }
+            }
+            if src_path != "" && src_path != "-" {
+                var sec_canon: [4096]u8
+                var sec_canon_len: usize
+                if cli_ent_resolve_path(src_path, sec_canon[..], &mut sec_canon_len) == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], sec_canon[0..sec_canon_len]) {
+                    eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
+                    return 2
+                }
+            }
+        }
     }
     // Load grammar before touching any lockfile.
     arena grammar(524288) {
@@ -4290,7 +4434,13 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
                     eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
                     return 1
                 }
-                lock_len = cli_ent_lock_path(file_path, lock_buf[..])
+                var canon_buf: [4096]u8
+                var canon_len: usize
+                if cli_ent_resolve_path(file_path, canon_buf[..], &mut canon_len) != 0 {
+                    eprintln("{}: {}: cannot resolve target path for in-place lock", cli_program(), file_path)
+                    return 1
+                }
+                lock_len = cli_ent_lock_path(canon_buf[0..canon_len].as_str(), lock_buf[..])
                 if lock_len == 0 {
                     eprintln("{}: {}: path too long for in-place lock", cli_program(), file_path)
                     return 1
