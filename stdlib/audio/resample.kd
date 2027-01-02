@@ -1,0 +1,706 @@
+// std.audio — Zero-allocation cascaded half-band + Kaiser-windowed sinc
+// polyphase sample-rate resampler, ITU-R BS.775 channel remixer, and
+// PCM16/F32 sample converters. Ported from alecharmon/smear (MIT).
+pkg std.audio
+
+import std.math as sm
+
+const (
+    ResamplePi: f64 = 3.14159265358979323846
+    ResampleTau: f64 = 6.28318530717958647692
+    ResampleInvSqrt2: f64 = 0.7071067811865476
+    ResampleMaxTaps: usize = 384
+    ResampleMaxExactUp: u64 = 512
+    ResampleSpare: f64 = 1.2
+    ResampleMaxStages: usize = 8
+    ResampleStageBufCap: usize = 4096
+    ResampleChunkOut: usize = 8
+)
+
+// BS.775 loudspeaker bitmask flags (WAVE_FORMAT_EXTENSIBLE order).
+const (
+    ChFL: u32 = 0x0001
+    ChFR: u32 = 0x0002
+    ChFC: u32 = 0x0004
+    ChLFE: u32 = 0x0008
+    ChBL: u32 = 0x0010
+    ChBR: u32 = 0x0020
+    ChFLC: u32 = 0x0040
+    ChFRC: u32 = 0x0080
+    ChBC: u32 = 0x0100
+    ChSL: u32 = 0x0200
+    ChSR: u32 = 0x0400
+)
+
+func resampleGcd(a: u64, b: u64) -> u64 {
+    var x = a
+    var y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    return x
+}
+
+// Modified Bessel function of order 0; h = (x / 2)^2.
+func resampleBesselI0Sq(h: f64) -> f64 {
+    var sum = 1.0
+    var term = 1.0
+    for k in 1..200 {
+        let kf = k as f64
+        term = term * h / (kf * kf)
+        sum += term
+        if term < sum * 1.0e-15 {
+            break
+        }
+    }
+    return sum
+}
+
+func resampleSinc(x: f64) -> f64 {
+    let a = ResamplePi * x
+    if math.abs(a) < 1.0e-9 {
+        return 1.0
+    }
+    return sm.SinF64(a) / a
+}
+
+// Kaiser-derived half-band tap count (one side) for 2x decimation at `ratio`.
+func resampleHalvingTaps(ratio: f64) -> usize {
+    let atten = 118.0
+    let open = ResampleTau * (0.5 - 1.03 / ratio)
+    if open <= 0.05 {
+        return 16
+    }
+    let raw = sm.CeilF64(((atten - 7.95) / (2.285 * open) + 1.0) / 4.0)
+    if raw < 5.0 {
+        return 5
+    }
+    if raw > 16.0 {
+        return 16
+    }
+    return raw as usize
+}
+
+// Build symmetric half-band taps at distances 1, 3, 5, ..., 2*halfLen-1.
+func resampleBuildHalver(halfLen: usize, mut taps: []mut f64) {
+    let atten = 118.0
+    let beta = 0.1102 * (atten - 8.7)
+    let i0Beta = resampleBesselI0Sq(beta * beta * 0.25)
+    let invI0 = if i0Beta > 0.0 {
+        1.0 / i0Beta
+    } else {
+        1.0
+    }
+    var sum = 0.0
+    for j in 0..halfLen {
+        let d = (2 * j + 1) as f64
+        let v = d / ((2 * halfLen) as f64)
+        var w = 0.0
+        if math.abs(v) < 1.0 {
+            w = resampleBesselI0Sq(beta * beta * 0.25 * (1.0 - v * v)) * invI0
+        }
+        let c = resampleSinc(d * 0.5) * w
+        taps[j] = c
+        sum += c
+    }
+    if sum != 0.0 {
+        let scale = 0.25 / sum
+        for j in 0..halfLen {
+            taps[j] *= scale
+        }
+    }
+}
+
+func resampleBuildRow(place: f64, taps: usize, edge: f64, beta: f64, mut row: []mut f64) {
+    let half = ((taps / 2) - 1) as f64
+    let i0Beta = resampleBesselI0Sq(beta * beta * 0.25)
+    let invI0 = if i0Beta > 0.0 {
+        1.0 / i0Beta
+    } else {
+        1.0
+    }
+    var sum = 0.0
+    for k in 0..taps {
+        let d = (k as f64) - half - place
+        let v = d / half
+        var w = 0.0
+        if math.abs(v) < 1.0 {
+            w = resampleBesselI0Sq(beta * beta * 0.25 * (1.0 - v * v)) * invI0
+        }
+        let c = resampleSinc(d * edge) * w
+        row[k] = c
+        sum += c
+    }
+    if sum != 0.0 {
+        let invSum = 1.0 / sum
+        for k in 0..taps {
+            row[k] *= invSum
+        }
+    }
+}
+
+func resampleFilterParams(ratio: f64) -> (usize, f64, f64) {
+    let beta = 10.5
+    if ratio > 1.0 {
+        var halfTaps = sm.RoundF64(24.0 * ratio) as usize
+        if halfTaps < 24 {
+            halfTaps = 24
+        }
+        if halfTaps > (ResampleMaxTaps / 2) {
+            halfTaps = ResampleMaxTaps / 2
+        }
+        let edge = 0.96 / ratio
+        return (halfTaps * 2, edge, beta)
+    }
+    return (48, 0.97, beta)
+}
+
+// ResampledFrames returns the exact output frame count ceil(inFrames * toRate / fromRate).
+// Fails with AudioErr.Overflow if the result does not fit in the target usize.
+func ResampledFrames(inFrames: usize, fromRate: u32, toRate: u32) -> usize ! AudioErr {
+    guard fromRate >= WavMinSampleRate && fromRate <= WavMaxSampleRate else {
+        fail AudioErr.InvalidSampleRate
+    }
+    guard toRate >= WavMinSampleRate && toRate <= WavMaxSampleRate else {
+        fail AudioErr.InvalidSampleRate
+    }
+    if inFrames == 0 {
+        return 0
+    }
+    if fromRate == toRate {
+        return inFrames
+    }
+    let g = resampleGcd(fromRate as u64, toRate as u64)
+    let up = (toRate as u64) / g
+    let down = (fromRate as u64) / g
+    let maxU = wavMaxUsize()
+    let f = inFrames as u64
+    let pad = down - 1
+    let q = f / down
+    let r = f % down
+    // Exact ceil(f * up / down) = q * up + ceil(r * up / down) without overflowing u32 usize intermediates.
+    let maxU64: u64 = 0xffffffffffffffffu64
+    guard r <= (maxU64 - pad) / up else {
+        fail AudioErr.Overflow
+    }
+    let remOut = (r * up + pad) / down
+    guard q <= maxU / up else {
+        fail AudioErr.Overflow
+    }
+    let baseOut = q * up
+    guard baseOut <= maxU - remOut else {
+        fail AudioErr.Overflow
+    }
+    return (baseOut + remOut) as usize
+}
+
+func resamplePlanHalvings(fromRate: u32, toRate: u32, mut halvings: []mut usize) -> (usize, f64) {
+    var count: usize
+    var ratio = (fromRate as f64) / (toRate as f64)
+    while ratio >= 2.0 * ResampleSpare && count < ResampleMaxStages {
+        halvings[count] = resampleHalvingTaps(ratio)
+        count += 1
+        ratio *= 0.5
+    }
+    return (count, ratio)
+}
+
+func resampleCopyIntoStageF32(src: []f32, ch: usize, channel: usize, inFrames: usize, inLo: i64, inLen: usize, mut dst: []mut f32) {
+    let inFramesI = inFrames as i64
+    for i in 0..inLen {
+        let idx = inLo + (i as i64)
+        if idx >= 0 && idx < inFramesI {
+            dst[i] = src[(idx as usize) * ch + channel]
+        } else {
+            dst[i] = 0.0f32
+        }
+    }
+}
+
+func resampleCopyIntoStageI16(src: []i16, ch: usize, channel: usize, inFrames: usize, inLo: i64, inLen: usize, mut dst: []mut f32) {
+    let inFramesI = inFrames as i64
+    for i in 0..inLen {
+        let idx = inLo + (i as i64)
+        if idx >= 0 && idx < inFramesI {
+            dst[i] = (src[(idx as usize) * ch + channel] as f32) / 32768.0f32
+        } else {
+            dst[i] = 0.0f32
+        }
+    }
+}
+
+// Run one zero-phase 2x half-band decimation stage from bufIn to bufOut.
+func resampleRunHalver(halfLen: usize, taps: []f64, bufIn: []f32, outCount: usize, mut bufOut: []mut f32) {
+    let centerBase = 2 * halfLen - 1
+    for k in 0..outCount {
+        let c = 2 * k + centerBase
+        var acc = (bufIn[c] as f64) * 0.5
+        for j in 0..halfLen {
+            let d = 2 * j + 1
+            acc += ((bufIn[c - d] as f64) + (bufIn[c + d] as f64)) * taps[j]
+        }
+        bufOut[k] = acc as f32
+    }
+}
+
+// Cascaded zero-alloc 2x half-band decimation + final Kaiser-sinc stage.
+// Processes one channel at a time in small output chunks so stack usage stays bounded.
+func resampleStagedChannel(srcF32: []f32, srcI16: []i16, isI16: bool, ch: usize, channel: usize, inFrames: usize, outFrames: usize, up: u64, down: u64, halvings: []usize, numHalvings: usize, taps: usize, edge: f64, beta: f64, mut dstF32: []mut f32, mut dstI16: []mut i16) -> void ! AudioErr {
+    var halfTapsBuf: [128]f64
+    for s in 0..numHalvings {
+        resampleBuildHalver(halvings[s], halfTapsBuf[s * 16..(s + 1) * 16])
+    }
+    var bufA: [ResampleStageBufCap]f32
+    var bufB: [ResampleStageBufCap]f32
+    var row: [ResampleMaxTaps]f64
+    var stageLo: [ResampleMaxStages + 1]i64
+    var stageHi: [ResampleMaxStages + 1]i64
+    let halfMinus1 = ((taps / 2) - 1) as i64
+    let halfPlus1 = ((taps / 2) + 1) as i64
+    var outStart: usize
+    while outStart < outFrames {
+        let outCount = math.min(ResampleChunkOut, outFrames - outStart)
+        let lastOut = (outStart + outCount - 1) as u64
+        var lo = (((outStart as u64) * down) / up) as i64 - halfMinus1
+        var hi = ((lastOut * down) / up) as i64 + halfPlus1
+        stageLo[numHalvings] = lo
+        stageHi[numHalvings] = hi
+        var rev = numHalvings
+        while rev > 0 {
+            rev -= 1
+            let h = halvings[rev] as i64
+            lo = 2 * lo - (2 * h - 1)
+            hi = 2 * hi + 2 * h - 2
+            stageLo[rev] = lo
+            stageHi[rev] = hi
+        }
+        let inLen = (stageHi[0] - stageLo[0]) as usize
+        guard inLen <= ResampleStageBufCap else {
+            fail AudioErr.Overflow
+        }
+        if isI16 {
+            resampleCopyIntoStageI16(srcI16, ch, channel, inFrames, stageLo[0], inLen, bufA[..])
+        } else {
+            resampleCopyIntoStageF32(srcF32, ch, channel, inFrames, stageLo[0], inLen, bufA[..])
+        }
+        var useA = true
+        for s in 0..numHalvings {
+            let nextLen = (stageHi[s + 1] - stageLo[s + 1]) as usize
+            guard nextLen <= ResampleStageBufCap else {
+                fail AudioErr.Overflow
+            }
+            let tapsSlice = halfTapsBuf[s * 16..(s + 1) * 16]
+            if useA {
+                resampleRunHalver(halvings[s], tapsSlice, bufA[..], nextLen, bufB[..])
+            } else {
+                resampleRunHalver(halvings[s], tapsSlice, bufB[..], nextLen, bufA[..])
+            }
+            useA = !useA
+        }
+        let baseLo = stageLo[numHalvings]
+        for j in 0..outCount {
+            let outIdx = outStart + j
+            let num = (outIdx as u64) * down
+            let center = (num / up) as i64
+            let place = ((num % up) as f64) / (up as f64)
+            resampleBuildRow(place, taps, edge, beta, row[..])
+            let base = (center - halfMinus1 - baseLo) as usize
+            var acc = 0.0
+            if useA {
+                for k in 0..taps {
+                    acc += (bufA[base + k] as f64) * row[k]
+                }
+            } else {
+                for k in 0..taps {
+                    acc += (bufB[base + k] as f64) * row[k]
+                }
+            }
+            if isI16 {
+                dstI16[outIdx * ch + channel] = wavF32ToI16(acc as f32)
+            } else {
+                dstF32[outIdx * ch + channel] = acc as f32
+            }
+        }
+        outStart += outCount
+    }
+}
+
+// ResampleF32 resamples interleaved float32 audio using cascaded 2x half-band
+// decimation (for ratios >= 2.4x) followed by a zero-allocation Kaiser-windowed
+// sinc polyphase filter. Returns total samples written to dst.
+func ResampleF32(src: []f32, channels: u16, fromRate: u32, toRate: u32, mut dst: []mut f32) -> usize ! AudioErr {
+    wavValidateChannelsAndRate(channels, fromRate)?
+    wavValidateChannelsAndRate(channels, toRate)?
+    let ch = channels as usize
+    guard (src.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    let inFrames = src.len / ch
+    let outFrames = ResampledFrames(inFrames, fromRate, toRate)?
+    let outSamples = wavCheckedMulUsize(outFrames, ch)?
+    guard dst.len >= outSamples else {
+        fail AudioErr.BufferTooSmall
+    }
+    if inFrames == 0 {
+        return 0
+    }
+    if fromRate == toRate {
+        for i in 0..outSamples {
+            dst[i] = src[i]
+        }
+        return outSamples
+    }
+    var halvings: [ResampleMaxStages]usize
+    let (numHalvings, remRatio) = resamplePlanHalvings(fromRate, toRate, halvings[..])
+    let twos: u64 = (toRate as u64) << (numHalvings as u32)
+    let g = resampleGcd(fromRate as u64, twos)
+    let up = twos / g
+    let down = (fromRate as u64) / g
+    let (taps, edge, beta) = resampleFilterParams(remRatio)
+    if numHalvings > 0 {
+        var emptyI16Src: [0]i16
+        var emptyI16Dst: [0]i16
+        for c in 0..ch {
+            resampleStagedChannel(src, emptyI16Src[..], false, ch, c, inFrames, outFrames, up, down, halvings[..], numHalvings, taps, edge, beta, dst, emptyI16Dst[..])?
+        }
+        return outSamples
+    }
+    let halfMinus1 = ((taps / 2) - 1) as i64
+    let inFramesI = inFrames as i64
+    var row: [ResampleMaxTaps]f64
+    if up <= ResampleMaxExactUp {
+        let upSz = up as usize
+        for p in 0..upSz {
+            if p >= outFrames {
+                break
+            }
+            let pU = p as u64
+            let place = (((pU * down) % up) as f64) / (up as f64)
+            resampleBuildRow(place, taps, edge, beta, row[..])
+            var outIdx = p
+            while outIdx < outFrames {
+                let center = (((outIdx as u64) * down) / up) as i64
+                let base = center - halfMinus1
+                for c in 0..ch {
+                    var acc = 0.0
+                    for k in 0..taps {
+                        let idx = base + (k as i64)
+                        if idx >= 0 && idx < inFramesI {
+                            acc += (src[(idx as usize) * ch + c] as f64) * row[k]
+                        }
+                    }
+                    dst[outIdx * ch + c] = acc as f32
+                }
+                outIdx += upSz
+            }
+        }
+    } else {
+        for outIdx in 0..outFrames {
+            let num = (outIdx as u64) * down
+            let center = (num / up) as i64
+            let place = ((num % up) as f64) / (up as f64)
+            resampleBuildRow(place, taps, edge, beta, row[..])
+            let base = center - halfMinus1
+            for c in 0..ch {
+                var acc = 0.0
+                for k in 0..taps {
+                    let idx = base + (k as i64)
+                    if idx >= 0 && idx < inFramesI {
+                        acc += (src[(idx as usize) * ch + c] as f64) * row[k]
+                    }
+                }
+                dst[outIdx * ch + c] = acc as f32
+            }
+        }
+    }
+    return outSamples
+}
+
+// ResamplePcm16 resamples interleaved PCM16 audio directly into dst without
+// allocating an intermediate buffer. Returns total samples written to dst.
+func ResamplePcm16(src: []i16, channels: u16, fromRate: u32, toRate: u32, mut dst: []mut i16) -> usize ! AudioErr {
+    wavValidateChannelsAndRate(channels, fromRate)?
+    wavValidateChannelsAndRate(channels, toRate)?
+    let ch = channels as usize
+    guard (src.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    let inFrames = src.len / ch
+    let outFrames = ResampledFrames(inFrames, fromRate, toRate)?
+    let outSamples = wavCheckedMulUsize(outFrames, ch)?
+    guard dst.len >= outSamples else {
+        fail AudioErr.BufferTooSmall
+    }
+    if inFrames == 0 {
+        return 0
+    }
+    if fromRate == toRate {
+        for i in 0..outSamples {
+            dst[i] = src[i]
+        }
+        return outSamples
+    }
+    var halvings: [ResampleMaxStages]usize
+    let (numHalvings, remRatio) = resamplePlanHalvings(fromRate, toRate, halvings[..])
+    let twos: u64 = (toRate as u64) << (numHalvings as u32)
+    let g = resampleGcd(fromRate as u64, twos)
+    let up = twos / g
+    let down = (fromRate as u64) / g
+    let (taps, edge, beta) = resampleFilterParams(remRatio)
+    if numHalvings > 0 {
+        var emptyF32Src: [0]f32
+        var emptyF32Dst: [0]f32
+        for c in 0..ch {
+            resampleStagedChannel(emptyF32Src[..], src, true, ch, c, inFrames, outFrames, up, down, halvings[..], numHalvings, taps, edge, beta, emptyF32Dst[..], dst)?
+        }
+        return outSamples
+    }
+    let halfMinus1 = ((taps / 2) - 1) as i64
+    let inFramesI = inFrames as i64
+    var row: [ResampleMaxTaps]f64
+    if up <= ResampleMaxExactUp {
+        let upSz = up as usize
+        for p in 0..upSz {
+            if p >= outFrames {
+                break
+            }
+            let pU = p as u64
+            let place = (((pU * down) % up) as f64) / (up as f64)
+            resampleBuildRow(place, taps, edge, beta, row[..])
+            var outIdx = p
+            while outIdx < outFrames {
+                let center = (((outIdx as u64) * down) / up) as i64
+                let base = center - halfMinus1
+                for c in 0..ch {
+                    var acc = 0.0
+                    for k in 0..taps {
+                        let idx = base + (k as i64)
+                        if idx >= 0 && idx < inFramesI {
+                            acc += ((src[(idx as usize) * ch + c] as f64) / 32768.0) * row[k]
+                        }
+                    }
+                    dst[outIdx * ch + c] = wavF32ToI16(acc as f32)
+                }
+                outIdx += upSz
+            }
+        }
+    } else {
+        for outIdx in 0..outFrames {
+            let num = (outIdx as u64) * down
+            let center = (num / up) as i64
+            let place = ((num % up) as f64) / (up as f64)
+            resampleBuildRow(place, taps, edge, beta, row[..])
+            let base = center - halfMinus1
+            for c in 0..ch {
+                var acc = 0.0
+                for k in 0..taps {
+                    let idx = base + (k as i64)
+                    if idx >= 0 && idx < inFramesI {
+                        acc += ((src[(idx as usize) * ch + c] as f64) / 32768.0) * row[k]
+                    }
+                }
+                dst[outIdx * ch + c] = wavF32ToI16(acc as f32)
+            }
+        }
+    }
+    return outSamples
+}
+
+// Pcm16ToF32 converts interleaved signed 16-bit samples to normalized float32.
+func Pcm16ToF32(src: []i16, mut dst: []mut f32) -> usize ! AudioErr {
+    guard dst.len >= src.len else {
+        fail AudioErr.BufferTooSmall
+    }
+    for i in 0..src.len {
+        dst[i] = (src[i] as f32) / 32768.0f32
+    }
+    return src.len
+}
+
+// F32ToPcm16 converts normalized float32 samples to clamped signed 16-bit PCM.
+func F32ToPcm16(src: []f32, mut dst: []mut i16) -> usize ! AudioErr {
+    guard dst.len >= src.len else {
+        fail AudioErr.BufferTooSmall
+    }
+    for i in 0..src.len {
+        dst[i] = wavF32ToI16(src[i])
+    }
+    return src.len
+}
+
+func remixAddGain(outMask: []u32, outCh: usize, dstSpeaker: u32, inCh: usize, srcCh: usize, gain: f64, mut matrix: []mut f64) {
+    for o in 0..outCh {
+        if outMask[o] == dstSpeaker {
+            matrix[o * inCh + srcCh] += gain
+        }
+    }
+}
+
+func remixBuildSpeakers(mask: u32, channels: u16, mut speakers: []mut u32) -> u32 {
+    let effMask = if mask != 0 {
+        mask
+    } else {
+        wavDefaultChannelMask(channels)
+    }
+    var count: usize
+    for bit in 0..32 {
+        let flag = 1u32 << (bit as u32)
+        if (effMask & flag) != 0 && count < (channels as usize) {
+            speakers[count] = flag
+            count += 1
+        }
+    }
+    return effMask
+}
+
+// ITU-R BS.775 fold-down/up matrix normalized so no output row sum exceeds 1.0.
+func remixBuildMatrix(srcMaskIn: u32, srcCh: u16, dstMaskIn: u32, dstCh: u16, mut matrix: []mut f64) {
+    let inC = srcCh as usize
+    let outC = dstCh as usize
+    for i in 0..(inC * outC) {
+        matrix[i] = 0.0
+    }
+    if inC == outC && (srcMaskIn == dstMaskIn || (srcMaskIn == 0 && dstMaskIn == 0)) {
+        for c in 0..outC {
+            matrix[c * inC + c] = 1.0
+        }
+        return
+    }
+    var srcSpeakers: [8]u32
+    var dstSpeakers: [8]u32
+    let fromMask = remixBuildSpeakers(srcMaskIn, srcCh, srcSpeakers[..])
+    let toMask = remixBuildSpeakers(dstMaskIn, dstCh, dstSpeakers[..])
+    let hasFront = (toMask & (ChFL | ChFR)) == (ChFL | ChFR)
+    for c in 0..inC {
+        let s = srcSpeakers[c]
+        if (toMask & s) != 0 {
+            remixAddGain(dstSpeakers[..], outC, s, inC, c, 1.0, matrix)
+        } else if s == ChLFE {
+            // BS.775 omits LFE on downmix.
+        } else if s == ChFC && hasFront {
+            remixAddGain(dstSpeakers[..], outC, ChFL, inC, c, ResampleInvSqrt2, matrix)
+            remixAddGain(dstSpeakers[..], outC, ChFR, inC, c, ResampleInvSqrt2, matrix)
+        } else if s == ChFL || s == ChFR {
+            remixAddGain(dstSpeakers[..], outC, ChFC, inC, c, ResampleInvSqrt2, matrix)
+        } else if s == ChFLC || s == ChFRC {
+            if hasFront {
+                let target = if s == ChFLC {
+                    ChFL
+                } else {
+                    ChFR
+                }
+                remixAddGain(dstSpeakers[..], outC, target, inC, c, 1.0, matrix)
+            } else {
+                remixAddGain(dstSpeakers[..], outC, ChFC, inC, c, ResampleInvSqrt2, matrix)
+            }
+        } else if s == ChBC {
+            if (toMask & ChBL) != 0 {
+                remixAddGain(dstSpeakers[..], outC, ChBL, inC, c, ResampleInvSqrt2, matrix)
+                remixAddGain(dstSpeakers[..], outC, ChBR, inC, c, ResampleInvSqrt2, matrix)
+            } else if (toMask & ChSL) != 0 {
+                remixAddGain(dstSpeakers[..], outC, ChSL, inC, c, ResampleInvSqrt2, matrix)
+                remixAddGain(dstSpeakers[..], outC, ChSR, inC, c, ResampleInvSqrt2, matrix)
+            } else if hasFront {
+                remixAddGain(dstSpeakers[..], outC, ChFL, inC, c, 0.5, matrix)
+                remixAddGain(dstSpeakers[..], outC, ChFR, inC, c, 0.5, matrix)
+            } else {
+                remixAddGain(dstSpeakers[..], outC, ChFC, inC, c, 0.5, matrix)
+            }
+        } else if s == ChBL || s == ChBR || s == ChSL || s == ChSR {
+            let isLeft = s == ChBL || s == ChSL
+            let other = if s == ChBL {
+                ChSL
+            } else if s == ChBR {
+                ChSR
+            } else if s == ChSL {
+                ChBL
+            } else {
+                ChBR
+            }
+            if (toMask & other) != 0 {
+                let gain = if (fromMask & other) != 0 {
+                    ResampleInvSqrt2
+                } else {
+                    1.0
+                }
+                remixAddGain(dstSpeakers[..], outC, other, inC, c, gain, matrix)
+            } else if (toMask & ChBC) != 0 {
+                remixAddGain(dstSpeakers[..], outC, ChBC, inC, c, ResampleInvSqrt2, matrix)
+            } else if hasFront {
+                let target = if isLeft {
+                    ChFL
+                } else {
+                    ChFR
+                }
+                remixAddGain(dstSpeakers[..], outC, target, inC, c, ResampleInvSqrt2, matrix)
+            } else {
+                remixAddGain(dstSpeakers[..], outC, ChFC, inC, c, 0.5, matrix)
+            }
+        }
+    }
+    var most = 1.0
+    for o in 0..outC {
+        var sum = 0.0
+        for c in 0..inC {
+            sum += matrix[o * inC + c]
+        }
+        if sum > most {
+            most = sum
+        }
+    }
+    if most > 1.0 {
+        let inv = 1.0 / most
+        for i in 0..(inC * outC) {
+            matrix[i] *= inv
+        }
+    }
+}
+
+// RemixChannelsWithMask remixes interleaved float32 audio using explicit
+// WAVE_FORMAT_EXTENSIBLE speaker bitmasks (0 selects default layout for count).
+func RemixChannelsWithMask(src: []f32, srcChannels: u16, srcMask: u32, dstChannels: u16, dstMask: u32, mut dst: []mut f32) -> usize ! AudioErr {
+    guard (srcChannels as u32) >= 1 && (srcChannels as u32) <= WavMaxChannels else {
+        fail AudioErr.InvalidChannels
+    }
+    guard (dstChannels as u32) >= 1 && (dstChannels as u32) <= WavMaxChannels else {
+        fail AudioErr.InvalidChannels
+    }
+    wavValidateChannelMask(srcMask, srcChannels)?
+    wavValidateChannelMask(dstMask, dstChannels)?
+    let inC = srcChannels as usize
+    let outC = dstChannels as usize
+    guard (src.len % inC) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    let frames = src.len / inC
+    let outSamples = wavCheckedMulUsize(frames, outC)?
+    guard dst.len >= outSamples else {
+        fail AudioErr.BufferTooSmall
+    }
+    if frames == 0 {
+        return 0
+    }
+    var matrix: [64]f64
+    remixBuildMatrix(srcMask, srcChannels, dstMask, dstChannels, matrix[..])
+    for f in 0..frames {
+        let inBase = f * inC
+        let outBase = f * outC
+        for o in 0..outC {
+            var acc = 0.0
+            let rowOff = o * inC
+            for c in 0..inC {
+                acc += (src[inBase + c] as f64) * matrix[rowOff + c]
+            }
+            dst[outBase + o] = acc as f32
+        }
+    }
+    return outSamples
+}
+
+// RemixChannels remixes interleaved float32 audio between 1..8 channels using
+// default ITU-R BS.775 speaker layouts. Returns total samples written to dst.
+func RemixChannels(src: []f32, srcChannels: u16, dstChannels: u16, mut dst: []mut f32) -> usize ! AudioErr {
+    return RemixChannelsWithMask(src, srcChannels, 0, dstChannels, 0, dst)
+}

@@ -687,3 +687,22 @@ strict SOS & EOI checks, restart markers).
 WebP: ProbeWebp, WebpScratchLen, EncodeWebpLossless, and DecodeWebp implement RIFF/WebP
 containers (with VP8X consistency & padding checks), VP8 keyframe header probing, and
 bit-exact VP8L lossless encode/decode (all 4 transforms, color cache, meta prefix codes).
+
+<!-- topic: std.audio | Zero-alloc WAV, resampling, BS.1770-4 loudness, and Ogg/Opus framing. -->
+Zero-allocation audio utilities using caller-owned buffers and typed `AudioErr`
+returns:
+
+- RIFF/WAVE: `ProbeWav`, `DecodeWavPcm16`, `DecodeWavF32` (PCM16, PCM24, IEEE
+  F32, and `WAVE_FORMAT_EXTENSIBLE`), `EncodeWavPcm16`, `EncodeWavF32` (18-byte
+  `fmt ` chunk with `fact` chunk).
+- Resampling & remixing: `ResampledFrames`, `ResampleF32`, `ResamplePcm16`
+  (cascaded 2x half-band decimation + Kaiser-sinc polyphase filter),
+  `RemixChannels`, `RemixChannelsWithMask` (ITU-R BS.775), `Pcm16ToF32`,
+  `F32ToPcm16`.
+- Loudness (ITU-R BS.1770-4 / EBU R128): `MakeKWeight`, `MeasureLoudness`,
+  `MeasureLoudnessWithMask`, `MeasureTruePeak`, `NormalizeLoudness` (two-pass
+  gated LUFS/LRA, 4x/2x/1x oversampled true-peak detector by sample rate,
+  verified look-ahead brickwall limiter).
+- Ogg / Opus framing (RFC 3533 / RFC 7845): `OggCrc32`, `OggCrc32Update`,
+  `ParseOggPage`, `WriteOggPage`, `ParseOpusHead`, `WriteOpusHead`,
+  `WriteOpusTags`.

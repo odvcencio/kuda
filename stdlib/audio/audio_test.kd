@@ -1,0 +1,475 @@
+pkg std.audio
+
+import std.math as sm
+
+func approxEq(a: f64, b: f64, tol: f64) -> bool {
+    return math.abs(a - b) <= tol
+}
+
+func makeSineStereo(sampleRate: u32, frames: usize, freqHz: f64, amp: f64, mut out: []mut f32) {
+    let tau = 6.28318530717958647692
+    for i in 0..frames {
+        let s = (amp * sm.SinF64(tau * freqHz * (i as f64) / (sampleRate as f64))) as f32
+        out[i * 2] = s
+        out[i * 2 + 1] = s
+    }
+}
+
+func requireUsize(r: usize ! AudioErr) -> usize {
+    return match r {
+        Result.Ok(v) => v,
+        _ => {
+            assert(false)
+            return 0
+        },
+    }
+}
+
+func requireWavInfo(r: WavInfo ! AudioErr) -> WavInfo {
+    return match r {
+        Result.Ok(v) => v,
+        _ => {
+            assert(false)
+            return WavInfo.{ format: WavFormat.Pcm16, channels: 0, sampleRate: 0, bitsPerSample: 0, blockAlign: 0, channelMask: 0, dataOffset: 0, dataBytes: 0, frameCount: 0 }
+        },
+    }
+}
+
+func requireLoudness(r: LoudnessReport ! AudioErr) -> LoudnessReport {
+    return match r {
+        Result.Ok(v) => v,
+        _ => {
+            assert(false)
+            return LoudnessReport.{ hasIntegrated: false, integratedLufs: 0.0, hasRange: false, rangeLu: 0.0, hasMomentary: false, momentaryLufs: 0.0, hasShortTerm: false, shortTermLufs: 0.0, hasTruePeak: false, truePeakDbtp: 0.0, truePeakLinear: 0.0 }
+        },
+    }
+}
+
+func requireOpusHead(r: OpusHead ! AudioErr) -> OpusHead {
+    var zm: [8]u8
+    return match r {
+        Result.Ok(v) => v,
+        _ => {
+            assert(false)
+            return OpusHead.{ version: 0, channels: 0, preSkip: 0, inputSampleRate: 0, outputGain: 0, channelMappingFamily: 0, streamCount: 0, coupledCount: 0, channelMapping: zm }
+        },
+    }
+}
+
+func requireOggPage(r: OggPage ! AudioErr) -> OggPage {
+    return match r {
+        Result.Ok(v) => v,
+        _ => {
+            assert(false)
+            return OggPage.{ version: 0, flags: 0, continued: false, bos: false, eos: false, granulePos: 0, serialNo: 0, pageSeqNo: 0, checksum: 0, segmentCount: 0, bodyOffset: 0, bodyLen: 0, pageLen: 0 }
+        },
+    }
+}
+
+func writeFourCC(mut dst: []mut u8, off: usize, a: u8, b: u8, c: u8, d: u8) {
+    dst[off] = a
+    dst[off + 1] = b
+    dst[off + 2] = c
+    dst[off + 3] = d
+}
+
+test "wav pcm16 roundtrip, container bounds, and odd padding" {
+    var src: [16]i16 = [0, 1000, -1000, 16384, -16384, 32767, -32768, 42, -42, 1234, -5678, 9999, -9999, 1, -1, 0]
+    var wavBuf: [256]u8
+    let wrote = requireUsize(EncodeWavPcm16(src[..], 2, 48000, wavBuf[..]))
+    assert(wrote == 44 + 32)
+    let info = requireWavInfo(ProbeWav(wavBuf[0..wrote]))
+    assert(info.format == WavFormat.Pcm16)
+    assert(info.channels == 2)
+    assert(info.sampleRate == 48000)
+    assert(info.frameCount == 8)
+    assert(info.dataOffset == 44)
+    assert(info.dataBytes == 32)
+    var decoded: [16]i16
+    let _dInfo = requireWavInfo(DecodeWavPcm16(wavBuf[0..wrote], decoded[..]))
+    for i in 0..16 {
+        assert(decoded[i] == src[i])
+    }
+    // Truncated header / body / RIFF size mismatch must fail with Truncated.
+    let bad = match ProbeWav(wavBuf[0..10]) {
+        AudioErr.Truncated => true,
+        _ => false,
+    }
+    assert(bad)
+    let badShort = match ProbeWav(wavBuf[0..wrote - 1]) {
+        AudioErr.Truncated => true,
+        _ => false,
+    }
+    assert(badShort)
+    // Invalid channels/rate must fail closed.
+    let badCh = match EncodeWavPcm16(src[..], 0, 48000, wavBuf[..]) {
+        AudioErr.InvalidChannels => true,
+        _ => false,
+    }
+    assert(badCh)
+    let badRate = match EncodeWavPcm16(src[..], 2, 1000, wavBuf[..]) {
+        AudioErr.InvalidSampleRate => true,
+        _ => false,
+    }
+    assert(badRate)
+    // Odd-sized JUNK chunk with mandatory pad byte before fmt+data must parse.
+    var oddWav: [60]u8
+    writeFourCC(oddWav[..], 0, 0x52, 0x49, 0x46, 0x46)
+    wavWriteU32LE(oddWav[..], 4, 52)
+    writeFourCC(oddWav[..], 8, 0x57, 0x41, 0x56, 0x45)
+    // "JUNK" len=3 (+1 pad byte)
+    writeFourCC(oddWav[..], 12, 0x4a, 0x55, 0x4e, 0x4b)
+    wavWriteU32LE(oddWav[..], 16, 3)
+    oddWav[20] = 1
+    oddWav[21] = 2
+    oddWav[22] = 3
+    oddWav[23] = 0
+    // "data" BEFORE "fmt " (4 bytes = 2 mono PCM16 frames)
+    writeFourCC(oddWav[..], 24, 0x64, 0x61, 0x74, 0x61)
+    wavWriteU32LE(oddWav[..], 28, 4)
+    wavWriteU16LE(oddWav[..], 32, 1234)
+    wavWriteU16LE(oddWav[..], 34, 5678)
+    // "fmt " (16 bytes)
+    writeFourCC(oddWav[..], 36, 0x66, 0x6d, 0x74, 0x20)
+    wavWriteU32LE(oddWav[..], 40, 16)
+    wavWriteU16LE(oddWav[..], 44, 1)
+    wavWriteU16LE(oddWav[..], 46, 1)
+    wavWriteU32LE(oddWav[..], 48, 48000)
+    wavWriteU32LE(oddWav[..], 52, 96000)
+    wavWriteU16LE(oddWav[..], 56, 2)
+    wavWriteU16LE(oddWav[..], 58, 16)
+    let dfInfo = requireWavInfo(ProbeWav(oddWav[..]))
+    assert(dfInfo.dataOffset == 32 && dfInfo.dataBytes == 4 && dfInfo.frameCount == 2)
+}
+
+test "wav f32 18-byte fmt, pcm24 decode, and extensible validation" {
+    var src: [8]f32 = [0.0f32, 0.5f32, -0.5f32, 0.25f32, -0.25f32, 1.0f32, -1.0f32, 0.125f32]
+    var wavBuf: [256]u8
+    let wrote = requireUsize(EncodeWavF32(src[..], 2, 48000, wavBuf[..]))
+    // RIFF(12) + fmt(26: cbSize=0) + fact(12) + data_hdr(8) = 58 bytes header.
+    assert(wrote == 58 + 32)
+    assert(wavReadU32LE(wavBuf[..], 16) == 18)
+    assert(wavReadU16LE(wavBuf[..], 36) == 0)
+    var outF: [8]f32
+    let info = requireWavInfo(DecodeWavF32(wavBuf[0..wrote], outF[..]))
+    assert(info.format == WavFormat.F32)
+    assert(info.frameCount == 4)
+    for i in 0..8 {
+        assert(approxEq(outF[i] as f64, src[i] as f64, 1.0e-6))
+    }
+    // Reject nonfinite F32 input on encode.
+    var badSrc: [2]f32 = [0.0f32, math.f32_from_bits(0x7fc00000)]
+    let badNan = match EncodeWavF32(badSrc[..], 1, 48000, wavBuf[..]) {
+        AudioErr.InvalidParam => true,
+        _ => false,
+    }
+    assert(badNan)
+    // Synthetic 2-sample PCM24 WAV (+0.5 and -0.5).
+    var p24: [50]u8
+    writeFourCC(p24[..], 0, 0x52, 0x49, 0x46, 0x46)
+    wavWriteU32LE(p24[..], 4, 42)
+    writeFourCC(p24[..], 8, 0x57, 0x41, 0x56, 0x45)
+    writeFourCC(p24[..], 12, 0x66, 0x6d, 0x74, 0x20)
+    wavWriteU32LE(p24[..], 16, 16)
+    wavWriteU16LE(p24[..], 20, 1)
+    wavWriteU16LE(p24[..], 22, 1)
+    wavWriteU32LE(p24[..], 24, 48000)
+    wavWriteU32LE(p24[..], 28, 144000)
+    wavWriteU16LE(p24[..], 32, 3)
+    wavWriteU16LE(p24[..], 34, 24)
+    writeFourCC(p24[..], 36, 0x64, 0x61, 0x74, 0x61)
+    wavWriteU32LE(p24[..], 40, 6)
+    p24[44] = 0x00
+    p24[45] = 0x00
+    p24[46] = 0x40
+    p24[47] = 0x00
+    p24[48] = 0x00
+    p24[49] = 0xc0
+    var d24: [2]f32
+    let info24 = requireWavInfo(DecodeWavF32(p24[..], d24[..]))
+    assert(info24.format == WavFormat.Pcm24)
+    assert(info24.frameCount == 2)
+    assert(approxEq(d24[0] as f64, 0.5, 1.0e-6))
+    assert(approxEq(d24[1] as f64, -0.5, 1.0e-6))
+    // Valid WAVE_FORMAT_EXTENSIBLE 4ch FL|FR|FC|LFE (mask 0x0f).
+    var ext: [84]u8
+    writeFourCC(ext[..], 0, 0x52, 0x49, 0x46, 0x46)
+    wavWriteU32LE(ext[..], 4, 76)
+    writeFourCC(ext[..], 8, 0x57, 0x41, 0x56, 0x45)
+    writeFourCC(ext[..], 12, 0x66, 0x6d, 0x74, 0x20)
+    wavWriteU32LE(ext[..], 16, 40)
+    wavWriteU16LE(ext[..], 20, 0xfffe)
+    wavWriteU16LE(ext[..], 22, 4)
+    wavWriteU32LE(ext[..], 24, 48000)
+    wavWriteU32LE(ext[..], 28, 384000)
+    wavWriteU16LE(ext[..], 32, 8)
+    wavWriteU16LE(ext[..], 34, 16)
+    wavWriteU16LE(ext[..], 36, 22)
+    wavWriteU16LE(ext[..], 38, 16)
+    wavWriteU32LE(ext[..], 40, 0x000f)
+    wavWriteU16LE(ext[..], 44, 1)
+    ext[50] = 0x10
+    ext[52] = 0x80
+    ext[55] = 0xaa
+    ext[57] = 0x38
+    ext[58] = 0x9b
+    ext[59] = 0x71
+    writeFourCC(ext[..], 60, 0x64, 0x61, 0x74, 0x61)
+    wavWriteU32LE(ext[..], 64, 16)
+    let extInfo = requireWavInfo(ProbeWav(ext[..]))
+    assert(extInfo.channels == 4 && extInfo.channelMask == 0x000f && extInfo.frameCount == 2)
+    // Mismatched mask popcount (3 bits for 4 channels) must fail.
+    wavWriteU32LE(ext[..], 40, 0x0007)
+    let badMask = match ProbeWav(ext[..]) {
+        AudioErr.InvalidChannels => true,
+        _ => false,
+    }
+    assert(badMask)
+    // Declared cbSize exceeding chunk must fail.
+    wavWriteU32LE(ext[..], 40, 0x000f)
+    wavWriteU16LE(ext[..], 36, 30)
+    let badCb = match ProbeWav(ext[..]) {
+        AudioErr.BadHeader => true,
+        _ => false,
+    }
+    assert(badCb)
+}
+
+test "resample 44100->48000 and extreme 384000->8000 anti-aliasing" {
+    let inFrames: usize = 441
+    var src: [441]f32
+    for i in 0..inFrames {
+        src[i] = 0.5f32
+    }
+    let outFrames = requireUsize(ResampledFrames(inFrames, 44100, 48000))
+    assert(outFrames == 480)
+    var dst: [480]f32
+    let wrote = requireUsize(ResampleF32(src[..], 1, 44100, 48000, dst[..]))
+    assert(wrote == 480)
+    for i in 60..420 {
+        assert(approxEq(dst[i] as f64, 0.5, 1.0e-4))
+    }
+    var pIn: [441]i16
+    for i in 0..inFrames {
+        pIn[i] = 16384
+    }
+    var pOut: [480]i16
+    let pWrote = requireUsize(ResamplePcm16(pIn[..], 1, 44100, 48000, pOut[..]))
+    assert(pWrote == 480)
+    for i in 60..420 {
+        assert(pOut[i] >= 16380 && pOut[i] <= 16388)
+    }
+    // 384 kHz -> 8 kHz stopband (4.5 kHz > 4 kHz Nyquist): finite & attenuated > 60 dB.
+    let tau = 6.28318530717958647692
+    var hiSrc: [19200]f32
+    for i in 0..19200 {
+        hiSrc[i] = sm.SinF64(tau * 4500.0 * (i as f64) / 384000.0) as f32
+    }
+    var loDst: [400]f32
+    let loWrote = requireUsize(ResampleF32(hiSrc[..], 1, 384000, 8000, loDst[..]))
+    assert(loWrote == 400)
+    var maxAlias = 0.0
+    for i in 0..400 {
+        assert(sm.IsFiniteF32(loDst[i]))
+    }
+    for i in 120..280 {
+        let a = math.abs(loDst[i] as f64)
+        if a > maxAlias {
+            maxAlias = a
+        }
+    }
+    assert(maxAlias < 0.001)
+    // 384 kHz -> 8 kHz passband (1 kHz): must preserve amplitude cleanly.
+    for i in 0..19200 {
+        hiSrc[i] = sm.SinF64(tau * 1000.0 * (i as f64) / 384000.0) as f32
+    }
+    let pbWrote = requireUsize(ResampleF32(hiSrc[..], 1, 384000, 8000, loDst[..]))
+    assert(pbWrote == 400)
+    var maxPass = 0.0
+    for i in 120..280 {
+        assert(sm.IsFiniteF32(loDst[i]))
+        let a = math.abs(loDst[i] as f64)
+        if a > maxPass {
+            maxPass = a
+        }
+    }
+    assert(maxPass > 0.95 && maxPass < 1.05)
+}
+
+test "remix stereo, mono, 5.1, and explicit speaker mask" {
+    var stereo: [8]f32 = [0.6f32, 0.2f32, -0.4f32, 0.4f32, 1.0f32, -1.0f32, 0.0f32, 0.8f32]
+    var mono: [4]f32
+    let w1 = requireUsize(RemixChannels(stereo[..], 2, 1, mono[..]))
+    assert(w1 == 4)
+    assert(approxEq(mono[0] as f64, 0.4, 1.0e-5))
+    assert(approxEq(mono[1] as f64, 0.0, 1.0e-5))
+    assert(approxEq(mono[2] as f64, 0.0, 1.0e-5))
+    assert(approxEq(mono[3] as f64, 0.4, 1.0e-5))
+    var up: [8]f32
+    let w2 = requireUsize(RemixChannels(mono[..], 1, 2, up[..]))
+    assert(w2 == 8)
+    assert(approxEq(up[0] as f64, up[1] as f64, 1.0e-6))
+    // 4ch explicit mask FL|FR|FC|LFE (0x000f) with LFE-only signal must drop to 0 in stereo.
+    var ch4: [4]f32 = [0.0f32, 0.0f32, 0.0f32, 0.9f32]
+    var st2: [2]f32
+    let w3 = requireUsize(RemixChannelsWithMask(ch4[..], 4, 0x000f, 2, 0x0003, st2[..]))
+    assert(w3 == 2)
+    assert(approxEq(st2[0] as f64, 0.0, 1.0e-6))
+    assert(approxEq(st2[1] as f64, 0.0, 1.0e-6))
+}
+
+test "loudness sine, non-48k, partial hop, lra, and impulse limiter" {
+    let sr: u32 = 48000
+    let frames: usize = 24000
+    var buf: [48000]f32
+    makeSineStereo(sr, frames, 1000.0, 0.1, buf[..])
+    let rep = requireLoudness(MeasureLoudness(buf[..], 2, sr))
+    assert(rep.hasIntegrated && rep.hasTruePeak)
+    assert(approxEq(rep.integratedLufs, -20.0, 0.15))
+    assert(approxEq(rep.truePeakDbtp, -20.0, 0.15))
+    var norm: [48000]f32
+    let nRep = requireLoudness(NormalizeLoudness(buf[..], 2, sr, -14.0, -1.0, norm[..]))
+    assert(nRep.hasIntegrated)
+    assert(approxEq(nRep.integratedLufs, -14.0, 0.2))
+    assert(nRep.truePeakDbtp <= -0.99)
+    // Non-48k K-weighting check at 11025 Hz (exact cumulative hop/tick boundaries).
+    var buf11: [11025]f32
+    let tau = 6.28318530717958647692
+    for i in 0..11025 {
+        buf11[i] = (0.1 * sm.SinF64(tau * 1000.0 * (i as f64) / 11025.0)) as f32
+    }
+    let rep11 = requireLoudness(MeasureLoudness(buf11[..], 1, 11025))
+    assert(rep11.hasIntegrated && approxEq(rep11.integratedLufs, -23.01, 0.25))
+    // Checked K-weight constructor rejects invalid rate.
+    let badKw = match MakeKWeight(0) {
+        AudioErr.InvalidSampleRate => true,
+        _ => false,
+    }
+    assert(badKw)
+    // Momentary max must capture tone in the final 50 ms of a 450 ms recording.
+    var tail: [3600]f32
+    for i in 3200..3600 {
+        tail[i] = (0.5 * sm.SinF64(tau * 1000.0 * (i as f64) / 8000.0)) as f32
+    }
+    let tailRep = requireLoudness(MeasureLoudness(tail[..], 1, 8000))
+    assert(tailRep.hasMomentary)
+    // 4-second dynamic mono signal at 8 kHz (32000 samples) exercises LRA histogram.
+    var dyn: [32000]f32
+    for i in 0..32000 {
+        let amp = if i < 16000 {
+            0.05
+        } else {
+            0.5
+        }
+        dyn[i] = (amp * sm.SinF64(tau * 1000.0 * (i as f64) / 8000.0)) as f32
+    }
+    let dynRep = requireLoudness(MeasureLoudness(dyn[..], 1, 8000))
+    assert(dynRep.hasRange && dynRep.rangeLu > 1.0)
+    // Astra's exact impulse reproduction: 19200 mono frames at 48 kHz, normalize to -6 LUFS / -6 dBTP.
+    var impIn: [19200]f32
+    var impOut: [19200]f32
+    for i in 0..18100 {
+        impIn[i] = (0.25 * sm.CosF64(tau * (i as f64) / 16.0)) as f32
+    }
+    impIn[18242] = 1.0f32
+    let impRep = requireLoudness(NormalizeLoudness(impIn[..], 1, 48000, -6.0, -6.0, impOut[..]))
+    assert(impRep.hasTruePeak && impRep.truePeakDbtp <= -6.0)
+    // Nonfinite samples must fail closed.
+    var nanBuf: [800]f32
+    nanBuf[10] = math.f32_from_bits(0x7fc00000)
+    let badNan = match MeasureLoudness(nanBuf[..], 1, 8000) {
+        AudioErr.InvalidParam => true,
+        _ => false,
+    }
+    assert(badNan)
+    // Silence must fail MeasureTruePeak.
+    var zeros: [1600]f32
+    let silTp = match MeasureTruePeak(zeros[..], 2, 8000) {
+        AudioErr.Silence => true,
+        _ => false,
+    }
+    assert(silTp)
+    // Invalid level range must fail closed.
+    let badLvl = match NormalizeLoudness(buf[..], 2, sr, 5.0, -1.0, norm[..]) {
+        AudioErr.LevelOutOfRange => true,
+        _ => false,
+    }
+    assert(badLvl)
+}
+
+test "ogg crc32, exact 255 lacing, flags, opus mapping, and utf8 tags" {
+    assert(OggCrc32(b"123456789") == 0x89a1897f)
+    var zeroMap: [8]u8
+    let head = OpusHead.{ version: 1, channels: 2, preSkip: 312, inputSampleRate: 48000, outputGain: 0, channelMappingFamily: 0, streamCount: 1, coupledCount: 1, channelMapping: zeroMap }
+    var headPkt: [64]u8
+    let headLen = requireUsize(WriteOpusHead(head, headPkt[..]))
+    assert(headLen == 19)
+    let parsedHead = requireOpusHead(ParseOpusHead(headPkt[0..headLen]))
+    assert(parsedHead.version == 1)
+    assert(parsedHead.channels == 2)
+    assert(parsedHead.preSkip == 312)
+    assert(parsedHead.inputSampleRate == 48000)
+    assert(parsedHead.channelMappingFamily == 0)
+    assert(parsedHead.channelMapping[0] == 0 && parsedHead.channelMapping[1] == 1)
+    // Family 0 with >2 channels must fail.
+    headPkt[9] = 3
+    let badFam0 = match ParseOpusHead(headPkt[0..headLen]) {
+        AudioErr.InvalidChannels => true,
+        _ => false,
+    }
+    assert(badFam0)
+    headPkt[9] = 2
+    // Encoder rejects non-1 version.
+    var badVerHead = head
+    badVerHead.version = 2
+    let badVer = match WriteOpusHead(badVerHead, headPkt[..]) {
+        AudioErr.UnsupportedFormat => true,
+        _ => false,
+    }
+    assert(badVer)
+    var pageBuf: [512]u8
+    let pLens: [1]usize = [headLen]
+    let pageLen = requireUsize(WriteOggPage(OggFlagBos, 0, 0x12345678, 0, pLens[..], headPkt[0..headLen], pageBuf[..]))
+    assert(pageLen == 27 + 1 + 19)
+    let page = requireOggPage(ParseOggPage(pageBuf[0..pageLen]))
+    assert(page.bos && !page.eos && page.serialNo == 0x12345678 && page.bodyLen == 19)
+    // Exact 255-byte packet uses 2 lacing bytes: [255, 0].
+    var body255: [255]u8
+    let lens255: [1]usize = [255]
+    let p255Len = requireUsize(WriteOggPage(0, 960, 1, 1, lens255[..], body255[..], pageBuf[..]))
+    assert(p255Len == 27 + 2 + 255)
+    assert(pageBuf[26] == 2 && pageBuf[27] == 255 && pageBuf[28] == 0)
+    let p255 = requireOggPage(ParseOggPage(pageBuf[0..p255Len]))
+    assert(p255.bodyLen == 255)
+    // Reject BOS | Continued and reserved flag bits.
+    let badFlags1 = match WriteOggPage(OggFlagBos | OggFlagContinued, 0, 1, 0, lens255[..], body255[..], pageBuf[..]) {
+        AudioErr.InvalidParam => true,
+        _ => false,
+    }
+    assert(badFlags1)
+    let badFlags2 = match WriteOggPage(0x08, 0, 1, 0, lens255[..], body255[..], pageBuf[..]) {
+        AudioErr.InvalidParam => true,
+        _ => false,
+    }
+    assert(badFlags2)
+    // Corrupting a byte must fail checksum verification.
+    pageBuf[p255Len - 1] ^= 0x01
+    let badCrc = match ParseOggPage(pageBuf[0..p255Len]) {
+        AudioErr.BadChecksum => true,
+        _ => false,
+    }
+    assert(badCrc)
+    // WriteOpusTags check + reject invalid UTF-8.
+    var tagBuf: [128]u8
+    let c0: []u8 = b"TITLE=Kuda Test"
+    let comments: [1][]u8 = [c0]
+    let tagLen = requireUsize(WriteOpusTags(b"kuda-std-audio", comments[..], tagBuf[..]))
+    assert(tagLen == 8 + 4 + 14 + 4 + 4 + 15)
+    assert(tagBuf[0] == 0x4f && tagBuf[4] == 0x54)
+    let badUtf8Bytes: [2]u8 = [0xff, 0xfe]
+    let badUtf8 = match WriteOpusTags(badUtf8Bytes[..], comments[..], tagBuf[..]) {
+        AudioErr.InvalidParam => true,
+        _ => false,
+    }
+    assert(badUtf8)
+}

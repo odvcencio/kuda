@@ -18,6 +18,17 @@ adapted from `https://github.com/alecharmon/smear`:
 - `libs/hls`: RFC 8216 HLS `.m3u8` master/media playlist parsing and writing
 - `libs/h264enc`: H.264 CAVLC entropy coding, quantization, and scaling tables
 
+## `std.audio` — `alecharmon/smear` (MIT License)
+
+`stdlib/audio/{resample,loud,ogg}.kd` are pure-Kuda, zero-allocation ports
+adapted from `https://github.com/alecharmon/smear`:
+
+- `libs/resample`: cascaded half-band + Kaiser-sinc polyphase resampling and ITU-R BS.775 remixing
+- `libs/loud`: ITU-R BS.1770-4 / EBU R128 loudness metering, K-weighting, and oversampled true-peak limiting
+- `libs/opus/ogg.blood`: RFC 3533 Ogg page framing (CRC-32 `0x04c11db7`) and RFC 7845 `OpusHead`/`OpusTags` headers
+
+(Public standards referenced by `std.audio`: ITU-R BS.1770-4, EBU R128 / Tech 3341 & 3342, ITU-R BS.775, RFC 3533, RFC 7845.)
+
 ```text
 MIT License
 
