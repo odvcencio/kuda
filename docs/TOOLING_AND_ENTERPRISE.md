@@ -149,6 +149,16 @@ A `capability_widened` line names the entries that the declaration gains, and an
 
 `kuda entity list` prints each declaration with a SHA-256 of its signature and one of its body. Both take `--json`.
 
+For targeted edits, `kuda entity` also supports declaration-level queries and atomic mutations:
+
+- `kuda entity get [--json] <file.kd|-> <id>` — prints the formatted declaration source (or JSON with `id`, `kind`, `sig_digest`, `body_digest`, `caps`, and `source`); exits `1` if `<id>` is absent.
+- `kuda entity replace [--in-place|-i] [-o <out.kd>] [--json] [--expect-digest <hex>] [--allow-cap-widening] <file.kd|-> <id> <replacement.kd|->` — replaces exactly one declaration matching `<id>` (auto-prepending the target's `pkg` clause if omitted), enforces optional 16- or 64-hex `body_digest` CAS, refuses capability widening unless `--allow-cap-widening`, formats and re-parses fail-closed, and writes atomically (refusing symlinks and non-regular targets for `-i` and `-o`).
+- `kuda entity insert [--in-place|-i] [-o <out.kd>] [--json] [--after <id>|--before <id>] <file.kd|-> <snippet.kd|->` — inserts one new declaration (default: after the last declaration and before trailing comments; refuses duplicate IDs or missing anchors).
+- `kuda entity delete [--in-place|-i] [-o <out.kd>] [--json] [--expect-digest <hex>] <file.kd|-> <id>` — removes `<id>` with optional CAS verification and re-parse validation.
+- `kuda entity apply [--in-place|-i] [-o <out.kd>] [--json] [--allow-cap-widening] <file.kd|-> <patch.json|->` — applies a strict JSON patch array (`[...]` or `{"ops":[...]}`) of `replace`, `insert`, and `delete` operations atomically in memory before writing any bytes.
+
+Passing `-` reads from standard input (rejecting empty or oversized input). In-place edits (`-i`) serialize concurrent writers on the same file with a sibling lockfile and atomic rename.
+
 ## Record a run and repeat it
 
 A program built with `--tape` can write everything it reads to a file, and later run again from that file. The second run prints the same text and ends with the same status, without the input, the network or the clock.

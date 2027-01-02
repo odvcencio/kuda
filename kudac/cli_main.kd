@@ -83,6 +83,11 @@ func cli_usage() -> i32 uses /io/stderr:wo {
     eprintln("       kudac check --target=browser [--json] [--embed name=path] <in.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity list [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac entity diff [--json] <old.kd> <new.kd> [blob.gtsv3raw]")
+    eprintln("       kudac entity get [--json] <file.kd|-> <id> [blob.gtsv3raw]")
+    eprintln("       kudac entity replace [--in-place|-i] [-o <out.kd>] [--json] [--expect-digest <hex>] [--allow-cap-widening] <file.kd|-> <id> <replacement.kd|-> [blob.gtsv3raw]")
+    eprintln("       kudac entity insert [--in-place|-i] [-o <out.kd>] [--json] [--after <id>|--before <id>] <file.kd|-> <snippet.kd|-> [blob.gtsv3raw]")
+    eprintln("       kudac entity delete [--in-place|-i] [-o <out.kd>] [--json] [--expect-digest <hex>] <file.kd|-> <id> [blob.gtsv3raw]")
+    eprintln("       kudac entity apply [--in-place|-i] [-o <out.kd>] [--json] [--allow-cap-widening] <file.kd|-> <patch.json|-> [blob.gtsv3raw]")
     eprintln("       kudac merge [--base <base.kd>] [--allow-cap-widening] [--check] [--json] [-o <out.kd>] <ours.kd> <theirs.kd> [blob.gtsv3raw]")
     eprintln("       kudac merge-driver <base.kd> <ours.kd> <theirs.kd> [path] [blob.gtsv3raw]")
     eprintln("       kudac pkg <kuda.toml|dir> | version | targets")
@@ -3857,6 +3862,525 @@ func cli_entity_error(path: str, driver: bool) uses /io/stderr:wo {
     }
 }
 
+func cli_ent_is_regular_non_symlink(path: str, must_exist: bool) -> bool uses /fs:ro {
+    var link_probe: [16]u8
+    let lr = fs.readlink(path, link_probe[..])
+    // 22 = EINVAL (not a symlink), 2 = ENOENT (missing), 38 = ENOSYS (Windows).
+    if must_exist {
+        if lr.err != 22 && lr.err != 38 {
+            return false
+        }
+    } else if lr.err != 22 && lr.err != 2 && lr.err != 38 {
+        return false
+    }
+    let st = fs.mode(path)
+    if st.err == 0 {
+        return (st.val & 0o170000) == 0o100000
+    }
+    if must_exist {
+        return false
+    }
+    return st.err == 2
+}
+
+func cli_ent_split_dir_base(path: str, dir_buf: []mut u8, dir_len: &mut usize, base_start: &mut usize) -> bool {
+    var slash = path.len
+    var found = false
+    var i = path.len
+    while i > 0 {
+        i -= 1
+        if path[i] == ASCII_SLASH || (os.windows() && path[i] == ASCII_BSLASH) {
+            slash = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        *dir_len = 0
+        * base_start = 0
+        return true
+    }
+    let len = slash + 1
+    if len > dir_buf.len {
+        return false
+    }
+    for k in 0..len {
+        dir_buf[k] = path[k]
+    }
+    * dir_len = len
+    * base_start = len
+    return true
+}
+
+func cli_ent_append_str(mut dst: []mut u8, pos: &mut usize, s: str) -> bool {
+    if s.len > dst.len - *pos {
+        return false
+    }
+    let p = *pos
+    for i in 0..s.len {
+        dst[p + i] = s[i]
+    }
+    * pos = p + s.len
+    return true
+}
+
+func cli_ent_append_dec(mut dst: []mut u8, pos: &mut usize, val: usize) -> bool {
+    var digits: [24]u8
+    var dn: usize
+    var v = val
+    if v == 0 {
+        digits[0] = 48u8
+        dn = 1
+    } else {
+        while v > 0 {
+            digits[dn] = (48 + (v % 10)) as u8
+            dn += 1
+            v /= 10
+        }
+    }
+    if dn > dst.len - *pos {
+        return false
+    }
+    var p = *pos
+    while dn > 0 {
+        dn -= 1
+        dst[p] = digits[dn]
+        p += 1
+    }
+    * pos = p
+    return true
+}
+
+func cli_ent_append_hex64(mut dst: []mut u8, pos: &mut usize, val: u64) -> bool {
+    if 16 > dst.len - *pos {
+        return false
+    }
+    let digits = "0123456789abcdef"
+    var p = *pos
+    var shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        dst[p] = digits[((val >> shift) & 15u64) as usize]
+        p += 1
+    }
+    * pos = p
+    return true
+}
+
+func cli_ent_lock_path(path: str, buf: []mut u8) -> usize {
+    var dir_len: usize
+    var base_start: usize
+    if !cli_ent_split_dir_base(path, buf, &mut dir_len, &mut base_start) {
+        return 0
+    }
+    var pos = dir_len
+    if !cli_ent_append_str(buf, &mut pos, ".kuda-entlock-") {
+        return 0
+    }
+    // FNV-1a 64-bit hash of the basename so relative/absolute paths to the same
+    // sibling file share one lock name and stay well within PATH_MAX.
+    var h: u64 = 0xcbf29ce484222325u64
+    for i in base_start..path.len {
+        h ^= path[i] as u64
+        h *= 0x100000001b3u64
+    }
+    if !cli_ent_append_hex64(buf, &mut pos, h) {
+        return 0
+    }
+    return pos
+}
+
+func cli_ent_acquire_lock(lock_path: str) -> bool uses /fs:rw {
+    var attempt: usize
+    while attempt < 500000 {
+        let opened = fs.open_excl(lock_path, 384)
+        if opened.err == 0 {
+            fs.close(opened.val)
+            return true
+        }
+        if opened.err != 17 {
+            return false
+        }
+        // Small pure-CPU spin between EEXIST retries so concurrent workers yield.
+        var spin: usize
+        while spin < 64 {
+            spin += 1
+        }
+        attempt += 1
+    }
+    return false
+}
+
+func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool) -> bool uses /fs:rw {
+    if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
+        return false
+    }
+    var mode: usize = 420
+    let old_mode = fs.mode(out_path)
+    if old_mode.err == 0 {
+        if (old_mode.val & 0o170000) != 0o100000 {
+            return false
+        }
+        mode = old_mode.val & 511
+    } else if must_exist || old_mode.err != 2 {
+        return false
+    }
+    var tmp_buf: [4096]u8
+    var dir_len: usize
+    var _base: usize
+    if !cli_ent_split_dir_base(out_path, tmp_buf[..], &mut dir_len, &mut _base) {
+        return false
+    }
+    var base_len = dir_len
+    if !cli_ent_append_str(tmp_buf[..], &mut base_len, ".kuda-enttmp-") || !cli_ent_append_dec(tmp_buf[..], &mut base_len, os.pid()) || !cli_ent_append_str(tmp_buf[..], &mut base_len, "-") {
+        return false
+    }
+    var fd: i32 = -1
+    var tmp_len: usize
+    var attempt: usize
+    while attempt < 64 {
+        var pos = base_len
+        if !cli_ent_append_dec(tmp_buf[..], &mut pos, attempt) {
+            return false
+        }
+        let candidate = tmp_buf[0..pos].as_str()
+        let opened = fs.open_excl(candidate, 384)
+        if opened.err == 0 {
+            fd = opened.val
+            tmp_len = pos
+            break
+        }
+        if opened.err != 17 {
+            return false
+        }
+        attempt += 1
+    }
+    if fd < 0 {
+        return false
+    }
+    let tmp_path = tmp_buf[0..tmp_len].as_str()
+    var written: usize
+    while written < data.len {
+        let wr = fs.write_fd(fd, data[written..data.len])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            let _rm = fs.unlink_checked(tmp_path)
+            return false
+        }
+        written += wr.val
+    }
+    let synced = fs.fsync(fd)
+    fs.close(fd)
+    if synced.err != 0 {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
+    if old_mode.err == 0 {
+        let ch = fs.chmod(tmp_path, mode)
+        if ch.err != 0 && ch.err != 38 {
+            let _rm = fs.unlink_checked(tmp_path)
+            return false
+        }
+    }
+    if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
+    let renamed = fs.rename(tmp_path, out_path)
+    if renamed.err != 0 {
+        let _rm = fs.unlink_checked(tmp_path)
+        return false
+    }
+    return true
+}
+
+func cli_ent_is_grammar_arg(s: str) -> bool {
+    return s.len >= 9 && str.slice(s, s.len - 9, s.len) == ".gtsv3raw"
+}
+
+func cli_ent_match_kv(arg: str, flag: str) -> str {
+    if arg.len > flag.len + 1 && str.slice(arg, 0, flag.len) == flag && arg[flag.len] == 61u8 {
+        return str.slice(arg, flag.len + 1, arg.len)
+    }
+    return ""
+}
+
+func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    let is_get = sub == "get"
+    let is_replace = sub == "replace"
+    let is_insert = sub == "insert"
+    let is_delete = sub == "delete"
+    let is_apply = sub == "apply"
+    var json = false
+    var in_place = false
+    var allow_cap = false
+    var out_path = ""
+    var expect_digest = ""
+    var has_expect = false
+    var after_id = ""
+    var has_after = false
+    var before_id = ""
+    var has_before = false
+    var pos: usize = 3
+    while pos < argc {
+        let opt = cli_arg(pos)
+        if opt == "--json" {
+            json = true
+        } else if !is_get && (opt == "--in-place" || opt == "-i") {
+            in_place = true
+        } else if (is_replace || is_apply) && opt == "--allow-cap-widening" {
+            allow_cap = true
+        } else if !is_get && opt == "-o" {
+            pos += 1
+            if pos >= argc || cli_arg(pos).len == 0 || cli_arg(pos).starts_with("-") {
+                return cli_usage()
+            }
+            out_path = cli_arg(pos)
+        } else if (is_replace || is_delete) && opt == "--expect-digest" {
+            pos += 1
+            if pos >= argc || cli_arg(pos).len == 0 || cli_arg(pos).starts_with("-") {
+                return cli_usage()
+            }
+            expect_digest = cli_arg(pos)
+            has_expect = true
+        } else if (is_replace || is_delete) && cli_ent_match_kv(opt, "--expect-digest") != "" {
+            expect_digest = cli_ent_match_kv(opt, "--expect-digest")
+            has_expect = true
+        } else if is_insert && opt == "--after" {
+            pos += 1
+            if pos >= argc || cli_arg(pos).len == 0 || cli_arg(pos).starts_with("-") {
+                return cli_usage()
+            }
+            after_id = cli_arg(pos)
+            has_after = true
+        } else if is_insert && cli_ent_match_kv(opt, "--after") != "" {
+            after_id = cli_ent_match_kv(opt, "--after")
+            has_after = true
+        } else if is_insert && opt == "--before" {
+            pos += 1
+            if pos >= argc || cli_arg(pos).len == 0 || cli_arg(pos).starts_with("-") {
+                return cli_usage()
+            }
+            before_id = cli_arg(pos)
+            has_before = true
+        } else if is_insert && cli_ent_match_kv(opt, "--before") != "" {
+            before_id = cli_ent_match_kv(opt, "--before")
+            has_before = true
+        } else if opt == "--expect-digest=" || opt == "--after=" || opt == "--before=" {
+            return cli_usage()
+        } else {
+            break
+        }
+        pos += 1
+    }
+    if in_place && out_path != "" {
+        return cli_usage()
+    }
+    if has_after && has_before {
+        return cli_usage()
+    }
+    let need_args: usize = if is_replace {
+        3
+    } else {
+        2
+    }
+    if argc < pos + need_args || argc > pos + need_args + 1 {
+        return cli_usage()
+    }
+    let gidx = pos + need_args
+    if gidx < argc && !cli_ent_is_grammar_arg(cli_arg(gidx)) {
+        return cli_usage()
+    }
+    let file_path = cli_arg(pos)
+    if file_path.len == 0 || (file_path.starts_with("-") && file_path != "-") {
+        return cli_usage()
+    }
+    if in_place && file_path == "-" {
+        eprintln("{}: --in-place cannot be used with stdin (-)", cli_program())
+        return 2
+    }
+    var id = ""
+    var src_path = ""
+    if is_get || is_delete {
+        id = cli_arg(pos + 1)
+    } else if is_replace {
+        id = cli_arg(pos + 1)
+        src_path = cli_arg(pos + 2)
+    } else {
+        src_path = cli_arg(pos + 1)
+    }
+    if (is_get || is_delete || is_replace) && id.len == 0 {
+        return cli_usage()
+    }
+    if (is_replace || is_insert || is_apply) && (src_path.len == 0 || (src_path.starts_with("-") && src_path != "-")) {
+        return cli_usage()
+    }
+    if file_path == "-" && src_path == "-" {
+        eprintln("{}: stdin (-) can only be used for one input", cli_program())
+        return 2
+    }
+    if out_path != "" && (out_path == file_path || (src_path != "" && out_path == src_path)) {
+        eprintln("{}: -o path must differ from input files (use -i for in-place edits)", cli_program())
+        return 2
+    }
+    // Load grammar before touching any lockfile.
+    arena grammar(524288) {
+        var table: str = "kuda.gtsv3raw"
+        var has_custom = false
+        if gidx < argc {
+            table = cli_arg(gidx)
+            has_custom = true
+        }
+        var blob = cli_builtin_grammar()
+        if has_custom || blob.len == 0 {
+            if !fs.exists(table) {
+                eprintln("{}: missing grammar {}", cli_program(), table)
+                return 2
+            }
+            blob = fs.read_file(grammar, table)?
+        }
+        if gtsv3_load(blob) != 0 {
+            eprintln("{}: invalid grammar {}", cli_program(), table)
+            return 2
+        }
+        // For `get`, read target, index, and print declaration or JSON.
+        if is_get {
+            ent_reset()
+            var raw_len: usize
+            if file_path == "-" {
+                raw_len = ent_read_stdin_buf(g_ent_raw[..])
+            } else {
+                raw_len = ent_read_buf(file_path, g_ent_raw[..], false)
+            }
+            let raw = g_ent_raw[0..raw_len]
+            if g_ent_error != 0 || !ent_load(blob, raw, ENT_OURS) || !ent_get_report(id, json) {
+                cli_entity_error(file_path, false)
+                return 1
+            }
+            if !cli_write_stdout(ent_output()) {
+                eprintln("{}: cannot write stdout", cli_program())
+                return 1
+            }
+            return 0
+        }
+        // Read secondary input (replacement snippet, insert snippet, or patch JSON)
+        // before acquiring the sibling file lock.
+        arena held_sec(1048576) {
+            var sec_data: []u8 = b""
+            if is_replace || is_insert || is_apply {
+                let sec_buf = held_sec.alloc_zeroed(ENT_MAX_FILE as usize)
+                ent_reset()
+                var sec_len: usize
+                if src_path == "-" {
+                    sec_len = ent_read_stdin_buf(sec_buf)
+                } else {
+                    sec_len = ent_read_buf(src_path, sec_buf, true)
+                }
+                if g_ent_error != 0 {
+                    cli_entity_error(src_path, false)
+                    return 1
+                }
+                sec_data = sec_buf[0..sec_len]
+            }
+            var lock_buf: [4096]u8
+            var lock_len: usize
+            var lock_held = false
+            if in_place {
+                if !cli_ent_is_regular_non_symlink(file_path, true) {
+                    eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
+                    return 1
+                }
+                lock_len = cli_ent_lock_path(file_path, lock_buf[..])
+                if lock_len == 0 {
+                    eprintln("{}: {}: path too long for in-place lock", cli_program(), file_path)
+                    return 1
+                }
+                let lock_path = lock_buf[0..lock_len].as_str()
+                if !cli_ent_acquire_lock(lock_path) {
+                    eprintln("{}: {}: file is locked (remove {} if stale)", cli_program(), file_path, lock_path)
+                    return 1
+                }
+                lock_held = true
+            }
+            if lock_held {
+                let lock_path = lock_buf[0..lock_len].as_str()
+                defer fs.unlink_checked(lock_path)
+                return cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
+            }
+            return cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
+        }
+    }
+}
+
+func cli_ent_mutate_exec(blob: []u8, file_path: str, out_path: str, id: str, sec_data: []u8, expect_digest: str, has_expect: bool, after_id: str, has_after: bool, before_id: str, has_before: bool, allow_cap: bool, in_place: bool, json: bool, is_replace: bool, is_insert: bool, is_delete: bool, is_apply: bool) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    if in_place && !cli_ent_is_regular_non_symlink(file_path, true) {
+        eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
+        return 1
+    }
+    ent_reset()
+    var init_len: usize
+    if file_path == "-" {
+        init_len = ent_read_stdin_buf(g_ent_raw[..])
+    } else {
+        init_len = ent_read_buf(file_path, g_ent_raw[..], false)
+    }
+    let initial = g_ent_raw[0..init_len]
+    if g_ent_error != 0 {
+        cli_entity_error(file_path, false)
+        return 1
+    }
+    var out_len: usize
+    var res_key: u32
+    var ok = false
+    if is_replace {
+        ok = ent_apply_replace(blob, initial, id, sec_data, expect_digest, has_expect, allow_cap, &mut out_len, &mut res_key)
+    } else if is_insert {
+        ok = ent_apply_insert(blob, initial, sec_data, after_id, has_after, before_id, has_before, "", false, &mut out_len, &mut res_key)
+    } else if is_delete {
+        ok = ent_apply_delete(blob, initial, id, expect_digest, has_expect, &mut out_len)
+    } else {
+        ok = ent_apply_patch(blob, initial, sec_data, allow_cap, &mut out_len)
+    }
+    if !ok || g_ent_error != 0 {
+        cli_entity_error(file_path, false)
+        return 1
+    }
+    let result = ent_work_slice(out_len)
+    let write_file = in_place || out_path != ""
+    let target = if in_place {
+        file_path
+    } else {
+        out_path
+    }
+    if write_file {
+        if !cli_ent_write_atomic(target, result, in_place) {
+            eprintln("{}: {}: cannot write file atomically (target may be a symlink or non-regular file)", cli_program(), target)
+            return 1
+        }
+    }
+    if json {
+        if is_apply {
+            ent_emit_apply_json(!write_file, result)
+        } else if is_replace {
+            ent_emit_op_json(ENT_OP_REPLACE, id, res_key, true, !write_file, result)
+        } else if is_insert {
+            ent_emit_op_json(ENT_OP_INSERT, ent_text(g_ent_keys[res_key].name), res_key, true, !write_file, result)
+        } else {
+            ent_emit_op_json(ENT_OP_DELETE, id, 0, false, !write_file, result)
+        }
+        if !cli_write_stdout(ent_output()) {
+            eprintln("{}: cannot write stdout", cli_program())
+            return 1
+        }
+    } else if !write_file {
+        if !cli_write_stdout(result) {
+            eprintln("{}: cannot write stdout", cli_program())
+            return 1
+        }
+    }
+    return 0
+}
+
 func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc: usize = cli_argc()
     if argc < 2 {
@@ -3931,8 +4455,12 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         var dest: usize
         var pos: usize = 2
         if cmd == "entity" {
-            diff = cli_arg(pos) == "diff"
-            if !diff && cli_arg(pos) != "list" {
+            let sub = cli_arg(pos)
+            if sub == "get" || sub == "replace" || sub == "insert" || sub == "delete" || sub == "apply" {
+                return cli_ent_mutate(sub, argc)?
+            }
+            diff = sub == "diff"
+            if !diff && sub != "list" {
                 return cli_usage()
             }
             pos += 1
