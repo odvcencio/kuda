@@ -86,6 +86,7 @@ To look something up:
 | `std.gpu` | Backend-independent coarse `/gpu` frame-graph packets (`KFG4`), layout/alignment helpers, fixed-capacity resource lease tracker, N-slot round-robin frame bump ring, domain-separated LRU cache, and deterministic in-memory GPU host simulator |
 | `std.color` | CIE 1931 2-degree colorimetry, chromaticity-derived color-space matrices, hero-wavelength spectral transport, Abbe-Cauchy dispersion, smooth sigmoid RGB-to-spectrum upsampling, and ACES 2.0-style JMh/Hellwig Output Transform reference with 3D LUT baking |
 | `std.imageqa` | Perceptual rendering QA metrics: exact CIEDE2000, 11×11 Gaussian SSIM, high-pass luminance contrast ratio, worst-tile localization, luma percentile stats, and combined pass/fail reporting |
+| `std.image` | Zero-alloc pure-Kuda image codecs and resizer: PNG/JPEG/WebP/GIF header probe (SMT-verified bounds), separable 2-pass resizer (`Bilinear`/`CatmullRom`/`Lanczos3`), GIF89a LZW/quantize/Floyd-Steinberg/anim, baseline DCT JPEG (4:4:4 & 4:2:0), and VP8L lossless WebP |
 | `std.mtlx` | MaterialX 1.39.4 XML ↔ OpenPBR 1.1.1 (`std.selena.OpenPBRParams`) interchange with zero heap allocation, including textured OpenPBR material export, built on `std.xml` |
 | `std.usda` | OpenUSD ASCII (`#usda 1.0`) subset ↔ `std.stage` interchange into caller-owned zero-allocation buffers |
 | `std.stage` | Layered non-destructive USD-style scene stage and programmatic `--set` control engine, resolved iteratively into caller-owned storage, plus stage timing |

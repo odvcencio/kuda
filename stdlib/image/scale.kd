@@ -1,0 +1,265 @@
+// std.image — separable 2-pass image resizer (Bilinear, Catmull-Rom, Lanczos-3).
+// Ported from alecharmon/smear libs/scale (MIT License) with caller-owned scratch.
+pkg std.image
+
+import std.math as sm
+
+const ScalePi: f64 = 3.14159265358979323846
+
+@derive(Eq, Debug)
+enum ScaleFilter {
+    Bilinear,
+    CatmullRom,
+    Lanczos3,
+}
+
+func scaleReach(filter: ScaleFilter) -> f64 {
+    return match filter {
+        ScaleFilter.Bilinear => 1.0,
+        ScaleFilter.CatmullRom => 2.0,
+        ScaleFilter.Lanczos3 => 3.0,
+    }
+}
+
+func scaleSinc(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0
+    }
+    let px = ScalePi * x
+    return sm.SinF64(px) / px
+}
+
+func scaleKernel(filter: ScaleFilter, dist: f64) -> f64 {
+    var x = dist
+    if x < 0.0 {
+        x = 0.0 - x
+    }
+    let reach = scaleReach(filter)
+    if x >= reach {
+        return 0.0
+    }
+    if filter == ScaleFilter.Bilinear {
+        return 1.0 - x
+    }
+    if filter == ScaleFilter.CatmullRom {
+        if x < 1.0 {
+            return (1.5 * x - 2.5) * x * x + 1.0
+        }
+        return ((2.5 - 0.5 * x) * x - 4.0) * x + 2.0
+    }
+    return scaleSinc(x) * scaleSinc(x / 3.0)
+}
+
+func scaleClampU8(v: f64) -> u8 {
+    let r = v + 0.5
+    if r <= 0.0 {
+        return 0
+    }
+    if r >= 255.0 {
+        return 255
+    }
+    return r as u8
+}
+
+func scaleClampIndex(i: i64, limit: u32) -> usize {
+    if i <= 0 {
+        return 0
+    }
+    let last = (limit - 1) as i64
+    if i >= last {
+        return (limit - 1) as usize
+    }
+    return i as usize
+}
+
+// Minimum number of f64 elements required in the caller-owned scratch slice.
+func ScaleScratchLen(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, channels: u32) -> usize ! ImageErr {
+    let _srcPx = CheckDimensions(src_w, src_h)?
+    let _dstPx = CheckDimensions(dst_w, dst_h)?
+    if channels != 1 && channels != 3 && channels != 4 {
+        fail ImageErr.InvalidArg
+    }
+    let need: u64 = (dst_w as u64) * (src_h as u64) * (channels as u64)
+    if need > (MaxImagePixels * 4) {
+        fail ImageErr.BoundsExceeded
+    }
+    return need as usize
+}
+
+func scaleResampleInterleaved(src: []u8, src_w: u32, src_h: u32, dst: []mut u8, dst_w: u32, dst_h: u32, scratch: []mut f64, channels: u32, filter: ScaleFilter) -> usize ! ImageErr {
+    let srcPx = CheckDimensions(src_w, src_h)?
+    let dstPx = CheckDimensions(dst_w, dst_h)?
+    if channels != 1 && channels != 3 && channels != 4 {
+        fail ImageErr.InvalidArg
+    }
+    let ch = channels as usize
+    let srcNeed: usize = (srcPx as usize) * ch
+    let dstNeed: usize = (dstPx as usize) * ch
+    let scratchNeed = ScaleScratchLen(src_w, src_h, dst_w, dst_h, channels)?
+    if src.len < srcNeed {
+        fail ImageErr.Truncated
+    }
+    if dst.len < dstNeed || scratch.len < scratchNeed {
+        fail ImageErr.Short
+    }
+    // Fast exact-copy path when dimensions match.
+    if src_w == dst_w && src_h == dst_h {
+        var i: usize
+        while i < dstNeed {
+            dst[i] = src[i]
+            i += 1
+        }
+        return dstNeed
+    }
+    let reach = scaleReach(filter)
+    let ratioX = (src_w as f64) / (dst_w as f64)
+    let wideX = if ratioX > 1.0 {
+        ratioX
+    } else {
+        1.0
+    }
+    let radiusX = reach * wideX
+    let dw = dst_w as usize
+    let sw = src_w as usize
+    let sh = src_h as usize
+    let dh = dst_h as usize
+    // Pass 1: horizontal resampling (src_w -> dst_w) into scratch [sh * dw * ch].
+    var dx: usize
+    while dx < dw {
+        let centerX = ((dx as f64) + 0.5) * ratioX - 0.5
+        let firstX = (sm.FloorF64(centerX - radiusX) as i64) + 1
+        let lastX = sm.CeilF64(centerX + radiusX) as i64
+        var wSum: f64
+        var sxI = firstX
+        while sxI < lastX {
+            wSum += scaleKernel(filter, ((sxI as f64) - centerX) / wideX)
+            sxI += 1
+        }
+        let invSum = if wSum == 0.0 {
+            0.0
+        } else {
+            1.0 / wSum
+        }
+        let nearX = scaleClampIndex(sm.RoundF64(centerX) as i64, src_w)
+        var sy: usize
+        while sy < sh {
+            let srcRow = sy * sw * ch
+            let midBase = (sy * dw + dx) * ch
+            if wSum == 0.0 {
+                var c: usize
+                while c < ch {
+                    scratch[midBase + c] = src[srcRow + nearX * ch + c] as f64
+                    c += 1
+                }
+            } else {
+                var c: usize
+                while c < ch {
+                    scratch[midBase + c] = 0.0
+                    c += 1
+                }
+                var kx = firstX
+                while kx < lastX {
+                    let wt = scaleKernel(filter, ((kx as f64) - centerX) / wideX)
+                    if wt != 0.0 {
+                        let sxi = scaleClampIndex(kx, src_w)
+                        let sBase = srcRow + sxi * ch
+                        var c2: usize
+                        while c2 < ch {
+                            scratch[midBase + c2] += wt * (src[sBase + c2] as f64)
+                            c2 += 1
+                        }
+                    }
+                    kx += 1
+                }
+                var c3: usize
+                while c3 < ch {
+                    scratch[midBase + c3] *= invSum
+                    c3 += 1
+                }
+            }
+            sy += 1
+        }
+        dx += 1
+    }
+    // Pass 2: vertical resampling (src_h -> dst_h) from scratch into clamped u8 dst.
+    let ratioY = (src_h as f64) / (dst_h as f64)
+    let wideY = if ratioY > 1.0 {
+        ratioY
+    } else {
+        1.0
+    }
+    let radiusY = reach * wideY
+    var dy: usize
+    while dy < dh {
+        let centerY = ((dy as f64) + 0.5) * ratioY - 0.5
+        let firstY = (sm.FloorF64(centerY - radiusY) as i64) + 1
+        let lastY = sm.CeilF64(centerY + radiusY) as i64
+        var wSumY: f64
+        var syI = firstY
+        while syI < lastY {
+            wSumY += scaleKernel(filter, ((syI as f64) - centerY) / wideY)
+            syI += 1
+        }
+        let invSumY = if wSumY == 0.0 {
+            0.0
+        } else {
+            1.0 / wSumY
+        }
+        let nearY = scaleClampIndex(sm.RoundF64(centerY) as i64, src_h)
+        var x: usize
+        while x < dw {
+            let dstBase = (dy * dw + x) * ch
+            if wSumY == 0.0 {
+                let midBase = (nearY * dw + x) * ch
+                var c: usize
+                while c < ch {
+                    dst[dstBase + c] = scaleClampU8(scratch[midBase + c])
+                    c += 1
+                }
+            } else {
+                var acc0: f64
+                var acc1: f64
+                var acc2: f64
+                var acc3: f64
+                var ky = firstY
+                while ky < lastY {
+                    let wt = scaleKernel(filter, ((ky as f64) - centerY) / wideY)
+                    if wt != 0.0 {
+                        let syi = scaleClampIndex(ky, src_h)
+                        let mBase = (syi * dw + x) * ch
+                        acc0 += wt * scratch[mBase]
+                        if ch >= 3 {
+                            acc1 += wt * scratch[mBase + 1]
+                            acc2 += wt * scratch[mBase + 2]
+                        }
+                        if ch == 4 {
+                            acc3 += wt * scratch[mBase + 3]
+                        }
+                    }
+                    ky += 1
+                }
+                dst[dstBase] = scaleClampU8(acc0 * invSumY)
+                if ch >= 3 {
+                    dst[dstBase + 1] = scaleClampU8(acc1 * invSumY)
+                    dst[dstBase + 2] = scaleClampU8(acc2 * invSumY)
+                }
+                if ch == 4 {
+                    dst[dstBase + 3] = scaleClampU8(acc3 * invSumY)
+                }
+            }
+            x += 1
+        }
+        dy += 1
+    }
+    return dstNeed
+}
+
+// Resize a single 8-bit plane into caller-owned dst and scratch buffers.
+func ScalePlane(src: []u8, src_w: u32, src_h: u32, dst: []mut u8, dst_w: u32, dst_h: u32, scratch: []mut f64, filter: ScaleFilter) -> usize ! ImageErr {
+    return scaleResampleInterleaved(src, src_w, src_h, dst, dst_w, dst_h, scratch, 1, filter)
+}
+
+// Resize an interleaved RGBA8 image into caller-owned dst and scratch buffers.
+func ScaleRgba8(src: []u8, src_w: u32, src_h: u32, dst: []mut u8, dst_w: u32, dst_h: u32, scratch: []mut f64, filter: ScaleFilter) -> usize ! ImageErr {
+    return scaleResampleInterleaved(src, src_w, src_h, dst, dst_w, dst_h, scratch, 4, filter)
+}

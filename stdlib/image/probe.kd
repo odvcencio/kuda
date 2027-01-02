@@ -1,0 +1,454 @@
+// std.image — image container probing, format detection, and verified bounds.
+pkg std.image
+
+const (
+    MaxImageSide: u32 = 16384
+    MaxImagePixels: u64 = 67108864
+)
+
+@derive(Eq, Debug)
+enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+}
+
+@derive(Eq, Debug)
+enum ImageErr {
+    Truncated,
+    Short,
+    BadMagic,
+    BadHeader,
+    Unsupported,
+    BoundsExceeded,
+    BadData,
+    BadQuality,
+    InvalidArg,
+}
+
+@derive(Eq, Debug)
+struct ImageInfo {
+    format: ImageFormat,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    is_animated: bool,
+    is_lossless: bool,
+    bit_depth: u8,
+}
+
+// Validate image dimensions against MaxImageSide and MaxImagePixels without overflow.
+func CheckDimensions(width: u32, height: u32) -> u64 ! ImageErr {
+    if width == 0 || height == 0 {
+        fail ImageErr.BadHeader
+    }
+    if width > MaxImageSide || height > MaxImageSide {
+        fail ImageErr.BoundsExceeded
+    }
+    let pixels: u64 = (width as u64) * (height as u64)
+    if pixels > MaxImagePixels {
+        fail ImageErr.BoundsExceeded
+    }
+    return pixels
+}
+
+func readU16BE(data: []u8, at: usize) -> u16 {
+    if at >= data.len || data.len - at < 2 {
+        return 0
+    }
+    return (((data[at] as u16) << 8) | (data[at + 1] as u16))
+}
+
+func readU16LE(data: []u8, at: usize) -> u16 {
+    if at >= data.len || data.len - at < 2 {
+        return 0
+    }
+    return ((data[at] as u16) | ((data[at + 1] as u16) << 8))
+}
+
+func readU24LE(data: []u8, at: usize) -> u32 {
+    if at >= data.len || data.len - at < 3 {
+        return 0
+    }
+    return ((data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16))
+}
+
+func readU32BE(data: []u8, at: usize) -> u32 {
+    if at >= data.len || data.len - at < 4 {
+        return 0
+    }
+    return (((data[at] as u32) << 24) | ((data[at + 1] as u32) << 16) | ((data[at + 2] as u32) << 8) | (data[at + 3] as u32))
+}
+
+func readU32LE(data: []u8, at: usize) -> u32 {
+    if at >= data.len || data.len - at < 4 {
+        return 0
+    }
+    return ((data[at] as u32) | ((data[at + 1] as u32) << 8) | ((data[at + 2] as u32) << 16) | ((data[at + 3] as u32) << 24))
+}
+
+func probeIsPng(data: []u8) -> bool {
+    if data.len < 8 {
+        return false
+    }
+    return data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4e && data[3] == 0x47 && data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a
+}
+
+func probePng(data: []u8) -> ImageInfo ! ImageErr {
+    if data.len < 33 {
+        fail ImageErr.Truncated
+    }
+    let ihdrLen = readU32BE(data, 8)
+    if ihdrLen != 13 || data[12] != 0x49 || data[13] != 0x48 || data[14] != 0x44 || data[15] != 0x52 {
+        fail ImageErr.BadHeader
+    }
+    let w = readU32BE(data, 16)
+    let h = readU32BE(data, 20)
+    let _px = CheckDimensions(w, h)?
+    let bitDepth = data[24]
+    let colorType = data[25]
+    let compression = data[26]
+    let filterMethod = data[27]
+    let interlace = data[28]
+    // PNG 3 spec §11.2.2: valid (color_type, bit_depth) combinations and methods.
+    var validCombo = false
+    if colorType == 0 {
+        validCombo = bitDepth == 1 || bitDepth == 2 || bitDepth == 4 || bitDepth == 8 || bitDepth == 16
+    } else if colorType == 2 || colorType == 4 || colorType == 6 {
+        validCombo = bitDepth == 8 || bitDepth == 16
+    } else if colorType == 3 {
+        validCombo = bitDepth == 1 || bitDepth == 2 || bitDepth == 4 || bitDepth == 8
+    }
+    if !validCombo || compression != 0 || filterMethod != 0 || interlace > 1 {
+        fail ImageErr.BadHeader
+    }
+    var hasAlpha = colorType == 4 || colorType == 6
+    var isAnim = false
+    // Scan ancillary chunks up to IDAT to detect tRNS alpha and APNG acTL.
+    var pos: usize = 33
+    while pos + 12 <= data.len {
+        let clen = readU32BE(data, pos) as usize
+        if clen > data.len - pos - 12 {
+            break
+        }
+        let c0 = data[pos + 4]
+        let c1 = data[pos + 5]
+        let c2 = data[pos + 6]
+        let c3 = data[pos + 7]
+        if c0 == 0x49 && c1 == 0x44 && c2 == 0x41 && c3 == 0x54 {
+            break
+        }
+        if c0 == 0x74 && c1 == 0x52 && c2 == 0x4e && c3 == 0x53 {
+            hasAlpha = true
+        }
+        if c0 == 0x61 && c1 == 0x63 && c2 == 0x54 && c3 == 0x4c {
+            isAnim = true
+        }
+        pos = pos + 12 + clen
+    }
+    return ImageInfo.{ format: ImageFormat.Png, width: w, height: h, has_alpha: hasAlpha, is_animated: isAnim, is_lossless: true, bit_depth: bitDepth }
+}
+
+func probeIsJpeg(data: []u8) -> bool {
+    return data.len >= 2 && data[0] == 0xff && data[1] == 0xd8
+}
+
+func probeJpeg(data: []u8) -> ImageInfo ! ImageErr {
+    var pos: usize = 2
+    while pos < data.len {
+        if data[pos] != 0xff {
+            fail ImageErr.BadHeader
+        }
+        while pos < data.len && data[pos] == 0xff {
+            pos += 1
+        }
+        if pos >= data.len {
+            fail ImageErr.Truncated
+        }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+            continue
+        }
+        if marker == 0xd9 || marker == 0xda {
+            fail ImageErr.BadHeader
+        }
+        if data.len - pos < 2 {
+            fail ImageErr.Truncated
+        }
+        let segLen = readU16BE(data, pos) as usize
+        if segLen < 2 || segLen > data.len - pos {
+            fail ImageErr.Truncated
+        }
+        // SOF0 (baseline DCT) or SOF2 (progressive DCT)
+        if marker == 0xc0 || marker == 0xc2 {
+            if segLen < 8 {
+                fail ImageErr.BadHeader
+            }
+            let precision = data[pos + 2]
+            let h = readU16BE(data, pos + 3) as u32
+            let w = readU16BE(data, pos + 5) as u32
+            let comps = data[pos + 7]
+            if comps != 1 && comps != 3 && comps != 4 {
+                fail ImageErr.Unsupported
+            }
+            let _px = CheckDimensions(w, h)?
+            if segLen < (8 + (comps as usize) * 3) {
+                fail ImageErr.BadHeader
+            }
+            return ImageInfo.{ format: ImageFormat.Jpeg, width: w, height: h, has_alpha: false, is_animated: false, is_lossless: false, bit_depth: precision }
+        }
+        pos += segLen
+    }
+    fail ImageErr.Truncated
+}
+
+func probeIsGif(data: []u8) -> bool {
+    if data.len < 6 {
+        return false
+    }
+    return data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x38 && (data[4] == 0x37 || data[4] == 0x39) && data[5] == 0x61
+}
+
+func probeGifSkipSubBlocks(data: []u8, start: usize) -> usize ! ImageErr {
+    var pos = start
+    while pos < data.len {
+        let blockLen = data[pos] as usize
+        pos += 1
+        if blockLen == 0 {
+            return pos
+        }
+        if blockLen > data.len - pos {
+            fail ImageErr.Truncated
+        }
+        pos += blockLen
+    }
+    fail ImageErr.Truncated
+}
+
+func probeGif(data: []u8) -> ImageInfo ! ImageErr {
+    if data.len < 13 {
+        fail ImageErr.Truncated
+    }
+    let w = readU16LE(data, 6) as u32
+    let h = readU16LE(data, 8) as u32
+    let _px = CheckDimensions(w, h)?
+    let packed = data[10]
+    var pos: usize = 13
+    if (packed & 0x80) != 0 {
+        let gctEntries: usize = 1 << (((packed & 0x07) + 1) as usize)
+        let gctBytes = gctEntries * 3
+        if gctBytes > data.len - pos {
+            fail ImageErr.Truncated
+        }
+        pos += gctBytes
+    }
+    var hasAlpha = false
+    var frames: u32
+    while pos < data.len && (!hasAlpha || frames < 2) {
+        let tag = data[pos]
+        pos += 1
+        if tag == 0x3b {
+            break
+        } else if tag == 0x21 {
+            if pos >= data.len {
+                fail ImageErr.Truncated
+            }
+            let extLabel = data[pos]
+            pos += 1
+            if extLabel == 0xf9 && pos + 5 <= data.len && data[pos] == 4 {
+                if (data[pos + 1] & 0x01) != 0 {
+                    hasAlpha = true
+                }
+            }
+            pos = probeGifSkipSubBlocks(data, pos)?
+        } else if tag == 0x2c {
+            if data.len - pos < 9 {
+                fail ImageErr.Truncated
+            }
+            let imgPacked = data[pos + 8]
+            pos += 9
+            if (imgPacked & 0x80) != 0 {
+                let lctEntries: usize = 1 << (((imgPacked & 0x07) + 1) as usize)
+                let lctBytes = lctEntries * 3
+                if lctBytes > data.len - pos {
+                    fail ImageErr.Truncated
+                }
+                pos += lctBytes
+            }
+            if pos >= data.len {
+                fail ImageErr.Truncated
+            }
+            // Skip LZW minimum code size byte and data sub-blocks.
+            pos += 1
+            pos = probeGifSkipSubBlocks(data, pos)?
+            frames += 1
+        } else {
+            fail ImageErr.BadHeader
+        }
+    }
+    return ImageInfo.{ format: ImageFormat.Gif, width: w, height: h, has_alpha: hasAlpha, is_animated: frames > 1, is_lossless: true, bit_depth: 8 }
+}
+
+func probeIsWebp(data: []u8) -> bool {
+    if data.len < 12 {
+        return false
+    }
+    return data[0] == 0x52 && data[1] == 0x49 && data[2] == 0x46 && data[3] == 0x46 && data[8] == 0x57 && data[9] == 0x45 && data[10] == 0x42 && data[11] == 0x50
+}
+
+func probeVp8ChunkHeader(data: []u8) -> (u32, u32) ! ImageErr {
+    // RFC 6386 section 9.1: 3-byte frame tag + 3-byte start code 0x9d 0x01 0x2a + w16 + h16
+    if data.len < 10 {
+        fail ImageErr.Truncated
+    }
+    if (data[0] & 0x01) != 0 {
+        fail ImageErr.BadHeader
+    }
+    if data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
+        fail ImageErr.BadHeader
+    }
+    let w = (readU16LE(data, 6) & 0x3fff) as u32
+    let h = (readU16LE(data, 8) & 0x3fff) as u32
+    let _px = CheckDimensions(w, h)?
+    return (w, h)
+}
+
+func probeVp8lChunkHeader(data: []u8) -> (u32, u32, bool) ! ImageErr {
+    // RFC 9649 section 3.4: 0x2f + 14-bit (w-1) + 14-bit (h-1) + 1-bit alpha + 3-bit version (0)
+    if data.len < 5 {
+        fail ImageErr.Truncated
+    }
+    if data[0] != 0x2f {
+        fail ImageErr.BadHeader
+    }
+    let v = readU32LE(data, 1)
+    if (v >> 29) != 0 {
+        fail ImageErr.Unsupported
+    }
+    let w = (v & 0x3fff) + 1
+    let h = ((v >> 14) & 0x3fff) + 1
+    let hasAlpha = ((v >> 28) & 1) != 0
+    let _px = CheckDimensions(w, h)?
+    return (w, h, hasAlpha)
+}
+
+func probeWebp(data: []u8) -> ImageInfo ! ImageErr {
+    let riffSize = readU32LE(data, 4) as u64
+    if riffSize < 12 {
+        fail ImageErr.BadHeader
+    }
+    if riffSize > (data.len as u64) - 8 {
+        fail ImageErr.Truncated
+    }
+    let end: usize = (riffSize + 8) as usize
+    if end - 12 < 8 {
+        fail ImageErr.Truncated
+    }
+    let tag0 = data[12]
+    let tag1 = data[13]
+    let tag2 = data[14]
+    let tag3 = data[15]
+    let chunkSize = readU32LE(data, 16) as u64
+    if chunkSize > ((end - 20) as u64) {
+        fail ImageErr.Truncated
+    }
+    let payloadEnd = 20 + (chunkSize as usize)
+    // "VP8 " (lossy keyframe)
+    if tag0 == 0x56 && tag1 == 0x50 && tag2 == 0x38 && tag3 == 0x20 {
+        let (w, h) = probeVp8ChunkHeader(data[20..payloadEnd])?
+        return ImageInfo.{ format: ImageFormat.Webp, width: w, height: h, has_alpha: false, is_animated: false, is_lossless: false, bit_depth: 8 }
+    }
+    // "VP8L" (lossless)
+    if tag0 == 0x56 && tag1 == 0x50 && tag2 == 0x38 && tag3 == 0x4c {
+        let (w, h, hasAlpha) = probeVp8lChunkHeader(data[20..payloadEnd])?
+        return ImageInfo.{ format: ImageFormat.Webp, width: w, height: h, has_alpha: hasAlpha, is_animated: false, is_lossless: true, bit_depth: 8 }
+    }
+    // "VP8X" (extended container)
+    if tag0 == 0x56 && tag1 == 0x50 && tag2 == 0x38 && tag3 == 0x58 {
+        if chunkSize < 10 {
+            fail ImageErr.BadHeader
+        }
+        let flags = data[20]
+        let hasAlpha = (flags & 0x10) != 0
+        let isAnim = (flags & 0x02) != 0
+        let w = readU24LE(data, 24) + 1
+        let h = readU24LE(data, 27) + 1
+        let _px = CheckDimensions(w, h)?
+        var isLossless = false
+        var pos = payloadEnd + ((chunkSize as usize) & 1)
+        while pos + 8 <= end {
+            let ct0 = data[pos]
+            let ct1 = data[pos + 1]
+            let ct2 = data[pos + 2]
+            let ct3 = data[pos + 3]
+            let cs = readU32LE(data, pos + 4) as u64
+            if cs > ((end - pos - 8) as u64) {
+                fail ImageErr.Truncated
+            }
+            if ct0 == 0x56 && ct1 == 0x50 && ct2 == 0x38 && ct3 == 0x4c {
+                isLossless = true
+                break
+            }
+            if ct0 == 0x56 && ct1 == 0x50 && ct2 == 0x38 && ct3 == 0x20 {
+                break
+            }
+            let step = 8 + (cs as usize) + ((cs as usize) & 1)
+            if step > end - pos {
+                break
+            }
+            pos += step
+        }
+        return ImageInfo.{ format: ImageFormat.Webp, width: w, height: h, has_alpha: hasAlpha, is_animated: isAnim, is_lossless: isLossless, bit_depth: 8 }
+    }
+    fail ImageErr.BadHeader
+}
+
+// Probe PNG, JPEG (SOF0/SOF2), WebP (VP8/VP8L/VP8X), or GIF (87a/89a) headers.
+func Probe(data: []u8) -> ImageInfo ! ImageErr {
+    if data.len < 2 {
+        fail ImageErr.Truncated
+    }
+    if probeIsPng(data) {
+        return probePng(data)
+    }
+    if probeIsJpeg(data) {
+        return probeJpeg(data)
+    }
+    if probeIsGif(data) {
+        return probeGif(data)
+    }
+    if probeIsWebp(data) {
+        return probeWebp(data)
+    }
+    fail ImageErr.BadMagic
+}
+
+verify "image_dims_within_bounds"(wIn: u16, hIn: u16) {
+    let w = wIn as u64
+    let h = hIn as u64
+    let sideOk = w >= 1u64 && h >= 1u64 && w <= 16384u64 && h <= 16384u64
+    let px = w * h
+    let bounded = sideOk && px <= 67108864u64
+    verify.invariant(!sideOk || px >= 1u64, "valid dimensions produce at least 1 pixel")
+    verify.invariant(!bounded || px * 4u64 <= 268435456u64, "bounded RGBA8 byte count stays within 256 MiB")
+}
+
+verify "image_rgba_bytes_fit_u32"(wIn: u32, hIn: u32) {
+    let w = wIn as u64
+    let h = hIn as u64
+    let sideOk = w >= 1u64 && h >= 1u64 && w <= 16384u64 && h <= 16384u64
+    let px = w * h
+    verify.invariant(!sideOk || px > 67108864u64 || (px * 4u64) <= 0xffffffffu64, "bounded RGBA8 byte size fits in u32")
+}
+
+verify "image_chunk_bounds_safe"(endIn: u32, atIn: u32, sizeIn: u32) {
+    let end = endIn as u64
+    let at = atIn as u64
+    let size = sizeIn as u64
+    let hdrEnd = at + 8u64
+    verify.invariant(hdrEnd + size > end || hdrEnd <= end, "payload inside container implies chunk header inside container")
+    verify.invariant(hdrEnd > end || at <= end, "chunk header inside container implies chunk start inside container")
+    verify.invariant(hdrEnd > end || end >= 8u64, "valid chunk header implies container has at least 8 bytes")
+}

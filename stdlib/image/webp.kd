@@ -1,0 +1,1622 @@
+// std.image — RIFF/WebP container, VP8 keyframe header probe (RFC 6386), and
+// full VP8L lossless encoder/decoder (RFC 9649 section 3, bit-exact).
+// Ported from alecharmon/smear libs/webp (MIT License + RFC 6386 BSD notice).
+// Zero-alloc caller-owned buffers.
+pkg std.image
+
+const WebpLengthOrder: [19]u8 = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+// RFC 9649 figure 20: 2D neighborhood distance map (y * 16 + x + 7).
+const WebpNearMap: [120]u8 = [23, 8, 24, 22, 39, 9, 40, 38, 25, 21, 41, 37, 55, 10, 56, 54, 26, 20, 57, 53, 42, 36, 71, 11, 72, 70, 27, 19, 58, 52, 73, 69, 43, 35, 87, 74, 68, 59, 51, 12, 88, 86, 28, 18, 89, 85, 44, 34, 75, 67, 90, 84, 60, 50, 103, 13, 104, 102, 29, 17, 105, 101, 45, 33, 91, 83, 76, 66, 106, 100, 61, 49, 119, 14, 120, 118, 92, 82, 30, 16, 107, 99, 77, 65, 121, 117, 46, 32, 122, 116, 62, 48, 108, 98, 93, 81, 15, 123, 115, 78, 64, 31, 47, 109, 97, 63, 124, 114, 94, 80, 79, 125, 113, 110, 96, 95, 126, 112, 111, 127]
+
+const (
+    WebpCacheFactor: u32 = 0x1e35a7bd
+    WebpBlackArgb: u32 = 0xff000000
+    WebpMaxHuffBits: usize = 15
+    WebpHuffRootBits: u32 = 8
+    WebpHuffRootSize: usize = 256
+    WebpMaxCodeLen: usize = 2328
+)
+
+@derive(Eq, Debug)
+struct WebpInfo {
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    is_lossless: bool,
+    is_animated: bool,
+}
+
+@derive(Eq, Debug)
+struct WebpDecodeResult {
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    bytes_written: usize,
+}
+
+// Probe a RIFF/WebP container (VP8 keyframe, VP8L lossless, or VP8X extended).
+func ProbeWebp(data: []u8) -> WebpInfo ! ImageErr {
+    if !probeIsWebp(data) {
+        fail ImageErr.BadMagic
+    }
+    let info = probeWebp(data)?
+    return WebpInfo.{ width: info.width, height: info.height, has_alpha: info.has_alpha, is_lossless: info.is_lossless, is_animated: info.is_animated }
+}
+
+// Recommended caller-owned scratch length (in u32 words) for DecodeWebp.
+func WebpScratchLen(width: u32, height: u32) -> usize ! ImageErr {
+    let pixels = CheckDimensions(width, height)?
+    // Reserve: main ARGB image + transform/meta images + Huffman tables + color cache.
+    let extra: u64 = 131072
+    let need: u64 = pixels * 3 + extra
+    if need > 0xffffffff {
+        fail ImageErr.BoundsExceeded
+    }
+    return need as usize
+}
+
+// ---- Bit reader/writer (LSB-first, RFC 9649) ----
+struct WebpBitWriter {
+    out: []mut u8,
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+func webpPutBits(w: &mut WebpBitWriter, val: u64, nbits: u32) -> void ! ImageErr {
+    if nbits == 0 {
+        return
+    }
+    let mask: u64 = if nbits >= 64 {
+        0xffffffffffffffffu64
+    } else {
+        (1u64 << (nbits as u64)) - 1
+    }
+    w.acc |= ((val & mask) << (w.bits as u64))
+    w.bits += nbits
+    while w.bits >= 8 {
+        if w.pos >= w.out.len {
+            fail ImageErr.Short
+        }
+        w.out[w.pos] = (w.acc & 0xff) as u8
+        w.pos += 1
+        w.acc >>= 8
+        w.bits -= 8
+    }
+}
+
+func webpFlushBits(w: &mut WebpBitWriter) -> void ! ImageErr {
+    if w.bits > 0 {
+        if w.pos >= w.out.len {
+            fail ImageErr.Short
+        }
+        w.out[w.pos] = (w.acc & 0xff) as u8
+        w.pos += 1
+        w.acc = 0
+        w.bits = 0
+    }
+}
+
+func webpReverseBits(code: u32, nbits: u32) -> u32 {
+    var r: u32
+    var v = code
+    var i: u32
+    while i < nbits {
+        r = (r << 1) | (v & 1)
+        v >>= 1
+        i += 1
+    }
+    return r
+}
+
+struct WebpBitReader {
+    data: []u8,
+    pos: usize,
+    acc: u64,
+    have: u32,
+    over: bool,
+}
+
+func webpRefill(r: &mut WebpBitReader) {
+    while r.have <= 56 {
+        if r.pos < r.data.len {
+            r.acc |= ((r.data[r.pos] as u64) << (r.have as u64))
+            r.pos += 1
+            r.have += 8
+        } else {
+            break
+        }
+    }
+}
+
+func webpPeekBits(r: &mut WebpBitReader, n: u32) -> u64 {
+    if r.have < n {
+        webpRefill(r)
+    }
+    if n == 0 {
+        return 0
+    }
+    let mask: u64 = (1u64 << (n as u64)) - 1
+    return r.acc & mask
+}
+
+func webpDropBits(r: &mut WebpBitReader, n: u32) -> void ! ImageErr {
+    if r.have < n {
+        webpRefill(r)
+    }
+    if r.have < n {
+        r.over = true
+        fail ImageErr.Truncated
+    }
+    r.acc = r.acc >> (n as u64)
+    r.have -= n
+}
+
+func webpReadBits(r: &mut WebpBitReader, n: u32) -> u64 ! ImageErr {
+    if n == 0 {
+        return 0
+    }
+    if r.have < n {
+        webpRefill(r)
+    }
+    if r.have < n {
+        r.over = true
+        fail ImageErr.Truncated
+    }
+    let mask: u64 = (1u64 << (n as u64)) - 1
+    let v = r.acc & mask
+    r.acc = r.acc >> (n as u64)
+    r.have -= n
+    return v
+}
+
+// ---- Length-limited canonical Huffman encoder ----
+struct WebpHuffNode {
+    freq: u64,
+    left: i32,
+    right: i32,
+    sym: i32,
+}
+
+func webpBuildCodeLengths(counts: []u32, size: usize, maxBits: usize, lens: []mut u8) {
+    var i: usize
+    while i < size {
+        lens[i] = 0
+        i += 1
+    }
+    var activeSyms: [280]usize
+    var activeFreqs: [280]u64
+    var activeCount: usize
+    i = 0
+    while i < size {
+        if counts[i] > 0 {
+            activeSyms[activeCount] = i
+            activeFreqs[activeCount] = counts[i] as u64
+            activeCount += 1
+        }
+        i += 1
+    }
+    if activeCount == 0 {
+        return
+    }
+    if activeCount == 1 {
+        lens[activeSyms[0]] = 1
+        return
+    }
+    // Sort active symbols by frequency descending (insertion sort, N <= 280).
+    var a: usize = 1
+    while a < activeCount {
+        let kf = activeFreqs[a]
+        let ks = activeSyms[a]
+        var b = a
+        while b > 0 && activeFreqs[b - 1] < kf {
+            activeFreqs[b] = activeFreqs[b - 1]
+            activeSyms[b] = activeSyms[b - 1]
+            b -= 1
+        }
+        activeFreqs[b] = kf
+        activeSyms[b] = ks
+        a += 1
+    }
+    // Build Huffman tree (max 2*280 = 560 nodes).
+    var nodes: [560]WebpHuffNode
+    var alive: [560]bool
+    var nodeCount: usize = activeCount
+    i = 0
+    while i < activeCount {
+        nodes[i] = WebpHuffNode.{ freq: activeFreqs[i], left: -1, right: -1, sym: activeSyms[i] as i32 }
+        alive[i] = true
+        i += 1
+    }
+    var remaining = activeCount
+    while remaining > 1 {
+        var m1: usize
+        var m2: usize
+        var f1: u64 = 0xffffffffffffffffu64
+        var f2: u64 = 0xffffffffffffffffu64
+        var j: usize
+        while j < nodeCount {
+            if alive[j] {
+                let fj = nodes[j].freq
+                if fj < f1 {
+                    f2 = f1
+                    m2 = m1
+                    f1 = fj
+                    m1 = j
+                } else if fj < f2 {
+                    f2 = fj
+                    m2 = j
+                }
+            }
+            j += 1
+        }
+        alive[m1] = false
+        alive[m2] = false
+        nodes[nodeCount] = WebpHuffNode.{ freq: f1 + f2, left: m1 as i32, right: m2 as i32, sym: -1 }
+        alive[nodeCount] = true
+        nodeCount += 1
+        remaining -= 1
+    }
+    // Iterative DFS to compute symbol depths.
+    var stackNode: [560]usize
+    var stackDepth: [560]usize
+    var sp: usize = 1
+    stackNode[0] = nodeCount - 1
+    stackDepth[0] = 0
+    var blCount: [32]usize
+    var maxObs: usize
+    while sp > 0 {
+        sp -= 1
+        let idx = stackNode[sp]
+        let dep = stackDepth[sp]
+        let nd = nodes[idx]
+        if nd.sym >= 0 {
+            let dRaw: usize = if dep == 0 {
+                1
+            } else {
+                dep
+            }
+            let d: usize = if dRaw > 31 {
+                31
+            } else {
+                dRaw
+            }
+            if d > maxObs {
+                maxObs = d
+            }
+            blCount[d] += 1
+        } else {
+            if nd.left >= 0 {
+                stackNode[sp] = nd.left as usize
+                stackDepth[sp] = dep + 1
+                sp += 1
+            }
+            if nd.right >= 0 {
+                stackNode[sp] = nd.right as usize
+                stackDepth[sp] = dep + 1
+                sp += 1
+            }
+        }
+    }
+    // Limit lengths to maxBits preserving exact Kraft sum == 2^maxBits.
+    if maxObs > maxBits {
+        var l: usize = maxObs
+        while l > maxBits {
+            blCount[maxBits] += blCount[l]
+            blCount[l] = 0
+            l -= 1
+        }
+        let target: u64 = 1u64 << (maxBits as u64)
+        var guardIter: usize
+        while guardIter < 4096 {
+            guardIter += 1
+            var kraft: u64
+            var k: usize = 1
+            while k <= maxBits {
+                kraft += (blCount[k] as u64) << ((maxBits - k) as u64)
+                k += 1
+            }
+            if kraft == target {
+                break
+            }
+            if kraft > target {
+                let excess = kraft - target
+                var picked: usize
+                var j = maxBits - 1
+                while j >= 1 {
+                    if blCount[j] > 0 {
+                        let step: u64 = 1u64 << ((maxBits - j - 1) as u64)
+                        if step <= excess {
+                            picked = j
+                            break
+                        }
+                    }
+                    j -= 1
+                }
+                if picked == 0 {
+                    var j2 = maxBits - 1
+                    while j2 >= 1 {
+                        if blCount[j2] > 0 {
+                            picked = j2
+                            break
+                        }
+                        j2 -= 1
+                    }
+                }
+                if picked == 0 {
+                    break
+                }
+                blCount[picked] -= 1
+                blCount[picked + 1] += 1
+            } else {
+                let deficit = target - kraft
+                var picked: usize
+                var j = maxBits
+                while j >= 2 {
+                    if blCount[j] > 0 {
+                        let step: u64 = 1u64 << ((maxBits - j) as u64)
+                        if step <= deficit {
+                            picked = j
+                            break
+                        }
+                    }
+                    j -= 1
+                }
+                if picked == 0 {
+                    break
+                }
+                blCount[picked] -= 1
+                blCount[picked - 1] += 1
+            }
+        }
+    }
+    // Assign shortest lengths to highest-frequency symbols (activeSyms is sorted desc).
+    var symIdx: usize
+    var len: usize = 1
+    while len <= maxBits {
+        var c = blCount[len]
+        while c > 0 && symIdx < activeCount {
+            lens[activeSyms[symIdx]] = len as u8
+            symIdx += 1
+            c -= 1
+        }
+        len += 1
+    }
+}
+
+func webpBuildEncCodes(lens: []u8, size: usize, codes: []mut u32) {
+    var blCount: [16]u32
+    var i: usize
+    while i < size {
+        let l = lens[i] as usize
+        if l < 16 {
+            blCount[l] += 1
+        }
+        i += 1
+    }
+    var nextCode: [17]u32
+    var code: u32
+    var bits: usize = 1
+    while bits <= 15 {
+        code = (code + blCount[bits - 1]) << 1
+        nextCode[bits] = code
+        bits += 1
+    }
+    i = 0
+    while i < size {
+        let l = lens[i] as u32
+        if l == 0 {
+            codes[i] = 0
+        } else {
+            let rev = webpReverseBits(nextCode[l as usize], l)
+            codes[i] = (rev << 8) | l
+            nextCode[l as usize] += 1
+        }
+        i += 1
+    }
+}
+
+func webpWriteCodeLengths(w: &mut WebpBitWriter, lens: []u8, size: usize) -> void ! ImageErr {
+    var items: [280]u32
+    var itemCount: usize
+    var clCounts: [19]u32
+    var i: usize
+    while i < size {
+        let v = lens[i] as u32
+        var run: usize = 1
+        while i + run < size && (lens[i + run] as u32) == v {
+            run += 1
+        }
+        i += run
+        if v > 0 {
+            items[itemCount] = v
+            clCounts[v as usize] += 1
+            itemCount += 1
+            run -= 1
+        }
+        if run > 138 && v == 0 {
+            // handled in loop below
+        }
+        while run > 0 {
+            var sym: u32 = v
+            var extra: u32
+            var step: usize = 1
+            if v == 0 && run >= 11 {
+                sym = 18
+                step = if run > 138 {
+                    138
+                } else {
+                    run
+                }
+                extra = (step - 11) as u32
+            } else if v == 0 && run >= 3 {
+                sym = 17
+                step = run
+                extra = (step - 3) as u32
+            } else if v > 0 && run >= 3 {
+                sym = 16
+                step = if run > 6 {
+                    6
+                } else {
+                    run
+                }
+                extra = (step - 3) as u32
+            }
+            items[itemCount] = sym | (extra << 8)
+            clCounts[sym as usize] += 1
+            itemCount += 1
+            run -= step
+        }
+    }
+    var clLens: [19]u8
+    var clCodes: [19]u32
+    webpBuildCodeLengths(clCounts[..], 19, 7, clLens[..])
+    var activeCl: usize
+    var onlyCl: usize
+    var k: usize
+    while k < 19 {
+        if clLens[k] > 0 {
+            activeCl += 1
+            onlyCl = k
+        }
+        k += 1
+    }
+    if activeCl == 1 {
+        clLens[onlyCl] = 1
+    }
+    webpBuildEncCodes(clLens[..], 19, clCodes[..])
+    var numCl: usize = 19
+    while numCl > 4 && clLens[WebpLengthOrder[numCl - 1] as usize] == 0 {
+        numCl -= 1
+    }
+    webpPutBits(w, 0, 1)?
+    webpPutBits(w, (numCl - 4) as u64, 4)?
+    k = 0
+    while k < numCl {
+        webpPutBits(w, clLens[WebpLengthOrder[k] as usize] as u64, 3)?
+        k += 1
+    }
+    // use_length = 0 (all symbols listed)
+    webpPutBits(w, 0, 1)?
+    k = 0
+    while k < itemCount {
+        let entry = items[k]
+        let s = entry & 0xff
+        let c = clCodes[s as usize]
+        let cbits = c & 0xff
+        if cbits > 0 {
+            webpPutBits(w, (c >> 8) as u64, cbits)?
+        }
+        if s == 16 {
+            webpPutBits(w, (entry >> 8) as u64, 2)?
+        } else if s == 17 {
+            webpPutBits(w, (entry >> 8) as u64, 3)?
+        } else if s == 18 {
+            webpPutBits(w, (entry >> 8) as u64, 7)?
+        }
+        k += 1
+    }
+}
+
+func webpEmitHuffTree(w: &mut WebpBitWriter, counts: []u32, size: usize, codes: []mut u32) -> void ! ImageErr {
+    var used: usize
+    var s0: usize
+    var s1: usize
+    var i: usize
+    while i < size {
+        codes[i] = 0
+        if counts[i] > 0 {
+            if used == 0 {
+                s0 = i
+            } else if used == 1 {
+                s1 = i
+            }
+            used += 1
+        }
+        i += 1
+    }
+    if used == 0 {
+        // Empty code: emit simple 1-symbol code for symbol 0.
+        webpPutBits(w, 1, 1)?
+        webpPutBits(w, 0, 1)?
+        webpPutBits(w, 0, 1)?
+        webpPutBits(w, 0, 1)?
+        return
+    }
+    if used == 1 && s0 < 256 {
+        webpPutBits(w, 1, 1)?
+        webpPutBits(w, 0, 1)?
+        if s0 > 1 {
+            webpPutBits(w, 1, 1)?
+            webpPutBits(w, s0 as u64, 8)?
+        } else {
+            webpPutBits(w, 0, 1)?
+            webpPutBits(w, s0 as u64, 1)?
+        }
+        return
+    }
+    if used == 2 && s0 < 256 && s1 < 256 {
+        webpPutBits(w, 1, 1)?
+        webpPutBits(w, 1, 1)?
+        if s0 > 1 {
+            webpPutBits(w, 1, 1)?
+            webpPutBits(w, s0 as u64, 8)?
+        } else {
+            webpPutBits(w, 0, 1)?
+            webpPutBits(w, s0 as u64, 1)?
+        }
+        webpPutBits(w, s1 as u64, 8)?
+        codes[s0] = 1
+        codes[s1] = 0x101
+        return
+    }
+    var lens: [280]u8
+    webpBuildCodeLengths(counts, size, WebpMaxHuffBits, lens[..])
+    webpWriteCodeLengths(w, lens[..], size)?
+    if used == 1 {
+        lens[s0] = 0
+    }
+    webpBuildEncCodes(lens[..], size, codes)
+}
+
+func webpLenPrefix(n: u32) -> (u32, u32, u32) {
+    // RFC 9649 section 3.6.2.2 length/distance prefix encoding for n >= 1.
+    if n <= 4 {
+        return (n - 1, 0, 0)
+    }
+    let v = n - 1
+    var msb: u32
+    var t = v
+    while t > 1 {
+        t >>= 1
+        msb += 1
+    }
+    let extraBits = msb - 1
+    let secondBit = (v >> extraBits) & 1
+    let code = (extraBits << 1) + 2 + secondBit
+    let extra = v - ((2 + secondBit) << extraBits)
+    return (code, extraBits, extra)
+}
+
+// Distance code for 1-pixel-left (distance=1 -> 2D map code 1, RFC 9649 fig 20:
+// NEAR[0] = 23 => y=1, x=0 => (1*16+0)-7 = 9; distance 1 is code 121!).
+// Actually distance code 121 maps to (121 - 120) = 1 directly!
+const WebpLeftDistCode: u32 = 121
+
+// Encode straight RGBA8 pixels as a bit-exact RFC 9649 VP8L lossless WebP file.
+func EncodeWebpLossless(rgba: []u8, width: u32, height: u32, out: []mut u8) -> usize ! ImageErr {
+    let pixels = CheckDimensions(width, height)?
+    if width > 16384 || height > 16384 {
+        fail ImageErr.BoundsExceeded
+    }
+    let inNeed = (pixels as usize) * 4
+    if rgba.len < inNeed {
+        fail ImageErr.Truncated
+    }
+    if out.len < 28 {
+        fail ImageErr.Short
+    }
+    // Check whether any pixel has alpha != 255.
+    var hasAlpha = false
+    var p: usize = 3
+    while p < inNeed {
+        if rgba[p] != 255 {
+            hasAlpha = true
+            break
+        }
+        p += 4
+    }
+    // Reserve 20 bytes for RIFF/WEBP/VP8L chunk header (filled at the end).
+    var w = WebpBitWriter.{ out: out, pos: 20, acc: 0, bits: 0 }
+    // VP8L 5-byte header
+    webpPutBits(&mut w, 0x2f, 8)?
+    webpPutBits(&mut w, (width - 1) as u64, 14)?
+    webpPutBits(&mut w, (height - 1) as u64, 14)?
+    webpPutBits(&mut w, if hasAlpha {
+        1
+    } else {
+        0
+    }, 1)?
+    webpPutBits(&mut w, 0, 3)?
+    // Transform: Subtract-Green (type 2) for lossless decorrelation.
+    webpPutBits(&mut w, 1, 1)?
+    webpPutBits(&mut w, 2, 2)?
+    // End of transforms
+    webpPutBits(&mut w, 0, 1)?
+    // No color cache
+    webpPutBits(&mut w, 0, 1)?
+    // No meta prefix codes
+    webpPutBits(&mut w, 0, 1)?
+    // Pass 1: count symbols using Subtract-Green + horizontal RLE (dist=1).
+    var gCounts: [280]u32
+    var rCounts: [256]u32
+    var bCounts: [256]u32
+    var aCounts: [256]u32
+    var dCounts: [40]u32
+    let total = pixels as usize
+    var i: usize
+    while i < total {
+        let base = i * 4
+        let r = rgba[base]
+        let g = rgba[base + 1]
+        let b = rgba[base + 2]
+        let a = rgba[base + 3]
+        if i > 0 {
+            let pBase = (i - 1) * 4
+            if r == rgba[pBase] && g == rgba[pBase + 1] && b == rgba[pBase + 2] && a == rgba[pBase + 3] {
+                var run: u32 = 1
+                while i + (run as usize) < total && run < 4096 {
+                    let nb = (i + (run as usize)) * 4
+                    if rgba[nb] == r && rgba[nb + 1] == g && rgba[nb + 2] == b && rgba[nb + 3] == a {
+                        run += 1
+                    } else {
+                        break
+                    }
+                }
+                let (lCode, _lExtraBits, _lExtra) = webpLenPrefix(run)
+                gCounts[256 + (lCode as usize)] += 1
+                let (dCode, _dExtraBits, _dExtra) = webpLenPrefix(WebpLeftDistCode)
+                dCounts[dCode as usize] += 1
+                i += run as usize
+                continue
+            }
+        }
+        let sgR: u8 = (((r as u16) + 256 - (g as u16)) & 255) as u8
+        let sgB: u8 = (((b as u16) + 256 - (g as u16)) & 255) as u8
+        gCounts[g as usize] += 1
+        rCounts[sgR as usize] += 1
+        bCounts[sgB as usize] += 1
+        aCounts[a as usize] += 1
+        i += 1
+    }
+    var gCodes: [280]u32
+    var rCodes: [256]u32
+    var bCodes: [256]u32
+    var aCodes: [256]u32
+    var dCodes: [40]u32
+    webpEmitHuffTree(&mut w, gCounts[..], 280, gCodes[..])?
+    webpEmitHuffTree(&mut w, rCounts[..], 256, rCodes[..])?
+    webpEmitHuffTree(&mut w, bCounts[..], 256, bCodes[..])?
+    webpEmitHuffTree(&mut w, aCounts[..], 256, aCodes[..])?
+    webpEmitHuffTree(&mut w, dCounts[..], 40, dCodes[..])?
+    // Pass 2: emit image stream tokens.
+    let (dFixCode, dFixBits, dFixExtra) = webpLenPrefix(WebpLeftDistCode)
+    i = 0
+    while i < total {
+        let base = i * 4
+        let r = rgba[base]
+        let g = rgba[base + 1]
+        let b = rgba[base + 2]
+        let a = rgba[base + 3]
+        if i > 0 {
+            let pBase = (i - 1) * 4
+            if r == rgba[pBase] && g == rgba[pBase + 1] && b == rgba[pBase + 2] && a == rgba[pBase + 3] {
+                var run: u32 = 1
+                while i + (run as usize) < total && run < 4096 {
+                    let nb = (i + (run as usize)) * 4
+                    if rgba[nb] == r && rgba[nb + 1] == g && rgba[nb + 2] == b && rgba[nb + 3] == a {
+                        run += 1
+                    } else {
+                        break
+                    }
+                }
+                let (lCode, lBits, lExtra) = webpLenPrefix(run)
+                let gc = gCodes[256 + (lCode as usize)]
+                if (gc & 0xff) > 0 {
+                    webpPutBits(&mut w, (gc >> 8) as u64, gc & 0xff)?
+                }
+                if lBits > 0 {
+                    webpPutBits(&mut w, lExtra as u64, lBits)?
+                }
+                let dc = dCodes[dFixCode as usize]
+                if (dc & 0xff) > 0 {
+                    webpPutBits(&mut w, (dc >> 8) as u64, dc & 0xff)?
+                }
+                if dFixBits > 0 {
+                    webpPutBits(&mut w, dFixExtra as u64, dFixBits)?
+                }
+                i += run as usize
+                continue
+            }
+        }
+        let sgR: u8 = (((r as u16) + 256 - (g as u16)) & 255) as u8
+        let sgB: u8 = (((b as u16) + 256 - (g as u16)) & 255) as u8
+        let gc = gCodes[g as usize]
+        if (gc & 0xff) > 0 {
+            webpPutBits(&mut w, (gc >> 8) as u64, gc & 0xff)?
+        }
+        let rc = rCodes[sgR as usize]
+        if (rc & 0xff) > 0 {
+            webpPutBits(&mut w, (rc >> 8) as u64, rc & 0xff)?
+        }
+        let bc = bCodes[sgB as usize]
+        if (bc & 0xff) > 0 {
+            webpPutBits(&mut w, (bc >> 8) as u64, bc & 0xff)?
+        }
+        let ac = aCodes[a as usize]
+        if (ac & 0xff) > 0 {
+            webpPutBits(&mut w, (ac >> 8) as u64, ac & 0xff)?
+        }
+        i += 1
+    }
+    webpFlushBits(&mut w)?
+    let vp8lSize = w.pos - 20
+    let pad = vp8lSize & 1
+    if pad == 1 {
+        if w.pos >= out.len {
+            fail ImageErr.Short
+        }
+        out[w.pos] = 0
+        w.pos += 1
+    }
+    let riffSize = w.pos - 8
+    // "RIFF" + size + "WEBP" + "VP8L" + size
+    out[0] = 0x52
+    out[1] = 0x49
+    out[2] = 0x46
+    out[3] = 0x46
+    out[4] = (riffSize & 0xff) as u8
+    out[5] = ((riffSize >> 8) & 0xff) as u8
+    out[6] = ((riffSize >> 16) & 0xff) as u8
+    out[7] = ((riffSize >> 24) & 0xff) as u8
+    out[8] = 0x57
+    out[9] = 0x45
+    out[10] = 0x42
+    out[11] = 0x50
+    out[12] = 0x56
+    out[13] = 0x50
+    out[14] = 0x38
+    out[15] = 0x4c
+    out[16] = (vp8lSize & 0xff) as u8
+    out[17] = ((vp8lSize >> 8) & 0xff) as u8
+    out[18] = ((vp8lSize >> 16) & 0xff) as u8
+    out[19] = ((vp8lSize >> 24) & 0xff) as u8
+    return w.pos
+}
+
+// ---- VP8L full decoder (RFC 9649 section 3) ----
+struct WebpHuffTable {
+    at: usize,
+    bits: u32,
+}
+
+struct WebpGroup {
+    green: WebpHuffTable,
+    red: WebpHuffTable,
+    blue: WebpHuffTable,
+    alpha: WebpHuffTable,
+    dist: WebpHuffTable,
+}
+
+struct WebpArena {
+    buf: []mut u32,
+    pos: usize,
+}
+
+func webpArenaAlloc(a: &mut WebpArena, count: usize) -> usize ! ImageErr {
+    if count > a.buf.len - a.pos {
+        fail ImageErr.Short
+    }
+    let start = a.pos
+    var i: usize
+    while i < count {
+        a.buf[start + i] = 0
+        i += 1
+    }
+    a.pos += count
+    return start
+}
+
+func webpBuildDecTable(mem: &mut WebpArena, lengths: []u8, symCount: usize) -> WebpHuffTable ! ImageErr {
+    var blCount: [16]usize
+    var lastSym: usize
+    var i: usize
+    while i < symCount {
+        let l = lengths[i] as usize
+        if l >= 16 {
+            fail ImageErr.BadData
+        }
+        blCount[l] += 1
+        if l > 0 {
+            lastSym = i
+        }
+        i += 1
+    }
+    let used = symCount - blCount[0]
+    if used == 0 {
+        fail ImageErr.BadData
+    }
+    if used == 1 {
+        if blCount[1] != 1 {
+            fail ImageErr.BadData
+        }
+        let at = webpArenaAlloc(mem, 1)?
+        mem.buf[at] = (lastSym as u32) << 8
+        return WebpHuffTable.{ at: at, bits: 0 }
+    }
+    var left: u32 = 32768
+    var longest: usize
+    var l: usize = 1
+    while l <= 15 {
+        let need: u32 = (blCount[l] as u32) << ((15 - l) as u32)
+        if need > left {
+            fail ImageErr.BadData
+        }
+        left -= need
+        if blCount[l] > 0 {
+            longest = l
+        }
+        l += 1
+    }
+    if left != 0 {
+        fail ImageErr.BadData
+    }
+    let rootBits: usize = if longest < (WebpHuffRootBits as usize) {
+        longest
+    } else {
+        WebpHuffRootBits as usize
+    }
+    let rootSize: usize = 1 << rootBits
+    let base = webpArenaAlloc(mem, rootSize)?
+    var nextCode: [17]u32
+    var nc: u32
+    l = 1
+    while l <= 15 {
+        nc = (nc + (blCount[l] as u32)) << 1
+        nextCode[l + 1] = nc
+        l += 1
+    }
+    var subBits: [256]usize
+    if longest > (WebpHuffRootBits as usize) {
+        var tmpNext: [17]u32
+        var ti: usize
+        while ti < 17 {
+            tmpNext[ti] = nextCode[ti]
+            ti += 1
+        }
+        i = 0
+        while i < symCount {
+            let sl = lengths[i] as usize
+            if sl > 0 {
+                let rev = webpReverseBits(tmpNext[sl], sl as u32) as usize
+                tmpNext[sl] += 1
+                if sl > (WebpHuffRootBits as usize) {
+                    let prefix = rev & 255
+                    let extra = sl - (WebpHuffRootBits as usize)
+                    if extra > subBits[prefix] {
+                        subBits[prefix] = extra
+                    }
+                }
+            }
+            i += 1
+        }
+        var pfx: usize
+        while pfx < 256 {
+            let sb = subBits[pfx]
+            if sb > 0 {
+                let subStart = webpArenaAlloc(mem, 1 << sb)?
+                let rel = subStart - base
+                mem.buf[base + pfx] = ((rel as u32) << 8) | 128 | (sb as u32)
+            }
+            pfx += 1
+        }
+    }
+    i = 0
+    while i < symCount {
+        let sl = lengths[i] as usize
+        if sl > 0 {
+            let rev = webpReverseBits(nextCode[sl], sl as u32) as usize
+            nextCode[sl] += 1
+            if sl <= rootBits {
+                let entry: u32 = ((i as u32) << 8) | (sl as u32)
+                var step: usize = 1 << sl
+                var k = rev
+                while k < rootSize {
+                    mem.buf[base + k] = entry
+                    k += step
+                }
+            } else {
+                let pfx = rev & 255
+                let sb = subBits[pfx]
+                let subOff = (mem.buf[base + pfx] >> 8) as usize
+                let subLen = sl - (WebpHuffRootBits as usize)
+                let entry: u32 = ((i as u32) << 8) | (subLen as u32)
+                let step: usize = 1 << subLen
+                var k = rev >> (WebpHuffRootBits as usize)
+                let subSize: usize = 1 << sb
+                while k < subSize {
+                    mem.buf[base + subOff + k] = entry
+                    k += step
+                }
+            }
+        }
+        i += 1
+    }
+    return WebpHuffTable.{ at: base, bits: rootBits as u32 }
+}
+
+func webpReadSymbol(r: &mut WebpBitReader, mem: []u32, tbl: WebpHuffTable) -> u32 ! ImageErr {
+    if tbl.bits == 0 {
+        return mem[tbl.at] >> 8
+    }
+    let look = webpPeekBits(r, tbl.bits) as usize
+    let e = mem[tbl.at + look]
+    if (e & 128) != 0 {
+        webpDropBits(r, WebpHuffRootBits)?
+        let subBits = e & 127
+        let subOff = (e >> 8) as usize
+        let look2 = webpPeekBits(r, subBits) as usize
+        let e2 = mem[tbl.at + subOff + look2]
+        let len2 = e2 & 63
+        if len2 == 0 {
+            fail ImageErr.BadData
+        }
+        webpDropBits(r, len2)?
+        return e2 >> 8
+    }
+    let len1 = e & 63
+    if len1 == 0 {
+        fail ImageErr.BadData
+    }
+    webpDropBits(r, len1)?
+    return e >> 8
+}
+
+func webpReadHuffCode(r: &mut WebpBitReader, mem: &mut WebpArena, symCount: usize) -> WebpHuffTable ! ImageErr {
+    if symCount > WebpMaxCodeLen {
+        fail ImageErr.BadData
+    }
+    var lengths: [2328]u8
+    let simple = webpReadBits(r, 1)?
+    if simple == 1 {
+        let two = webpReadBits(r, 1)? == 1
+        let wide = webpReadBits(r, 1)? == 1
+        let first = webpReadBits(r, if wide {
+            8
+        } else {
+            1
+        })? as usize
+        let second: usize = if two {
+            webpReadBits(r, 8)? as usize
+        } else {
+            first
+        }
+        if first >= symCount || second >= symCount {
+            fail ImageErr.BadData
+        }
+        lengths[first] = 1
+        lengths[second] = 1
+        return webpBuildDecTable(mem, lengths[..], symCount)
+    }
+    var clLens: [19]u8
+    let numCl = (webpReadBits(r, 4)? as usize) + 4
+    var i: usize
+    while i < numCl {
+        clLens[WebpLengthOrder[i] as usize] = webpReadBits(r, 3)? as u8
+        i += 1
+    }
+    let savedPos = mem.pos
+    let clTbl = webpBuildDecTable(mem, clLens[..], 19)?
+    var maxSym = symCount
+    if webpReadBits(r, 1)? == 1 {
+        let bits = 2 + 2 * (webpReadBits(r, 3)? as u32)
+        maxSym = 2 + (webpReadBits(r, bits)? as usize)
+        if maxSym > symCount {
+            fail ImageErr.BadData
+        }
+    }
+    var idx: usize
+    var lastNz: u8 = 8
+    var rem = maxSym
+    while idx < symCount && rem > 0 {
+        rem -= 1
+        let s = webpReadSymbol(r, mem.buf[..], clTbl)?
+        if s < 16 {
+            lengths[idx] = s as u8
+            if s > 0 {
+                lastNz = s as u8
+            }
+            idx += 1
+        } else if s == 16 {
+            let rep = 3 + (webpReadBits(r, 2)? as usize)
+            if rep > symCount - idx {
+                fail ImageErr.BadData
+            }
+            var k: usize
+            while k < rep {
+                lengths[idx + k] = lastNz
+                k += 1
+            }
+            idx += rep
+        } else if s == 17 {
+            let rep = 3 + (webpReadBits(r, 3)? as usize)
+            if rep > symCount - idx {
+                fail ImageErr.BadData
+            }
+            idx += rep
+        } else if s == 18 {
+            let rep = 11 + (webpReadBits(r, 7)? as usize)
+            if rep > symCount - idx {
+                fail ImageErr.BadData
+            }
+            idx += rep
+        } else {
+            fail ImageErr.BadData
+        }
+    }
+    // Reclaim temporary code-length table slots.
+    mem.pos = savedPos
+    return webpBuildDecTable(mem, lengths[..], symCount)
+}
+
+func webpTiles(size: u32, bits: u32) -> u32 {
+    let add: u32 = (1u32 << bits) - 1
+    return (size + add) >> bits
+}
+
+func webpReadLenOrDist(r: &mut WebpBitReader, code: u32) -> u32 ! ImageErr {
+    if code < 4 {
+        return code + 1
+    }
+    let extra = (code - 2) >> 1
+    let val = webpReadBits(r, extra)? as u32
+    return ((2 + (code & 1)) << extra) + val + 1
+}
+
+func webpDistance(code: u32, width: u32) -> u32 {
+    if code > 120 {
+        return code - 120
+    }
+    let n = WebpNearMap[(code - 1) as usize] as u32
+    let dy = n >> 4
+    let dx = n & 15
+    let ahead = dy * width + dx
+    if ahead <= 8 {
+        return 1
+    }
+    return ahead - 7
+}
+
+func webpCacheSlot(px: u32, bits: u32) -> usize {
+    return ((px * WebpCacheFactor) >> (32 - bits)) as usize
+}
+
+func webpAddArgb(a: u32, b: u32) -> u32 {
+    let lo = ((a & 0x00ff00ff) + (b & 0x00ff00ff)) & 0x00ff00ff
+    let hi = ((a & 0xff00ff00) + (b & 0xff00ff00)) & 0xff00ff00
+    return lo | hi
+}
+
+func webpMeanArgb(a: u32, b: u32) -> u32 {
+    return (a & b) + (((a ^ b) & 0xfefefefe) >> 1)
+}
+
+func webpClampByte(v: i32) -> u32 {
+    if v < 0 {
+        return 0
+    }
+    if v > 255 {
+        return 255
+    }
+    return v as u32
+}
+
+func webpAbsI32(v: i32) -> i32 {
+    if v < 0 {
+        return -v
+    }
+    return v
+}
+
+func webpSelectArgb(left: u32, top: u32, topLeft: u32) -> u32 {
+    var pa: i32
+    var pb: i32
+    var s: u32
+    while s < 32 {
+        let l = ((left >> s) & 255) as i32
+        let t = ((top >> s) & 255) as i32
+        let c = ((topLeft >> s) & 255) as i32
+        let p = l + t - c
+        pa += webpAbsI32(p - l)
+        pb += webpAbsI32(p - t)
+        s += 8
+    }
+    if pa < pb {
+        return left
+    }
+    return top
+}
+
+func webpClampAddSubFull(left: u32, top: u32, topLeft: u32) -> u32 {
+    var out: u32
+    var s: u32
+    while s < 32 {
+        let l = ((left >> s) & 255) as i32
+        let t = ((top >> s) & 255) as i32
+        let c = ((topLeft >> s) & 255) as i32
+        out |= (webpClampByte(l + t - c) << s)
+        s += 8
+    }
+    return out
+}
+
+func webpClampAddSubHalf(a: u32, b: u32) -> u32 {
+    var out: u32
+    var s: u32
+    while s < 32 {
+        let x = ((a >> s) & 255) as i32
+        let y = ((b >> s) & 255) as i32
+        out |= (webpClampByte(x + (x - y) / 2) << s)
+        s += 8
+    }
+    return out
+}
+
+func webpPredictPixel(mode: u32, left: u32, top: u32, topLeft: u32, topRight: u32) -> u32 {
+    return match mode {
+        0 => WebpBlackArgb,
+        1 => left,
+        2 => top,
+        3 => topRight,
+        4 => topLeft,
+        5 => webpMeanArgb(webpMeanArgb(left, topRight), top),
+        6 => webpMeanArgb(left, topLeft),
+        7 => webpMeanArgb(left, top),
+        8 => webpMeanArgb(topLeft, top),
+        9 => webpMeanArgb(top, topRight),
+        10 => webpMeanArgb(webpMeanArgb(left, topLeft), webpMeanArgb(top, topRight)),
+        11 => webpSelectArgb(left, top, topLeft),
+        12 => webpClampAddSubFull(left, top, topLeft),
+        13 => webpClampAddSubHalf(webpMeanArgb(left, top), topLeft),
+        _ => WebpBlackArgb,
+    }
+}
+
+func webpColorTransformDelta(t: u32, c: u32) -> i32 {
+    let tb = (t & 255) as u8
+    let cb = (c & 255) as u8
+    let ts = (tb as i8) as i32
+    let cs = (cb as i8) as i32
+    return (ts * cs) >> 5
+}
+
+func webpDecodeSubImage(r: &mut WebpBitReader, mem: &mut WebpArena, width: u32, height: u32, allowMeta: bool, outStart: usize) -> void ! ImageErr {
+    var cacheBits: u32
+    if webpReadBits(r, 1)? == 1 {
+        cacheBits = webpReadBits(r, 4)? as u32
+        if cacheBits < 1 || cacheBits > 11 {
+            fail ImageErr.BadData
+        }
+    }
+    var hasMeta = false
+    var tileBits: u32
+    var metaW: u32
+    var metaStart: usize
+    var maxGroup: usize
+    if allowMeta && webpReadBits(r, 1)? == 1 {
+        hasMeta = true
+        tileBits = (webpReadBits(r, 3)? as u32) + 2
+        metaW = webpTiles(width, tileBits)
+        let metaH = webpTiles(height, tileBits)
+        let metaLen = (metaW as usize) * (metaH as usize)
+        metaStart = webpArenaAlloc(mem, metaLen)?
+        webpDecodeSubImage(r, mem, metaW, metaH, false, metaStart)?
+        var k: usize
+        while k < metaLen {
+            let gid = ((mem.buf[metaStart + k] >> 8) & 0xffff) as usize
+            mem.buf[metaStart + k] = gid as u32
+            if gid > maxGroup {
+                maxGroup = gid
+            }
+            k += 1
+        }
+    }
+    let groupCount = maxGroup + 1
+    if groupCount > 65536 {
+        fail ImageErr.BoundsExceeded
+    }
+    let groupsStart = mem.pos
+    // Store 10 u32 words per group: (at, bits) x 5 trees (green, red, blue, alpha, dist).
+    let groupWords = webpArenaAlloc(mem, groupCount * 10)?
+    let greenAlphabet: usize = 280 + (if cacheBits > 0 {
+        1usize << (cacheBits as usize)
+    } else {
+        0
+    }
+    )
+    var gi: usize
+    while gi < groupCount {
+        let g = webpReadHuffCode(r, mem, greenAlphabet)?
+        let rd = webpReadHuffCode(r, mem, 256)?
+        let bl = webpReadHuffCode(r, mem, 256)?
+        let al = webpReadHuffCode(r, mem, 256)?
+        let ds = webpReadHuffCode(r, mem, 40)?
+        let off = groupWords + gi * 10
+        mem.buf[off] = g.at as u32
+        mem.buf[off + 1] = g.bits
+        mem.buf[off + 2] = rd.at as u32
+        mem.buf[off + 3] = rd.bits
+        mem.buf[off + 4] = bl.at as u32
+        mem.buf[off + 5] = bl.bits
+        mem.buf[off + 6] = al.at as u32
+        mem.buf[off + 7] = al.bits
+        mem.buf[off + 8] = ds.at as u32
+        mem.buf[off + 9] = ds.bits
+        gi += 1
+    }
+    let cacheSize: usize = if cacheBits > 0 {
+        1usize << (cacheBits as usize)
+    } else {
+        0
+    }
+    let cacheStart: usize = if cacheSize > 0 {
+        webpArenaAlloc(mem, cacheSize)?
+    } else {
+        0
+    }
+    let _gKeep = groupsStart
+    let total = (width as usize) * (height as usize)
+    var at: usize
+    var x: u32
+    var y: u32
+    var cached: usize
+    while at < total {
+        var gid: usize
+        if hasMeta {
+            let tx = x >> tileBits
+            let ty = y >> tileBits
+            gid = mem.buf[metaStart + ((ty * metaW + tx) as usize)] as usize
+        }
+        let goff = groupWords + gid * 10
+        let gTbl = WebpHuffTable.{ at: mem.buf[goff] as usize, bits: mem.buf[goff + 1] }
+        let rTbl = WebpHuffTable.{ at: mem.buf[goff + 2] as usize, bits: mem.buf[goff + 3] }
+        let bTbl = WebpHuffTable.{ at: mem.buf[goff + 4] as usize, bits: mem.buf[goff + 5] }
+        let aTbl = WebpHuffTable.{ at: mem.buf[goff + 6] as usize, bits: mem.buf[goff + 7] }
+        let dTbl = WebpHuffTable.{ at: mem.buf[goff + 8] as usize, bits: mem.buf[goff + 9] }
+        let sym = webpReadSymbol(r, mem.buf[..], gTbl)?
+        if sym < 256 {
+            let red = webpReadSymbol(r, mem.buf[..], rTbl)?
+            let blue = webpReadSymbol(r, mem.buf[..], bTbl)?
+            let alpha = webpReadSymbol(r, mem.buf[..], aTbl)?
+            let px = (alpha << 24) | (red << 16) | (sym << 8) | blue
+            mem.buf[outStart + at] = px
+            at += 1
+            x += 1
+            if x >= width {
+                x = 0
+                y += 1
+            }
+        } else if sym < 280 {
+            let len = webpReadLenOrDist(r, sym - 256)? as usize
+            let dcode = webpReadSymbol(r, mem.buf[..], dTbl)?
+            let dnum = webpReadLenOrDist(r, dcode)?
+            let back = webpDistance(dnum, width) as usize
+            if back == 0 || back > at || len > total - at {
+                fail ImageErr.BadData
+            }
+            var k: usize
+            while k < len {
+                mem.buf[outStart + at + k] = mem.buf[outStart + at + k - back]
+                k += 1
+            }
+            at += len
+            x += len as u32
+            while x >= width {
+                x -= width
+                y += 1
+            }
+        } else {
+            let cIdx = (sym - 280) as usize
+            if cacheBits == 0 || cIdx >= cacheSize {
+                fail ImageErr.BadData
+            }
+            while cached < at {
+                let cpx = mem.buf[outStart + cached]
+                mem.buf[cacheStart + webpCacheSlot(cpx, cacheBits)] = cpx
+                cached += 1
+            }
+            mem.buf[outStart + at] = mem.buf[cacheStart + cIdx]
+            at += 1
+            x += 1
+            if x >= width {
+                x = 0
+                y += 1
+            }
+        }
+    }
+}
+
+struct WebpTransform {
+    kind: u32,
+    bits: u32,
+    w: u32,
+    data_start: usize,
+    palette_len: usize,
+}
+
+func webpUndoTransforms(mem: &mut WebpArena, imgStart: usize, h: u32, transforms: []WebpTransform, count: usize) {
+    var ti = count
+    while ti > 0 {
+        ti -= 1
+        let tr = transforms[ti]
+        let w = tr.w
+        let uw = w as usize
+        let uh = h as usize
+        if tr.kind == 2 {
+            // Subtract-Green inverse
+            let total = uw * uh
+            var i: usize
+            while i < total {
+                let p = mem.buf[imgStart + i]
+                let g = (p >> 8) & 255
+                let nr = ((p >> 16) + g) & 255
+                let nb = (p + g) & 255
+                mem.buf[imgStart + i] = (p & 0xff00ff00) | (nr << 16) | nb
+                i += 1
+            }
+        } else if tr.kind == 1 {
+            // Cross-Color inverse
+            let tw = webpTiles(w, tr.bits) as usize
+            var y: usize
+            while y < uh {
+                let ty = y >> (tr.bits as usize)
+                var x: usize
+                while x < uw {
+                    let tx = x >> (tr.bits as usize)
+                    let m = mem.buf[tr.data_start + ty * tw + tx]
+                    let p = mem.buf[imgStart + y * uw + x]
+                    let g = (p >> 8) & 255
+                    let red = ((((p >> 16) & 255) as i32) + webpColorTransformDelta(m, g)) & 255
+                    let blue = (((p & 255) as i32) + webpColorTransformDelta(m >> 8, g) + webpColorTransformDelta(m >> 16, red as u32)) & 255
+                    mem.buf[imgStart + y * uw + x] = (p & 0xff00ff00) | ((red as u32) << 16) | (blue as u32)
+                    x += 1
+                }
+                y += 1
+            }
+        } else if tr.kind == 0 {
+            // Predictor inverse
+            let tw = webpTiles(w, tr.bits) as usize
+            // Row 0
+            mem.buf[imgStart] = webpAddArgb(mem.buf[imgStart], WebpBlackArgb)
+            var x: usize = 1
+            while x < uw {
+                mem.buf[imgStart + x] = webpAddArgb(mem.buf[imgStart + x], mem.buf[imgStart + x - 1])
+                x += 1
+            }
+            var y: usize = 1
+            while y < uh {
+                let rowOff = imgStart + y * uw
+                mem.buf[rowOff] = webpAddArgb(mem.buf[rowOff], mem.buf[rowOff - uw])
+                let ty = y >> (tr.bits as usize)
+                x = 1
+                while x < uw {
+                    let tx = x >> (tr.bits as usize)
+                    let mode = (mem.buf[tr.data_start + ty * tw + tx] >> 8) & 15
+                    let left = mem.buf[rowOff + x - 1]
+                    let top = mem.buf[rowOff + x - uw]
+                    let topLeft = mem.buf[rowOff + x - uw - 1]
+                    let topRight = if x + 1 < uw {
+                        mem.buf[rowOff + x - uw + 1]
+                    } else {
+                        mem.buf[rowOff]
+                    }
+                    let pred = webpPredictPixel(mode, left, top, topLeft, topRight)
+                    mem.buf[rowOff + x] = webpAddArgb(mem.buf[rowOff + x], pred)
+                    x += 1
+                }
+                y += 1
+            }
+        } else if tr.kind == 3 {
+            // Color-Indexing (palette) inverse, unpacking in reverse order.
+            if tr.bits == 0 {
+                let total = uw * uh
+                var i: usize
+                while i < total {
+                    let idx = ((mem.buf[imgStart + i] >> 8) & 255) as usize
+                    if idx < tr.palette_len {
+                        mem.buf[imgStart + i] = mem.buf[tr.data_start + idx]
+                    } else {
+                        mem.buf[imgStart + i] = 0
+                    }
+                    i += 1
+                }
+            } else {
+                let packedW = webpTiles(w, tr.bits) as usize
+                let lowMask: usize = (1usize << (tr.bits as usize)) - 1
+                let idxBits: u32 = 8 >> tr.bits
+                let idxMask: u32 = (1u32 << idxBits) - 1
+                var y = uh
+                while y > 0 {
+                    y -= 1
+                    var x = uw
+                    while x > 0 {
+                        x -= 1
+                        let word = (mem.buf[imgStart + y * packedW + (x >> (tr.bits as usize))] >> 8) & 255
+                        let shift = ((x & lowMask) as u32) * idxBits
+                        let idx = ((word >> shift) & idxMask) as usize
+                        if idx < tr.palette_len {
+                            mem.buf[imgStart + y * uw + x] = mem.buf[tr.data_start + idx]
+                        } else {
+                            mem.buf[imgStart + y * uw + x] = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+func webpFindVp8lPayload(data: []u8) -> (usize, usize, bool, u32, u32) ! ImageErr {
+    if !probeIsWebp(data) {
+        fail ImageErr.BadMagic
+    }
+    let riffSize = readU32LE(data, 4) as u64
+    if riffSize < 12 || riffSize > (data.len as u64) - 8 {
+        fail ImageErr.Truncated
+    }
+    let end = (riffSize + 8) as usize
+    var hasVp8x = false
+    var vp8xW: u32
+    var vp8xH: u32
+    var foundVp8l = false
+    var vp8lStart: usize
+    var vp8lEnd: usize
+    var pos: usize = 12
+    var first = true
+    while pos + 8 <= end {
+        let t0 = data[pos]
+        let t1 = data[pos + 1]
+        let t2 = data[pos + 2]
+        let t3 = data[pos + 3]
+        let cs = readU32LE(data, pos + 4) as u64
+        let pad: usize = (cs as usize) & 1
+        if cs > ((end - pos - 8) as u64) {
+            fail ImageErr.Truncated
+        }
+        let payloadStart = pos + 8
+        let payloadEnd = payloadStart + (cs as usize)
+        if pad == 1 && (payloadEnd >= end || data[payloadEnd] != 0) {
+            fail ImageErr.BadHeader
+        }
+        // "VP8X" extended header must appear first and match embedded image dimensions.
+        if t0 == 0x56 && t1 == 0x50 && t2 == 0x38 && t3 == 0x58 {
+            if !first || cs < 10 {
+                fail ImageErr.BadHeader
+            }
+            let flags = data[payloadStart]
+            if (flags & 0x02) != 0 {
+                fail ImageErr.Unsupported
+            }
+            vp8xW = readU24LE(data, payloadStart + 4) + 1
+            vp8xH = readU24LE(data, payloadStart + 7) + 1
+            let _px = CheckDimensions(vp8xW, vp8xH)?
+            hasVp8x = true
+            first = false
+            pos = payloadEnd + pad
+            continue
+        }
+        first = false
+        // "VP8L"
+        if t0 == 0x56 && t1 == 0x50 && t2 == 0x38 && t3 == 0x4c {
+            if foundVp8l {
+                fail ImageErr.BadHeader
+            }
+            foundVp8l = true
+            vp8lStart = payloadStart
+            vp8lEnd = payloadEnd
+            pos = payloadEnd + pad
+            continue
+        }
+        // "VP8 " (lossy: only probe supported)
+        if t0 == 0x56 && t1 == 0x50 && t2 == 0x38 && t3 == 0x20 {
+            fail ImageErr.Unsupported
+        }
+        pos = payloadEnd + pad
+    }
+    if pos != end || !foundVp8l {
+        fail ImageErr.BadHeader
+    }
+    return (vp8lStart, vp8lEnd, hasVp8x, vp8xW, vp8xH)
+}
+
+// Decode a VP8L lossless WebP image into straight RGBA8 bytes inside caller-owned out_rgba.
+func DecodeWebp(data: []u8, out_rgba: []mut u8, scratch: []mut u32) -> WebpDecodeResult ! ImageErr {
+    let (spanStart, spanEnd, hasVp8x, vp8xW, vp8xH) = webpFindVp8lPayload(data)?
+    let payload = data[spanStart..spanEnd]
+    let (w, h, hasAlpha) = probeVp8lChunkHeader(payload)?
+    if hasVp8x && (w != vp8xW || h != vp8xH) {
+        fail ImageErr.BadHeader
+    }
+    let pixels = (w as u64) * (h as u64)
+    let outNeed = (pixels as usize) * 4
+    if out_rgba.len < outNeed {
+        fail ImageErr.Short
+    }
+    var mem = WebpArena.{ buf: scratch, pos: 0 }
+    // Reserve main image buffer first so transforms can reference it safely.
+    let imgStart = webpArenaAlloc(&mut mem, pixels as usize)?
+    var br = WebpBitReader.{ data: payload[5..payload.len], pos: 0, acc: 0, have: 0, over: false }
+    var transforms: [4]WebpTransform
+    var trCount: usize
+    var seen: [4]bool
+    var curW = w
+    while webpReadBits(&mut br, 1)? == 1 {
+        let kind = webpReadBits(&mut br, 2)? as u32
+        if seen[kind as usize] || trCount >= 4 {
+            fail ImageErr.BadData
+        }
+        seen[kind as usize] = true
+        if kind == 0 || kind == 1 {
+            let bits = (webpReadBits(&mut br, 3)? as u32) + 2
+            let tw = webpTiles(curW, bits)
+            let th = webpTiles(h, bits)
+            let dStart = webpArenaAlloc(&mut mem, (tw as usize) * (th as usize))?
+            webpDecodeSubImage(&mut br, &mut mem, tw, th, false, dStart)?
+            transforms[trCount] = WebpTransform.{ kind: kind, bits: bits, w: curW, data_start: dStart, palette_len: 0 }
+            trCount += 1
+        } else if kind == 2 {
+            transforms[trCount] = WebpTransform.{ kind: 2, bits: 0, w: curW, data_start: 0, palette_len: 0 }
+            trCount += 1
+        } else {
+            let palLen = (webpReadBits(&mut br, 8)? as usize) + 1
+            let dStart = webpArenaAlloc(&mut mem, palLen)?
+            webpDecodeSubImage(&mut br, &mut mem, palLen as u32, 1, false, dStart)?
+            var pi: usize = 1
+            while pi < palLen {
+                mem.buf[dStart + pi] = webpAddArgb(mem.buf[dStart + pi], mem.buf[dStart + pi - 1])
+                pi += 1
+            }
+            let bits: u32 = if palLen <= 2 {
+                3
+            } else if palLen <= 4 {
+                2
+            } else if palLen <= 16 {
+                1
+            } else {
+                0
+            }
+            transforms[trCount] = WebpTransform.{ kind: 3, bits: bits, w: curW, data_start: dStart, palette_len: palLen }
+            trCount += 1
+            curW = webpTiles(curW, bits)
+        }
+    }
+    webpDecodeSubImage(&mut br, &mut mem, curW, h, true, imgStart)?
+    if br.over {
+        fail ImageErr.Truncated
+    }
+    webpUndoTransforms(&mut mem, imgStart, h, transforms[..], trCount)
+    // Convert packed ARGB u32 pixels to straight RGBA8 bytes.
+    let total = pixels as usize
+    var i: usize
+    while i < total {
+        let argb = mem.buf[imgStart + i]
+        let off = i * 4
+        out_rgba[off] = ((argb >> 16) & 255) as u8
+        out_rgba[off + 1] = ((argb >> 8) & 255) as u8
+        out_rgba[off + 2] = (argb & 255) as u8
+        out_rgba[off + 3] = ((argb >> 24) & 255) as u8
+        i += 1
+    }
+    return WebpDecodeResult.{ width: w, height: h, has_alpha: hasAlpha, bytes_written: outNeed }
+}

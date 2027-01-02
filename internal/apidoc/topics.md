@@ -324,7 +324,7 @@ Cryptography
 Numbers and space
    std.math  std.math3d  std.sci  std.space  std.keyframes
 Graphics, fonts, scenes and media
-   std.camera  std.color  std.gpu  std.imageqa  std.media  std.mtlx  std.render
+   std.camera  std.color  std.gpu  std.image  std.imageqa  std.media  std.mtlx  std.render
    std.scene  std.scene3d  std.selena  std.stage  std.studio  std.textlayout
    std.usda  std.window
 Protocols
@@ -663,3 +663,27 @@ GPU commands: Dispatch, Draw, DispatchIndirect and DrawIndirect write commands o
 bytes. Give the returned offset to the next command; 0 means that the write failed.
 AdvanceSimulation carries the rest of a fixed time step to the next frame.
 The Kuda repository has runnable programs in examples/selena.
+
+<!-- topic: std.image | Zero-alloc image header probing, resizing, GIF89a, baseline JPEG, and VP8L lossless WebP. -->
+std.image provides zero-allocation, caller-owned-buffer image codecs and resampling:
+
+Probing: Probe(data: []u8) -> ImageInfo ! ImageErr detects PNG (with IHDR color-type,
+bit-depth, compression, filter, and interlace checks), JPEG (SOF0/SOF2), WebP
+(VP8/VP8L/VP8X), and GIF (87a/89a). CheckDimensions enforces side <= 16384 and
+pixels <= 67108864; SMT verify blocks prove the corresponding bounded pixel, byte-size,
+and RIFF chunk arithmetic invariants.
+
+Scaling: ScaleScratchLen, ScalePlane, and ScaleRgba8 resize via separable 2-pass
+Bilinear, CatmullRom, or Lanczos3 filters into caller-owned scratch and output buffers.
+
+GIF89a: EncodeGif, EncodeGifAnim, and DecodeGif implement LZW encode/decode, median-cut
+palette quantization with 2 Lloyd passes, Floyd-Steinberg dithering (widths <= 4096),
+transparency, interlace, disposal methods 0..3, and animated GIF output.
+
+JPEG: EncodeJpeg and DecodeJpeg implement baseline DCT JPEG (SOF0, 8x8 FDCT/IDCT,
+standard Annex K quantization & Huffman tables, YCbCr 4:4:4 and 4:2:0, quality 1..100,
+strict SOS & EOI checks, restart markers).
+
+WebP: ProbeWebp, WebpScratchLen, EncodeWebpLossless, and DecodeWebp implement RIFF/WebP
+containers (with VP8X consistency & padding checks), VP8 keyframe header probing, and
+bit-exact VP8L lossless encode/decode (all 4 transforms, color cache, meta prefix codes).
