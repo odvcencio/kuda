@@ -74,7 +74,7 @@ func cli_usage() -> i32 uses /io/stderr:wo {
     }
     eprintln("usage: kudac (check|lint|verify|doc) [--json] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac lint --strict [--json] <file.kd> [blob.gtsv3raw]")
-    eprintln("       kudac verify --strict [--json] <file.kd> [blob.gtsv3raw]")
+    eprintln("       kudac verify --strict [--json] [--receipt] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac mll-dir [--digests] < model.mll")
     eprintln("       kudac fmt [--check|-w] <file.kd> [blob.gtsv3raw]")
     eprintln("       kudac test [--list|--emit-harness] <file.kd> [blob.gtsv3raw]")
@@ -110,6 +110,13 @@ func HeldDecls() -> u32 {
 func cli_report_at(json: bool, stage: str, errors: u32, decls: u32, raw: []u8, src: []u8) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     if cli_hold && errors == 0 {
         cli_held = decls
+        return 0
+    }
+    if json && cli_is_verify_receipt() {
+        cli_receipt_report_error(stage, errors, raw, src)
+        if errors > 0 {
+            return 1
+        }
         return 0
     }
     if json {
@@ -282,8 +289,99 @@ var cli_strict: bool
 // Set by verify --strict. Fails closed on UNPROVEN proof obligations.
 var cli_verify_strict: bool
 
+// Set by verify --receipt. Emits canonical kuda-receipt-1 JSON.
+var cli_verify_receipt: bool
+
+func SetVerifyStrict(on: bool) {
+    cli_verify_strict = on
+}
+
+func SetVerifyReceipt(on: bool) {
+    cli_verify_receipt = on
+}
+
+func VerifyReceiptMode() -> bool {
+    return cli_is_verify_receipt()
+}
+
 func cli_is_verify_strict() -> bool {
     return cli_verify_strict || (cli_kept_count >= 2 && cli_arg(1) == "verify" && cli_arg(2) == "--strict")
+}
+
+func cli_is_verify_receipt() -> bool {
+    if cli_verify_receipt {
+        return true
+    }
+    if cli_kept_count >= 2 && cli_arg(1) == "verify" {
+        // KeepArgument passes only flags before the path argument.
+        var i: usize = 2
+        while i < cli_kept_count + 1 {
+            let a = cli_arg(i)
+            if a == "--receipt" {
+                return true
+            }
+            if !a.starts_with("-") {
+                break
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+func cli_print_json_str(s: str) uses /io/stdout:wo {
+    doc_reset()
+    doc_put_json_span(s.bytes(), 0, s.len as u32)
+    print("\"{}\"", g_doc_buf[0..doc_len()].as_str())
+}
+
+func cli_receipt_emit_obligation(first: &mut bool, kind: str, subject: str, status: str, file: str, line: usize, detail: str) uses /io/stdout:wo {
+    if !*first {
+        print(",")
+    }
+    * first = false
+    print("{\"kind\":")
+    cli_print_json_str(kind)
+    print(",\"subject\":")
+    cli_print_json_str(subject)
+    print(",\"status\":")
+    cli_print_json_str(status)
+    print(",\"file\":")
+    cli_print_json_str(file)
+    print(",\"line\":{},\"detail\":", line)
+    cli_print_json_str(detail)
+    print("}")
+}
+
+func cli_receipt_report_error(stage: str, errors: u32, raw: []u8, src: []u8) uses /io/stdout:wo {
+    var refuted: u32
+    if errors > 0 {
+        if stage == "sema" && sema_diag_count() > 0 {
+            refuted = sema_diag_count()
+        } else {
+            refuted = 1u32
+        }
+    }
+    let status = verify_receipt_overall_status(0u32, refuted)
+    print("{\"format\":\"kuda-receipt-1\",\"status\":\"{}\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":{}},\"obligations\":[", status, refuted)
+    var first = true
+    if errors > 0 {
+        if stage == "sema" && sema_diag_count() > 0 {
+            for i in 0..sema_diag_count() {
+                let code = sema_diag_code_at(i)
+                let p = cli_position(raw, cli_offset(raw, src, sema_diag_byte_at(i)))
+                var note = sema_diag_note(i)
+                if note == "" {
+                    note = cli_diag_text(code)
+                }
+                var subj_buf: [6]u8 = [75u8, 68u8, (48u8 + ((code / 1000u32) % 10u32) as u8), (48u8 + ((code / 100u32) % 10u32) as u8), (48u8 + ((code / 10u32) % 10u32) as u8), (48u8 + (code % 10u32) as u8)]
+                cli_receipt_emit_obligation(&mut first, verify_receipt_kind_for_code(code), subj_buf[..].as_str(), "REFUTED", p.file, p.line, note)
+            }
+        } else {
+            cli_receipt_emit_obligation(&mut first, "contract", stage, "REFUTED", cli_input_path, 0, stage)
+        }
+    }
+    println("]}")
 }
 
 // Set by fmt -w to write formatted output back to the input file.
@@ -501,6 +599,14 @@ func cli_contract(kind: str, status: str, note: str, sites: []u32, n: u32, raw: 
 
 var cli_block_sites: [512]CliPosition
 
+var cli_diag_sites: [512]CliPosition
+
+var cli_bounds_sites: [512]CliPosition
+
+var cli_div_sites: [512]CliPosition
+
+var cli_undecided_sites: [512]CliPosition
+
 func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     cli_only_range(raw, src)
     var ok: bool = vf_run(blob, src, true)
@@ -531,6 +637,26 @@ func cli_verify(blob: []u8, src: []u8, raw: []u8, json: bool) -> i32 uses /io/st
         }
         if !seen {
             vf_push(code, off)
+        }
+    }
+    for i in 0..verify_count() {
+        if (i as usize) < cli_diag_sites.len {
+            cli_diag_sites[i as usize] = cli_position(raw, cli_offset(raw, src, verify_offset(i)))
+        }
+    }
+    for i in 0..vf_bounds {
+        if (i as usize) < cli_bounds_sites.len {
+            cli_bounds_sites[i as usize] = cli_position(raw, cli_offset(raw, src, vf_bounds_site[i as usize]))
+        }
+    }
+    for i in 0..vf_divzero {
+        if (i as usize) < cli_div_sites.len {
+            cli_div_sites[i as usize] = cli_position(raw, cli_offset(raw, src, vf_div_site[i as usize]))
+        }
+    }
+    for i in 0..vf_undecided {
+        if (i as usize) < cli_undecided_sites.len {
+            cli_undecided_sites[i as usize] = cli_position(raw, cli_offset(raw, src, vf_undecided_site[i as usize]))
         }
     }
     if cli_is_verify_strict() && verify_unproven_count() > 0u32 {
@@ -621,10 +747,98 @@ func ProtocolTotals(checks: usize, edges: usize, visits: usize, schedules: usize
     cli_visits = visits
 }
 
+func cli_receipt_verdict(failed: bool, strict: bool, unproven: u32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    var proved_n: u32
+    var unproven_n: u32
+    var refuted_n: u32
+    let diag_n = verify_count()
+    refuted_n += diag_n + vf_bounds + vf_divzero
+    unproven_n += vf_undecided
+    for i in 0..vb_count {
+        let st = verify_receipt_status_for_block(vb_results[i].status)
+        if st == "PROVED" {
+            proved_n += 1u32
+        } else if st == "UNPROVEN" {
+            unproven_n += 1u32
+        } else {
+            refuted_n += 1u32
+        }
+    }
+    if verify_overflow() {
+        unproven_n += 1u32
+    }
+    let overall = verify_receipt_overall_status(unproven_n, refuted_n)
+    print("{\"format\":\"kuda-receipt-1\",\"status\":\"{}\",\"summary\":{\"proved\":{},\"unproven\":{},\"refuted\":{}},\"obligations\":[", overall, proved_n, unproven_n, refuted_n)
+    var first = true
+    for i in 0..diag_n {
+        let code = verify_code(i)
+        var p = CliPosition.{ file: cli_input_path, offset: 0, line: 0, column: 0 }
+        if (i as usize) < cli_diag_sites.len {
+            p = cli_diag_sites[i as usize]
+        }
+        var subj_buf: [6]u8 = [75u8, 68u8, (48u8 + ((code / 1000u32) % 10u32) as u8), (48u8 + ((code / 100u32) % 10u32) as u8), (48u8 + ((code / 10u32) % 10u32) as u8), (48u8 + (code % 10u32) as u8)]
+        cli_receipt_emit_obligation(&mut first, verify_receipt_kind_for_code(code), subj_buf[..].as_str(), "REFUTED", p.file, p.line, cli_diag_text(code))
+    }
+    for i in 0..vf_bounds {
+        var p = CliPosition.{ file: cli_input_path, offset: 0, line: 0, column: 0 }
+        if (i as usize) < cli_bounds_sites.len {
+            p = cli_bounds_sites[i as usize]
+        }
+        cli_receipt_emit_obligation(&mut first, "bounds", "slice_bounds", "REFUTED", p.file, p.line, "slice_bounds counterexample")
+    }
+    for i in 0..vf_divzero {
+        var p = CliPosition.{ file: cli_input_path, offset: 0, line: 0, column: 0 }
+        if (i as usize) < cli_div_sites.len {
+            p = cli_div_sites[i as usize]
+        }
+        cli_receipt_emit_obligation(&mut first, "div", "div_non_zero", "REFUTED", p.file, p.line, "div_non_zero counterexample")
+    }
+    for i in 0..vf_undecided {
+        var p = CliPosition.{ file: cli_input_path, offset: 0, line: 0, column: 0 }
+        if (i as usize) < cli_undecided_sites.len {
+            p = cli_undecided_sites[i as usize]
+        }
+        cli_receipt_emit_obligation(&mut first, "div", "div_non_zero", "UNPROVEN", p.file, p.line, "the divisor can be zero, and the type of the division is unknown")
+    }
+    for i in 0..vb_count {
+        let r = vb_results[i]
+        let p = cli_block_sites[i]
+        let st = verify_receipt_status_for_block(r.status)
+        let subj = if r.reason != "" {
+            r.reason
+        } else {
+            "verify_block"
+        }
+        let detail = if r.reason != "" {
+            r.reason
+        } else {
+            "verify block"
+        }
+        cli_receipt_emit_obligation(&mut first, "contract", subj, st, p.file, p.line, detail)
+    }
+    if verify_overflow() {
+        cli_receipt_emit_obligation(&mut first, "contract", "verify_overflow", "UNPROVEN", cli_input_path, 0, "verify overflow")
+    }
+    println("]}")
+    if verify_overflow() {
+        eprintln("{}: verify overflow", cli_program())
+    }
+    if strict && unproven > 0u32 {
+        eprintln("{}: verify strict failed ({} unproven)", cli_program(), unproven)
+    }
+    if failed {
+        return 1
+    }
+    return 0
+}
+
 func cli_verdict(ok: bool, src: []u8, raw: []u8, json: bool) -> i32 uses /io/stdout:wo, /io/stderr:wo {
     let strict = cli_is_verify_strict()
     let unproven = verify_unproven_count()
     let failed = !ok || verify_overflow() || (strict && unproven > 0u32)
+    if json && cli_is_verify_receipt() {
+        return cli_receipt_verdict(failed, strict, unproven)
+    }
     if json {
         print("{\"ok\":{},", !failed)
         if strict {
@@ -1341,7 +1555,13 @@ func cli_full(raw: []u8, src: []u8, json: bool, stage: str, decls: u32) -> i32 u
         }
     }
     let p = cli_position(raw, off)
-    if json {
+    if json && cli_is_verify_receipt() {
+        print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"capacity\",\"status\":\"REFUTED\",\"file\":")
+        cli_print_json_str(p.file)
+        print(",\"line\":{},\"detail\":", p.line)
+        cli_print_json_str(gtsv3_full_name())
+        println("}]}")
+    } else if json {
         print("{\"ok\":false,\"stage\":\"{}\",\"errors\":1,\"decls\":{},\"codes\":[],\"full\":\"{}\",\"limit\":{},\"offset\":{},\"size\":{},\"locations\":[", stage, decls, gtsv3_full_name(), g_full_limit, off, raw.len)
         cli_position_json(p)
         println("]}")
@@ -1406,7 +1626,19 @@ func cli_syntax(blob: []u8, raw: []u8, src: []u8, json: bool, errors: u32) -> i3
     cli_reset_position()
     let off = cli_offset(raw, src, at)
     let p = cli_position(raw, off)
-    if json {
+    if json && cli_is_verify_receipt() {
+        var subj_buf: [6]u8 = [75u8, 68u8, (48u8 + ((code / 1000u32) % 10u32) as u8), (48u8 + ((code / 100u32) % 10u32) as u8), (48u8 + ((code / 10u32) % 10u32) as u8), (48u8 + (code % 10u32) as u8)]
+        let detail = if code == 4200u32 {
+            "invalid capability mode"
+        } else {
+            "syntax error"
+        }
+        print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"{}\",\"subject\":\"{}\",\"status\":\"REFUTED\",\"file\":", verify_receipt_kind_for_code(code), subj_buf[..].as_str())
+        cli_print_json_str(p.file)
+        print(",\"line\":{},\"detail\":", p.line)
+        cli_print_json_str(detail)
+        println("}]}")
+    } else if json {
         print("{\"ok\":false,\"stage\":\"parse\",\"errors\":{},\"decls\":0,\"codes\":[\"KD{}\"],\"offset\":{},\"locations\":[", errors, code, off)
         cli_position_json(p)
         println("]}")
@@ -1738,7 +1970,11 @@ func PackageFits(name: str, size: usize, limit: usize, json: bool) -> bool uses 
     if size <= limit {
         return true
     }
-    if json {
+    if json && cli_is_verify_receipt() {
+        print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"package_size\",\"status\":\"REFUTED\",\"file\":")
+        cli_print_json_str(name)
+        println(",\"line\":0,\"detail\":\"package exceeds checker capacity\"}]}")
+    } else if json {
         doc_reset()
         doc_put_json_span(name.bytes(), 0, name.len as u32)
         println("{\"ok\":false,\"stage\":\"package size\",\"errors\":1,\"decls\":0,\"codes\":[],\"package\":\"{}\",\"size\":{},\"limit\":{}}", g_doc_buf[0..doc_len()].as_str(), size, limit)
@@ -3836,6 +4072,7 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     }
     cli_strict = cmd == "lint" && cli_arg(2) == "--strict"
     cli_verify_strict = false
+    cli_verify_receipt = false
     cli_fmt_write = cmd == "fmt" && cli_arg(2) == "-w"
     var first: usize = 2
     if cli_strict {
@@ -3852,6 +4089,10 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
             let opt = cli_arg(first)
             if opt == "--strict" {
                 cli_verify_strict = true
+                first += 1
+            } else if opt == "--receipt" {
+                cli_verify_receipt = true
+                flag = true
                 first += 1
             } else if opt == "--json" {
                 flag = true
@@ -4117,21 +4358,48 @@ func cli_run() -> !i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
         }
     }
     if !fs.exists(grammar_path) {
+        if flag && cmd == "verify" && cli_is_verify_receipt() {
+            print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"grammar\",\"status\":\"REFUTED\",\"file\":")
+            cli_print_json_str(grammar_path)
+            println(",\"line\":0,\"detail\":\"missing grammar\"}]}")
+            return 2
+        }
         eprintln("{}: missing grammar {}", cli_program(), grammar_path)
         return 2
     }
     arena blob_arena(524288) {
-        let blob: []u8 = fs.read_file(blob_arena, grammar_path)?
-        return cli_loaded(cmd, backend, flag, blob, input, out, grammar_path)
+        let blob_res = fs.read_file(blob_arena, grammar_path)
+        if blob_res.err != 0 {
+            if flag && cmd == "verify" && cli_is_verify_receipt() {
+                print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"grammar\",\"status\":\"REFUTED\",\"file\":")
+                cli_print_json_str(grammar_path)
+                println(",\"line\":0,\"detail\":\"cannot read grammar\"}]}")
+                return 2
+            }
+            fail blob_res.err
+        }
+        return cli_loaded(cmd, backend, flag, blob_res.val, input, out, grammar_path)
     }
 }
 
 func cli_loaded(cmd: str, backend: str, flag: bool, blob: []u8, input: str, out: str, name: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if !fs.exists(input) {
+        if flag && cmd == "verify" && cli_is_verify_receipt() {
+            print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"input\",\"status\":\"REFUTED\",\"file\":")
+            cli_print_json_str(input)
+            println(",\"line\":0,\"detail\":\"missing input\"}]}")
+            return 2
+        }
         eprintln("{}: missing input {}", cli_program(), input)
         return 2
     }
     if gtsv3_load(blob) != 0 {
+        if flag && cmd == "verify" && cli_is_verify_receipt() {
+            print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"grammar\",\"status\":\"REFUTED\",\"file\":")
+            cli_print_json_str(name)
+            println(",\"line\":0,\"detail\":\"invalid grammar\"}]}")
+            return 2
+        }
         eprintln("{}: invalid grammar {}", cli_program(), name)
         return 2
     }
