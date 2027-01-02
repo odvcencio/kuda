@@ -34,17 +34,20 @@ func makeMockDevice() -> browser.Value {
     let makeBuffer = |desc: browser.Value| {
         state.buffers.push(desc)
         let backing = browser.New(env.ArrayBuffer, desc.size)
-        let buf = browser.Object.{ size: desc.size, usage: desc.usage, mapped: false, destroyed: false, backing: backing }
+        let buf = browser.Object.{ size: desc.size, usage: desc.usage, mapped: false, mapState: "unmapped", destroyed: false, backing: backing }
         buf.mapAsync = |mode: browser.Value, offset: browser.Value, size: browser.Value| {
             state.maps += 1
             let mapStart = offset ?? 0
             let mapLen = size ?? (desc.size - mapStart)
             expect(mapLen % 4 == 0 && mapStart + mapLen <= desc.size, "aligned mapAsync range")
-            buf.mapped = true
-            if state.onMap {
-                state.onMap()
-            }
-            return env.Promise.resolve()
+            buf.mapState = "pending"
+            return env.Promise.resolve().then(|| {
+                buf.mapped = true
+                buf.mapState = "mapped"
+                if state.onMap {
+                    state.onMap()
+                }
+            })
         }
         buf.getMappedRange = |offset: browser.Value, size: browser.Value| {
             if state.failRange {
@@ -59,6 +62,7 @@ func makeMockDevice() -> browser.Value {
         buf.unmap = || {
             state.unmaps += 1
             buf.mapped = false
+            buf.mapState = "unmapped"
         }
         buf.destroy = || {
             buf.destroyed = true
@@ -266,6 +270,16 @@ func testGpuHelpers() {
     let badTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: tiny }
     browser.Await(expectRejects(sk.capturePixels(badTarget, 1.0), "undersized readback buffer"))
     expect(device.state.maps == 6 && device.state.unmaps == 6, "no map/unmap on undersized buffer")
+    // Concurrent capture sharing one buffer rejects the second call before submit or unmap.
+    let sharedRead = sk.createReadbackBuffer(device, 4, 2)
+    let sharedTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: sharedRead }
+    let submitsBefore = device.state.submits
+    let firstCapture = sk.capturePixels(sharedTarget, 1.4)
+    let secondCapture = sk.capturePixels(sharedTarget, 1.45)
+    let settled = browser.Await(env.Promise.allSettled([firstCapture, secondCapture]))
+    expect(settled[0].status == "fulfilled" && settled[1].status == "rejected", "second overlapping capture rejected")
+    expect(device.state.submits == submitsBefore + 1 && sharedRead.mapState == "unmapped", "second capture did not submit or corrupt first unmap")
+    expect(device.state.maps == 7 && device.state.unmaps == 7, "overlapping capture map/unmap balanced")
     // Exact aligned path (64x2) for both rgba8unorm and bgra8unorm.
     let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
     let exactPixels = browser.Await(sk.capturePixels(alignedTarget, 1.5))
@@ -273,7 +287,7 @@ func testGpuHelpers() {
     let alignedBgra = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "bgra8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
     let exactBgraPixels = browser.Await(sk.capturePixels(alignedBgra, 1.75))
     expect(exactBgraPixels.length == 64 * 2 * 4 && exactBgraPixels[0] == 128 && exactBgraPixels[2] == 0, "exact aligned bgra R/B swapped")
-    expect(device.state.unmaps == 8 && !readExact.mapped, "exact aligned unmapped")
+    expect(device.state.unmaps == 9 && !readExact.mapped, "exact aligned unmapped")
 }
 
 func testTimingAndCadence() {
