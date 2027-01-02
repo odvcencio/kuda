@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- [Inspect one slow GPU frame](docs/PROFILING.md#focus-on-a-single-frame) with `kuda pprof top --focus`. Use `&pprof&profileFrames` in the WebGPU benchmarks or `gpu.labelRange` in a renderer to name passes after recording them.
+
 ## [0.26.1] - 2027-01-02
 
 ### Added
