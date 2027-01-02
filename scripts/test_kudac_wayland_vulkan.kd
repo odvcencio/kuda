@@ -1,0 +1,182 @@
+pkg main
+
+// End-to-end verification of --wayland-display pure-GPU Wayland Vulkan WSI:
+// 1. Rejects combining --direct-display and --wayland-display.
+// 2. Compiles a pure-Kuda SPIR-V shader and a pure-Kuda Wayland GPU app.
+// 3. Verifies readelf -d shows ONLY libvulkan.so.1 and libwayland-client.so.0
+//    (zero libxcb.so.1 / X11 dependencies).
+// 4. Runs 10 live pure-GPU frames via gpu.present_spirv on WAYLAND_DISPLAY.
+func writeFile(path: str, text: str) -> bool uses /fs:rw, /io/stderr:wo {
+    let fdRes = fs.open_rw(path)
+    if fdRes.err != 0 {
+        eprintln("open {} failed: {}", path, fdRes.err)
+        return false
+    }
+    let fd = fdRes.val
+    defer fs.close(fd)
+    let data = text.bytes()
+    let wr = fs.pwrite(fd, 0, data)
+    if wr.err != 0 || wr.val != data.len {
+        eprintln("write {} failed: {}", path, wr.err)
+        return false
+    }
+    return true
+}
+
+func joinPath(mut buf: []mut u8, a: str, b: str) -> str {
+    let ab = a.bytes()
+    let bb = b.bytes()
+    var n: usize
+    for i in 0..ab.len {
+        buf[n] = ab[i]
+        n += 1
+    }
+    for i in 0..bb.len {
+        buf[n] = bb[i]
+        n += 1
+    }
+    return str.from_bytes(buf[0..n])
+}
+
+func runTool(bin: str, args: []str, outBuf: []mut u8, outLen: &mut usize, timeoutMs: i32) -> i32 uses /proc:exec {
+    let r = proc.run(bin, args, b"", outBuf, outLen, timeoutMs)
+    if r.err != 0 {
+        return -1
+    }
+    return r.val
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let kudaBin = if os.argc() >= 2 {
+        os.argv(1)
+    } else {
+        "./dist/kuda"
+    }
+    var pidBuf: [24]u8
+    var x = os.pid()
+    var k: usize = 24
+    while true {
+        k -= 1
+        pidBuf[k] = (48 + x % 10) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    var dirBuf: [128]u8
+    let tmpDir = joinPath(dirBuf[..], "/tmp/kudac-wayland-vk-", str.from_bytes(pidBuf[k..24]))
+    var outBuf: [32768]u8
+    var outLen: usize
+    if runTool("/usr/bin/env", ["mkdir", "-p", tmpDir][..], outBuf[..], &mut outLen, 10000) != 0 {
+        eprintln("mkdir {} failed", tmpDir)
+        return 1
+    }
+    defer {
+        var rmLen: usize
+        let _rm = runTool("/usr/bin/env", ["rm", "-rf", tmpDir][..], outBuf[..], &mut rmLen, 10000)
+    }
+    var p0: [192]u8
+    var p1: [192]u8
+    var p2: [192]u8
+    var p3: [192]u8
+    let shaderSrc = joinPath(p0[..], tmpDir, "/fill.kd")
+    let shaderSpv = joinPath(p1[..], tmpDir, "/fill.spv")
+    let appSrc = joinPath(p2[..], tmpDir, "/app.kd")
+    let appBin = joinPath(p3[..], tmpDir, "/app.elf")
+    let shaderCode = "pkg main\n@kernel\nfunc fill(seed: []f32, out: []mut f32) {\n    par for i in 0..out.len {\n        out[i] = seed[i]\n    }\n}\n"
+    if !writeFile(shaderSrc, shaderCode) {
+        return 1
+    }
+    outLen = 0
+    if runTool(kudaBin, ["build", "--target=spirv", "-o", shaderSpv, shaderSrc][..], outBuf[..], &mut outLen, 60000) != 0 {
+        eprintln("SPIR-V build failed: {}", str.from_bytes(outBuf[0..outLen]))
+        return 1
+    }
+    let appCode = "pkg main\nfunc main() -> i32 uses /window:rw, /gpu:rw, /fs:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {\n    let fdRes = fs.open_ro(os.argv(1))\n    if fdRes.err != 0 { eprintln(\"open spv failed\"); return 2 }\n    let fd = fdRes.val\n    defer fs.close(fd)\n    var spvBuf: [65536]u8\n    var spvLen: usize = 0\n    while spvLen < spvBuf.len {\n        let got = fs.read_fd(fd, spvBuf[spvLen..spvBuf.len])\n        if got.err != 0 { return 2 }\n        if got.val == 0 { break }\n        spvLen += got.val\n    }\n    let spv = spvBuf[0..spvLen]\n    if !window.open(\"Kuda Wayland Vulkan\", 320, 240, true) {\n        eprintln(\"window.open failed\")\n        return 3\n    }\n    defer window.close()\n    var dummy: [1]u32\n    if window.present(dummy[..]) {\n        eprintln(\"window.present must return false on Wayland GPU-only backend\")\n        return 4\n    }\n    var raw: [279]i32\n    raw[278] = 1\n    if !window.poll(raw[..]) {\n        eprintln(\"initial window.poll failed\")\n        return 5\n    }\n    if raw[273] != 320 || raw[274] != 240 {\n        eprintln(\"unexpected initial size {}x{}\", raw[273], raw[274])\n        return 6\n    }\n    var seed: [307200]u8\n    let strides: [2]usize = [4, 4]\n    for frame in 0..10 {\n        let fv = ((frame * 24) & 255) as u8\n        for p in 0..76800 {\n            let x = (p % 320) as u8\n            let y = (p / 320) as u8\n            seed[p * 4] = 180u8\n            seed[p * 4 + 1] = y + fv\n            seed[p * 4 + 2] = x + fv\n            seed[p * 4 + 3] = 255u8\n        }\n        let inputs: [1][]u8 = [seed[..]]\n        let rc = gpu.present_spirv(spv, \"fill\", inputs[..], strides[..], 1200, 64)\n        if rc != 0 {\n            eprintln(\"gpu.present_spirv failed on frame {} with rc={}\", frame, rc)\n            return 10 + rc\n        }\n        raw[278] = 1\n        if !window.poll(raw[..]) {\n            eprintln(\"window.poll failed on frame {}\", frame)\n            return 30\n        }\n        clock.sleep_ms(16)\n    }\n    println(\"WAYLAND_VULKAN_10_FRAMES_OK\")\n    return 0\n}\n"
+    if !writeFile(appSrc, appCode) {
+        return 1
+    }
+    // 1. Mutual exclusion: --direct-display and --wayland-display must be rejected.
+    outLen = 0
+    if runTool(kudaBin, ["build", "--direct-display", "--wayland-display", "-o", appBin, appSrc][..], outBuf[..], &mut outLen, 60000) == 0 {
+        eprintln("expected --direct-display --wayland-display to be rejected")
+        return 1
+    }
+    let exclOut = str.from_bytes(outBuf[0..outLen])
+    if !exclOut.contains("--direct-display and --wayland-display cannot be used together") {
+        eprintln("unexpected mutual exclusion diagnostic: {}", exclOut)
+        return 1
+    }
+    // Also verify --diff-opt and --pgo-train reject display flags instead of dropping them.
+    outLen = 0
+    if runTool(kudaBin, ["build", "--diff-opt", "--wayland-display", appSrc][..], outBuf[..], &mut outLen, 60000) == 0 {
+        eprintln("expected --diff-opt --wayland-display to be rejected")
+        return 1
+    }
+    let diffOut = str.from_bytes(outBuf[0..outLen])
+    if !diffOut.contains("--direct-display and --wayland-display cannot be combined with --diff-opt") {
+        eprintln("unexpected --diff-opt diagnostic: {}", diffOut)
+        return 1
+    }
+    outLen = 0
+    if runTool(kudaBin, ["build", "--pgo-train=true", "--wayland-display", "-o", appBin, appSrc][..], outBuf[..], &mut outLen, 60000) == 0 {
+        eprintln("expected --pgo-train --wayland-display to be rejected")
+        return 1
+    }
+    let pgoOut = str.from_bytes(outBuf[0..outLen])
+    if !pgoOut.contains("--direct-display and --wayland-display cannot be combined with --pgo-train") {
+        eprintln("unexpected --pgo-train diagnostic: {}", pgoOut)
+        return 1
+    }
+    // 2. Build Wayland Vulkan binary.
+    outLen = 0
+    let buildRc = runTool(kudaBin, ["build", "--wayland-display", "-o", appBin, appSrc][..], outBuf[..], &mut outLen, 60000)
+    if buildRc != 0 {
+        eprintln("wayland build failed (rc={}): {}", buildRc, str.from_bytes(outBuf[0..outLen]))
+        return 1
+    }
+    // 3. Check readelf -d: ONLY libvulkan.so.1 and libwayland-client.so.0.
+    outLen = 0
+    if runTool("/usr/bin/readelf", ["-d", appBin][..], outBuf[..], &mut outLen, 10000) != 0 {
+        eprintln("readelf -d failed")
+        return 1
+    }
+    let dynOut = str.from_bytes(outBuf[0..outLen])
+    if !dynOut.contains("libvulkan.so.1") || !dynOut.contains("libwayland-client.so.0") {
+        eprintln("missing required DT_NEEDED in readelf -d:\n{}", dynOut)
+        return 1
+    }
+    if dynOut.contains("libxcb") || dynOut.contains("libX11") || dynOut.contains("libXext") {
+        eprintln("unexpected X11/XCB dependency in readelf -d:\n{}", dynOut)
+        return 1
+    }
+    var neededCount: usize
+    var pos: usize
+    let db = dynOut.bytes()
+    while pos + 8 <= db.len {
+        if db[pos] == 40 && db[pos + 1] == 78 && db[pos + 2] == 69 && db[pos + 3] == 69 && db[pos + 4] == 68 && db[pos + 5] == 69 && db[pos + 6] == 68 && db[pos + 7] == 41 {
+            neededCount += 1
+        }
+        pos += 1
+    }
+    if neededCount != 2 {
+        eprintln("expected exactly 2 DT_NEEDED entries, got {}:\n{}", neededCount, dynOut)
+        return 1
+    }
+    println("READELF_NEEDED_OK (libvulkan.so.1 + libwayland-client.so.0 only)")
+    // 4. Run 10 live pure-GPU frames on WSLg / Wayland.
+    let wlDisp = os.env("WAYLAND_DISPLAY") ?? ""
+    if wlDisp.len == 0 {
+        eprintln("WAYLAND_DISPLAY not set; cannot run live Wayland GPU frames")
+        return 1
+    }
+    outLen = 0
+    let runRc = runTool(appBin, [shaderSpv][..], outBuf[..], &mut outLen, 60000)
+    let runOut = str.from_bytes(outBuf[0..outLen])
+    if runRc != 0 || !runOut.contains("WAYLAND_VULKAN_10_FRAMES_OK") {
+        eprintln("live Wayland app failed (rc={}): {}", runRc, runOut)
+        return 1
+    }
+    println("{}", runOut)
+    return 0
+}
