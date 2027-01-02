@@ -198,6 +198,7 @@ func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     save("proj/main.kd", "pkg main\nfunc helper(x: i64) -> i64 { return x * 3 + 7 }\nfunc main() uses /io/stdout:wo { println(\"res={}\", helper(10)) }\n")
     save("lib.kd", "pkg lib\nfunc Double(x: i64) -> i64 { return x * 2 }\n")
     save("broken.kd", "pkg main\nfunc main() { missingFn() }\n")
+    save("http_app.kd", "pkg main\nimport std.http\nfunc main() uses /io/stdout:wo {\n    println(\"{}\", http.StatusText(200))\n}\n")
     // 1. Status when stopped.
     let st0 = envRun(sockEnv, "", "daemon", "status", "", "", "", "")
     let st0Txt = runText()
@@ -293,6 +294,48 @@ func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
         warmSamples[i] = clock.mono_ns() - t1
     }
     println("LATENCY build --no-cache: cold_median={}ms warm_daemon_median={}ms", medianMs(coldSamples[..]), medianMs(warmSamples[..]))
+    // 14b. std.http import check, build bit-exact parity, execution, and warm latency.
+    let cHttp = envRun(sockEnv, "", "check", "--daemon", "--json", path("http_app.kd"), "", "")
+    let cHttpTxt = runText()
+    check("check_daemon_std_http", cHttp == 0 && str.contains(cHttpTxt, "\"ok\":true"), cHttpTxt)
+    let outHttpC = path("http_cold")
+    let outHttpD = path("http_daemon")
+    let bHttpC = envRun(sockEnv, "", "build", "--no-cache", "-o", outHttpC, path("http_app.kd"), "")
+    let bHttpCTxt = runText()
+    let bHttpD = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", outHttpD, path("http_app.kd"))
+    let bHttpDTxt = runText()
+    var httpParity = false
+    if bHttpC == 0 && bHttpD == 0 {
+        let lenHC = readFileAll(outHttpC, bufA[..])
+        let lenHD = readFileAll(outHttpD, bufB[..])
+        httpParity = lenHC == lenHD && sha256Hex(bufA[0..lenHC]) == sha256Hex(bufB[0..lenHD])
+    }
+    check("build_daemon_std_http_bit_exact_parity", httpParity, cat(bHttpCTxt, bHttpDTxt))
+    let execHttp = run(outHttpD, emptyArgs[..])
+    check("build_daemon_std_http_executes", execHttp == 0 && str.contains(runText(), "OK"), runText())
+    var httpColdC: [5]u64
+    var httpWarmC: [5]u64
+    var httpColdB: [5]u64
+    var httpWarmB: [5]u64
+    let _whc = envRun(sockEnv, "", "check", "--no-cache", path("http_app.kd"), "", "", "")
+    let _whw = envRun(sockEnv, "", "check", "--daemon", "--no-cache", path("http_app.kd"), "", "")
+    for i in 0..5 {
+        let t0 = clock.mono_ns()
+        let _r1 = envRun(sockEnv, "", "check", "--no-cache", path("http_app.kd"), "", "", "")
+        httpColdC[i] = clock.mono_ns() - t0
+        let t1 = clock.mono_ns()
+        let _r2 = envRun(sockEnv, "", "check", "--daemon", "--no-cache", path("http_app.kd"), "", "")
+        httpWarmC[i] = clock.mono_ns() - t1
+        let t2 = clock.mono_ns()
+        let _r3 = envRun(sockEnv, "", "build", "--no-cache", "-o", outHttpC, path("http_app.kd"), "")
+        httpColdB[i] = clock.mono_ns() - t2
+        let t3 = clock.mono_ns()
+        let _r4 = envRun(sockEnv, "", "build", "--daemon", "--no-cache", "-o", outHttpD, path("http_app.kd"))
+        httpWarmB[i] = clock.mono_ns() - t3
+    }
+    println("LATENCY std.http check: cold_median={}ms warm_daemon_median={}ms", medianMs(httpColdC[..]), medianMs(httpWarmC[..]))
+    println("LATENCY std.http build --no-cache: cold_median={}ms warm_daemon_median={}ms", medianMs(httpColdB[..]), medianMs(httpWarmB[..]))
+    check("warm_latency_sanity_std_http", medianMs(httpWarmC[..]) < 5000u64 && medianMs(httpWarmB[..]) < 5000u64, "warm std.http exceeded 5s sanity bound")
     // 15. Stop daemon cleanly and confirm socket removed.
     let stopRc = envRun(sockEnv, "", "daemon", "stop", "", "", "", "")
     let stopTxt = runText()
@@ -365,6 +408,58 @@ func main() ! uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     check("build_daemon_rejects_empty_kuda_jobs", emptyJobsRc == 2 && !fs.exists(path("ej_bin")), runText())
     let regStop = envRun(sockEnv, "", "daemon", "stop", "", "", "", "")
     assert(regStop == 0)
+    // 20. Shared cache key parity & zero poisoning across --mir=off vs --mir.
+    let dCache = path("dcache")
+    mkdirMode(dCache, 448)
+    let dCacheEnv = cat("KUDA_CACHE_DIR=", dCache)
+    let cStart = envRun(sockEnv, dCacheEnv, "daemon", "start", "", "", "", "")
+    assert(cStart == 0)
+    let refMirOff = path("ref_miroff")
+    let refMirOn = path("ref_miron")
+    let dMirOff1 = path("dmir_off1")
+    let dMirOn1 = path("dmir_on1")
+    let dMirOff2 = path("dmir_off2")
+    let dMirOn2 = path("dmir_on2")
+    let rOff = envRun(sockEnv, dCacheEnv, "build", "--no-cache", "--mir=off", "-o", refMirOff, path("proj/main.kd"))
+    let rOn = envRun(sockEnv, dCacheEnv, "build", "--no-cache", "--mir", "-o", refMirOn, path("proj/main.kd"))
+    var dcArgs1: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir=off", "-o", dMirOff1, path("proj/main.kd")]
+    var dcArgs2: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir", "-o", dMirOn1, path("proj/main.kd")]
+    var dcArgs3: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir=off", "-o", dMirOff2, path("proj/main.kd")]
+    var dcArgs4: [9]str = [sockEnv, dCacheEnv, compiler, "build", "--daemon", "--mir", "-o", dMirOn2, path("proj/main.kd")]
+    let do1 = run("/usr/bin/env", dcArgs1[..])
+    let dn1 = run("/usr/bin/env", dcArgs2[..])
+    let do2 = run("/usr/bin/env", dcArgs3[..])
+    let dn2 = run("/usr/bin/env", dcArgs4[..])
+    var cacheParityOk = false
+    if rOff == 0 && rOn == 0 && do1 == 0 && dn1 == 0 && do2 == 0 && dn2 == 0 {
+        let lenRO = readFileAll(refMirOff, bufA[..])
+        let sumRO = sha256Hex(bufA[0..lenRO])
+        let lenO1 = readFileAll(dMirOff1, bufB[..])
+        let sumO1 = sha256Hex(bufB[0..lenO1])
+        let lenO2 = readFileAll(dMirOff2, bufB[..])
+        let sumO2 = sha256Hex(bufB[0..lenO2])
+        let lenRN = readFileAll(refMirOn, bufA[..])
+        let sumRN = sha256Hex(bufA[0..lenRN])
+        let lenN1 = readFileAll(dMirOn1, bufB[..])
+        let sumN1 = sha256Hex(bufB[0..lenN1])
+        let lenN2 = readFileAll(dMirOn2, bufB[..])
+        let sumN2 = sha256Hex(bufB[0..lenN2])
+        cacheParityOk = lenRO == lenO1 && sumRO == sumO1 && lenRO == lenO2 && sumRO == sumO2 && lenRN == lenN1 && sumRN == sumN1 && lenRN == lenN2 && sumRN == sumN2
+    }
+    check("build_daemon_cache_key_parity_no_poisoning", cacheParityOk, runText())
+    // Cold CLI hits the cache entry populated by the daemon for --mir.
+    let coldHit = path("cold_hit")
+    var chArgs: [8]str = [sockEnv, dCacheEnv, compiler, "build", "--mir", "-o", coldHit, path("proj/main.kd")]
+    let chRc = run("/usr/bin/env", chArgs[..])
+    var coldHitOk = false
+    if chRc == 0 && cacheParityOk {
+        let lenRN = readFileAll(refMirOn, bufA[..])
+        let lenCH = readFileAll(coldHit, bufB[..])
+        coldHitOk = lenRN == lenCH && sha256Hex(bufA[0..lenRN]) == sha256Hex(bufB[0..lenCH])
+    }
+    check("build_daemon_shares_cache_with_cold_cli", coldHitOk, runText())
+    let cStop = envRun(sockEnv, dCacheEnv, "daemon", "stop", "", "", "", "")
+    assert(cStop == 0)
     println("test_kudac_daemon: {}/{} passed", cases - failed, cases)
     if failed != 0 {
         os.exit(1)
