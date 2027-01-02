@@ -65,6 +65,39 @@ func gpuCadence(record: browser.Value, totals: browser.Value, first: f64, count:
     record.gpuLongIntervals = longIntervals
 }
 
+// Match the longest intervals to the submission that ended each one.
+// The submission index links the two clocks without comparing their origins.
+func slowFrames(timer: browser.Value, stamps: browser.Value, draws: browser.Value, submits: browser.Value, waits: browser.Value, completions: browser.Value) -> browser.Value {
+    let m = browser.Global().Math
+    let n = stamps.end.length
+    check(draws.length + 1 == n && submits.length + 1 == n && waits.length == n && completions.length == n && timer.cpu.length == n && timer.shots.length == n, "missing frame timing")
+    let rows = []
+    var at = 0
+    for i in 1..n {
+        let draw = draws[i - 1]
+        let submitInterval = submits[i - 1]
+        at += draw
+        let last = stamps.end[i - 1]
+        let gpuInterval = (stamps.end[i] - last) / 1000000
+        let longest = m.max(draw, submitInterval, gpuInterval)
+        if rows.length == 8 && longest <= rows[7].longestMs {
+            continue
+        }
+        let gap = (stamps.begin[i] - last) / 1000000
+        let span = (stamps.end[i] - stamps.begin[i]) / 1000000
+        let row = browser.Object.{ frame: i, shot: timer.shots[i], atMs: at, longestMs: longest, drawIntervalMs: draw, submitIntervalMs: submitInterval, queueWaitMs: waits[i], cpuMs: timer.cpu[i], completionMs: completions[i], gpuIntervalMs: gpuInterval, gpuGapMs: gap, gpuSpanMs: span }
+        var pos = rows.length
+        while pos > 0 && rows[pos - 1].longestMs < longest {
+            pos -= 1
+        }
+        rows.splice(pos, 0, row)
+        if rows.length > 8 {
+            rows.pop()
+        }
+    }
+    return rows
+}
+
 // Estimate the idle clock before the first draw. A single long callback
 // during startup should not decide how the entire run presents frames.
 func idlePeriod(times: browser.Value) -> f64 {
@@ -222,6 +255,23 @@ func checkCadence() {
     check(whole.gpuIntervals == 3 && whole.gpuIntervalMs.p50 == 8 && whole.gpuIntervalMs.max == 17, "invalid GPU cadence")
     check(whole.gpuGapMs.p50 == 2 && whole.gpuGapMs.max == 15 && whole.gpuLongIntervals == 1, "invalid GPU gap count")
     check(!first.gpuIntervals && second.gpuIntervals == 3 && second.gpuLongIntervals == 1 && second.gpuIntervalMs.p50 == 8, "missing interval across a camera cut")
+    let timer = browser.Object.{ shots: ["A", "A", "B", "B"], cpu: [1, 2, 3, 4] }
+    let draws = [9, 22, 10]
+    let submits = [19, 9, 10]
+    let frames = slowFrames(timer, totals, draws, submits, [1, 3, 5, 7], [11, 13, 15, 17])
+    check(frames.length == 3 && frames[0].frame == 2 && frames[0].shot == "B" && frames[0].atMs == 31 && frames[0].longestMs == 22, "lost slow draw across a cut")
+    check(frames[1].frame == 1 && frames[1].submitIntervalMs == 19 && frames[1].completionMs == 13 && frames[1].cpuMs == 2, "wrong submission for slow frame")
+    check(frames[2].frame == 3 && frames[2].gpuIntervalMs == 17 && frames[2].gpuGapMs == 15 && frames[2].gpuSpanMs == 2 && frames[2].queueWaitMs == 7, "wrong GPU interval for slow frame")
+    check(draws[1] == 22 && submits[0] == 19, "changed sample order")
+    let ties = browser.New(browser.Global().Float64Array, 11).fill(10)
+    let flat = browser.Object.{ begin: ties, end: ties }
+    let fixed = browser.Object.{ cpu: ties, shots: [] }
+    for i in 0..ties.length {
+        fixed.shots.push("")
+    }
+    let ten = ties.subarray(1)
+    let kept = slowFrames(fixed, flat, ten, ten, ties, ties)
+    check(kept.length == 8 && kept[0].frame == 1 && kept[7].frame == 8, "unstable equal intervals")
 }
 
 // A live run can pause, skip solver steps or redraw a held pose. Time
@@ -229,7 +279,7 @@ func checkCadence() {
 // Two empty passes bracket all its work, including the optional solvers.
 // The animation loop never waits for query readback.
 func liveTimer(device: browser.Value, scene: browser.Value, profile: browser.Value) -> browser.Value {
-    let timer = browser.Object.{ index: 0, set: [], armed: false, live: true }
+    let timer = browser.Object.{ index: 0, set: [], armed: false, live: true, shots: [], cpu: [] }
     let start = browser.Object.{ timestampWrites: browser.Object.{  } }
     let stop = browser.Object.{ timestampWrites: browser.Object.{  } }
     let make = device.createCommandEncoder
@@ -239,6 +289,8 @@ func liveTimer(device: browser.Value, scene: browser.Value, profile: browser.Val
             return encoder
         }
         timer.armed = false
+        let shot = scene.info.shot ?? ""
+        timer.shots.push(shot)
         let slot = timer.index % 2048
         if slot == 0 {
             timer.set.push(device.createQuerySet(browser.Object.{ type: "timestamp", count: 2048 }))
@@ -251,7 +303,7 @@ func liveTimer(device: browser.Value, scene: browser.Value, profile: browser.Val
         encoder.beginComputePass(start).end()
         let marker = encoder.beginComputePass
         if profile {
-            pprof.observe(profile, encoder, scene.info.shot ?? "")
+            pprof.observe(profile, encoder, shot)
         }
         let finish = encoder.finish
         encoder.finish = |desc: browser.Value| {
@@ -1304,6 +1356,9 @@ func run(capture: browser.Value) {
                 submit(live, step)
                 if measure {
                     let sent = env.performance.now()
+                    if live.timer {
+                        live.timer.cpu.push(sent - started)
+                    }
                     let pose = scene.frame[66] * 1000
                     if last > 0 {
                         let delta = pose - lastPose
@@ -1361,20 +1416,6 @@ func run(capture: browser.Value) {
                 counts.callbackDrawFps = (counts.submitted - 1) * 1000 / (previousDraw - startTick)
                 check(completions.length == counts.submitted, "missing live completions")
                 counts.frames = counts.submitted
-                counts.completionMs = stats(completions)
-                counts.slowest120 = slowestWindow(submissions)
-                counts.submitMs = stats(submissions)
-                counts.arrivalMs = stats(arrivals)
-                counts.queueWaitMs = stats(queueWait)
-                counts.smoothMotion = smooth
-                if poses.length > 0 {
-                    counts.poseIntervalMs = stats(poses)
-                    counts.poseErrorMs = stats(errors)
-                }
-                counts.missedSlots = counts.skipped + counts.gapSlots
-                counts.callbackShortfall = callbackShortfall(counts.submitted, counts.missedSlots, counts.callbacks)
-                counts.intervalMs = stats(intervals)
-                counts.callbackMs = stats(callbacks)
                 counts.width = canvas.width
                 counts.height = canvas.height
                 counts.raf = true
@@ -1394,7 +1435,23 @@ func run(capture: browser.Value) {
                         browser.Throw(fault.message)
                     }
                     gpuCadence(counts, stamps, 0, counts.frames)
+                    counts.slowFrames = slowFrames(live.timer, stamps, intervals, submissions, queueWait, completions)
                 }
+                // stats sorts each array. Match samples by frame before sorting.
+                counts.completionMs = stats(completions)
+                counts.slowest120 = slowestWindow(submissions)
+                counts.submitMs = stats(submissions)
+                counts.arrivalMs = stats(arrivals)
+                counts.queueWaitMs = stats(queueWait)
+                counts.smoothMotion = smooth
+                if poses.length > 0 {
+                    counts.poseIntervalMs = stats(poses)
+                    counts.poseErrorMs = stats(errors)
+                }
+                counts.missedSlots = counts.skipped + counts.gapSlots
+                counts.callbackShortfall = callbackShortfall(counts.submitted, counts.missedSlots, counts.callbacks)
+                counts.intervalMs = stats(intervals)
+                counts.callbackMs = stats(callbacks)
                 if terrain {
                     browser.Await(env.highPass.settle(live.terrain))
                 } else if live.market && live.market.physics {

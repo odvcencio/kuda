@@ -77,6 +77,8 @@ Try the [Dock 07 GPU profile](https://kuda.m31labs.dev/bench/?dock&story&pprof&v
 
 If you run Dock 07 locally with a [GPU solver](https://github.com/odvcencio/kuda/blob/main/bench/scene3d/live/README.md), add `&pprof&profilePhysics` to the solver URL. Use `kuda pprof top --focus compute.contacts --cum dock-07.pb.gz` to compare the contact solve across shots. Leave out `profilePhysics` to time the solver as one pass. The extra pass boundaries can change GPU scheduling.
 
+For a pause in a live run, use `measure&timings` and **Save JSON**. With GPU timestamps, [`slowFrames`](https://github.com/odvcencio/kuda/blob/main/bench/scene3d/live/README.md#find-a-pause-in-a-live-run) pairs the eight longest intervals with their frame and camera shot. Compare the time between draws with the gap before GPU work and the time spent drawing. If GPU work dominates, repeat with `pprof` and focus on that shot. These timings cannot establish when a physical display showed the frame.
+
 Request `timestamp-query` when you create the WebGPU device. Check `adapter.features.has("timestamp-query")` first. If it returns false, keep drawing without profiling. The browser also needs `CompressionStream` for gzip.
 
 Pass your drawing function to `capture`. It records commands on the supplied encoder and leaves submission to the caller. Give each pass a stable `label`, such as `"opaque"` or `"lighting"`.
