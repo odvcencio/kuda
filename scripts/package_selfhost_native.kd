@@ -589,6 +589,611 @@ func flushLsBatch(batch: []str, batchLen: &mut usize, mut combined: []mut u8, co
     * batchLen = 3
 }
 
+const (
+    ZipMaxEntries: usize = 8192
+    ZipNamePoolBytes: usize = 524288
+    ZipManifestMaxBytes: usize = 1048576
+    ZipMaxU16: usize = 65535
+    ZipMaxU32: u64 = 0xffffffff
+    ZipSigLocal: u32 = 0x04034b50
+    ZipSigCentral: u32 = 0x02014b50
+    ZipSigEocd: u32 = 0x06054b50
+    ZipVersionNeeded: u32 = 20
+    ZipVersionMadeByUnix: u32 = 0x0314
+    ZipFlagUtf8: u32 = 0x0800
+    ZipCrc32Poly: u32 = 0xedb88320
+    ZipDosMinEpoch: u64 = 315532800
+    ZipUnixModeTypeMask: usize = 0o170000
+    ZipUnixModeReg: usize = 0o100000
+    ZipUnixModeExecAny: usize = 0o111
+    ZipExtAttrFile: u32 = 0x81a40000
+    ZipExtAttrExec: u32 = 0x81ed0000
+    ZipErrNoEnt: i32 = 2
+    ZipErrIo: i32 = 5
+    ZipErrExist: i32 = 17
+    ZipErrInval: i32 = 22
+    ZipErrNoSpace: i32 = 28
+    ZipErrOverflow: i32 = 75
+    ZipByteSpace: u8 = 32
+    ZipByteLF: u8 = 10
+    ZipByteCR: u8 = 13
+    ZipByteDot: u8 = 46
+    ZipByteSlash: u8 = 47
+    ZipByteZero: u8 = 48
+    ZipByteNine: u8 = 57
+    ZipByteBackslash: u8 = 92
+    ZipByteLowerA: u8 = 97
+    ZipByteLowerF: u8 = 102
+    ZipByteDel: u8 = 127
+)
+
+struct ZipDosStamp {
+    date: u32,
+    time: u32,
+}
+
+struct ZipEntry {
+    nameStart: usize,
+    nameLen: usize,
+    relStart: usize,
+    offset: u32,
+    size: u32,
+    crc: u32,
+    flags: u32,
+    isExec: bool,
+}
+
+var zipNamePool: [ZipNamePoolBytes]u8
+
+var zipNameUsed: usize
+
+var zipEntries: [ZipMaxEntries]ZipEntry
+
+var zipEntryCount: usize
+
+var zipIoBuf: [65536]u8
+
+var zipCrcTable: [256]u32
+
+var zipCrcReady: bool
+
+func zipInitCrc32() {
+    if zipCrcReady {
+        return
+    }
+    for i in 0..256 {
+        var c = i as u32
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ ZipCrc32Poly
+            } else {
+                c >>= 1
+            }
+        }
+        zipCrcTable[i] = c
+    }
+    zipCrcReady = true
+}
+
+func zipCrc32Update(crc: u32, data: []u8) -> u32 {
+    zipInitCrc32()
+    var c = crc
+    for b in data {
+        c = (c >> 8) ^ zipCrcTable[((c ^ (b as u32)) & 255) as usize]
+    }
+    return c
+}
+
+func zipPutLe16(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+}
+
+func zipPutLe32(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 255) as u8
+    dst[off + 1] = ((v >> 8) & 255) as u8
+    dst[off + 2] = ((v >> 16) & 255) as u8
+    dst[off + 3] = ((v >> 24) & 255) as u8
+}
+
+func zipWriteAll(fd: i32, off: u64, data: []u8) -> !u64 uses /fs:rw {
+    var pos: usize
+    var cur = off
+    while pos < data.len {
+        let n = fs.pwrite(fd, cur, data[pos..data.len])?
+        guard n > 0 else {
+            fail ZipErrIo
+        }
+        pos += n
+        cur += n as u64
+    }
+    return cur
+}
+
+func zipIsLowerHex(b: u8) -> bool {
+    return (b >= ZipByteZero && b <= ZipByteNine) || (b >= ZipByteLowerA && b <= ZipByteLowerF)
+}
+
+func zipIsSafeRootName(name: str) -> bool {
+    guard name.len > 0 && name.len <= 255 else {
+        return false
+    }
+    guard name != "." && name != ".." else {
+        return false
+    }
+    for b in name {
+        if b < ZipByteSpace || b == ZipByteDel || b == ZipByteSlash || b == ZipByteBackslash {
+            return false
+        }
+    }
+    return true
+}
+
+func zipIsSafeRelPath(rel: str) -> bool {
+    guard rel.len > 0 && rel.len <= ZipMaxU16 else {
+        return false
+    }
+    guard rel[0] != ZipByteSlash && rel[rel.len - 1] != ZipByteSlash else {
+        return false
+    }
+    var segStart: usize
+    for i in 0..rel.len + 1 {
+        let atEnd = i == rel.len
+        if !atEnd {
+            let b = rel[i]
+            if b < ZipByteSpace || b == ZipByteDel || b == ZipByteBackslash {
+                return false
+            }
+        }
+        if atEnd || rel[i] == ZipByteSlash {
+            let segLen = i - segStart
+            guard segLen > 0 else {
+                return false
+            }
+            if segLen == 1 && rel[segStart] == ZipByteDot {
+                return false
+            }
+            if segLen == 2 && rel[segStart] == ZipByteDot && rel[segStart + 1] == ZipByteDot {
+                return false
+            }
+            segStart = i + 1
+        }
+    }
+    return true
+}
+
+func zipParseEpoch(s: str) -> !u64 {
+    guard s.len > 0 else {
+        fail ZipErrInval
+    }
+    var val: u64
+    for b in s {
+        guard b >= ZipByteZero && b <= ZipByteNine else {
+            fail ZipErrInval
+        }
+        let d = (b - ZipByteZero) as u64
+        guard val <= (0xffffffffffffffffu64 - d) / 10u64 else {
+            fail ZipErrOverflow
+        }
+        val = val * 10u64 + d
+    }
+    return val
+}
+
+// Convert UTC Unix epoch seconds to deterministic MS-DOS date/time fields
+// using Howard Hinnant's civil_from_days algorithm (clamped to 1980..2107).
+func zipDosFromUnix(epoch: u64) -> ZipDosStamp {
+    if epoch < ZipDosMinEpoch {
+        return ZipDosStamp.{ date: (1u32 << 5) | 1u32, time: 0u32 }
+    }
+    let days = (epoch / 86400u64) as i64
+    let secs = epoch % 86400u64
+    let hour = (secs / 3600u64) as u32
+    let minute = ((secs % 3600u64) / 60u64) as u32
+    let sec2 = ((secs % 60u64) / 2u64) as u32
+    let z = days + 719468i64
+    let era = z / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    var y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64) as u32
+    let m = (if mp < 10i64 {
+        mp + 3i64
+    } else {
+        mp - 9i64
+    }
+    ) as u32
+    if m <= 2u32 {
+        y += 1i64
+    }
+    if y > 2107i64 {
+        return ZipDosStamp.{ date: ((2107u32 - 1980u32) << 9) | (12u32 << 5) | 31u32, time: (23u32 << 11) | (59u32 << 5) | 29u32 }
+    }
+    let year = (y - 1980i64) as u32
+    return ZipDosStamp.{ date: (year << 9) | (m << 5) | d, time: (hour << 11) | (minute << 5) | sec2 }
+}
+
+func zipJoinPath(mut dst: []mut u8, a: str, b: str, c: str) -> !str {
+    guard a.len <= dst.len && b.len <= dst.len - a.len && c.len <= dst.len - a.len - b.len else {
+        fail ZipErrNoSpace
+    }
+    var n: usize
+    for i in 0..a.len {
+        dst[n + i] = a[i]
+    }
+    n += a.len
+    for i in 0..b.len {
+        dst[n + i] = b[i]
+    }
+    n += b.len
+    for i in 0..c.len {
+        dst[n + i] = c[i]
+    }
+    n += c.len
+    return str.from_bytes(dst[0..n])
+}
+
+func zipAddEntry(rootName: str, rel: str) -> !void uses /io/stderr:wo {
+    guard zipIsSafeRelPath(rel) else {
+        eprintln("package_selfhost_native: unsafe zip entry path: {}", rel)
+        fail ZipErrInval
+    }
+    guard zipEntryCount < ZipMaxEntries else {
+        eprintln("package_selfhost_native: too many zip entries (max {})", ZipMaxEntries)
+        fail ZipErrNoSpace
+    }
+    let totalLen = rootName.len + 1 + rel.len
+    guard totalLen <= ZipMaxU16 else {
+        fail ZipErrInval
+    }
+    guard totalLen <= ZipNamePoolBytes - zipNameUsed else {
+        eprintln("package_selfhost_native: zip name pool exhausted")
+        fail ZipErrNoSpace
+    }
+    let start = zipNameUsed
+    var flags: u32
+    for i in 0..rootName.len {
+        let b = rootName[i]
+        if b >= 128 {
+            flags = ZipFlagUtf8
+        }
+        zipNamePool[zipNameUsed] = b
+        zipNameUsed += 1
+    }
+    zipNamePool[zipNameUsed] = ZipByteSlash
+    zipNameUsed += 1
+    let relStart = zipNameUsed
+    for i in 0..rel.len {
+        let b = rel[i]
+        if b >= 128 {
+            flags = ZipFlagUtf8
+        }
+        zipNamePool[zipNameUsed] = b
+        zipNameUsed += 1
+    }
+    zipEntries[zipEntryCount] = ZipEntry.{ nameStart: start, nameLen: totalLen, relStart: relStart, flags: flags }
+    zipEntryCount += 1
+}
+
+func zipCmpEntry(a: &ZipEntry, b: &ZipEntry) -> i32 {
+    var minLen = a.nameLen
+    if b.nameLen < minLen {
+        minLen = b.nameLen
+    }
+    for i in 0..minLen {
+        let ba = zipNamePool[a.nameStart + i]
+        let bb = zipNamePool[b.nameStart + i]
+        if ba < bb {
+            return -1
+        }
+        if ba > bb {
+            return 1
+        }
+    }
+    if a.nameLen < b.nameLen {
+        return -1
+    }
+    if a.nameLen > b.nameLen {
+        return 1
+    }
+    return 0
+}
+
+func zipSwapEntries(i: usize, j: usize) {
+    let tmp = zipEntries[i]
+    zipEntries[i] = zipEntries[j]
+    zipEntries[j] = tmp
+}
+
+func zipSiftDown(mut start: usize, endIdx: usize) {
+    while true {
+        let left = start * 2 + 1
+        if left >= endIdx {
+            break
+        }
+        var largest = start
+        if zipCmpEntry(&zipEntries[left], &zipEntries[largest]) > 0 {
+            largest = left
+        }
+        let right = left + 1
+        if right < endIdx && zipCmpEntry(&zipEntries[right], &zipEntries[largest]) > 0 {
+            largest = right
+        }
+        if largest == start {
+            break
+        }
+        zipSwapEntries(start, largest)
+        start = largest
+    }
+}
+
+func zipSortEntries() {
+    let n = zipEntryCount
+    if n < 2 {
+        return
+    }
+    var i = n / 2
+    while i > 0 {
+        i -= 1
+        zipSiftDown(i, n)
+    }
+    var endIdx = n
+    while endIdx > 1 {
+        endIdx -= 1
+        zipSwapEntries(0, endIdx)
+        zipSiftDown(0, endIdx)
+    }
+}
+
+func zipLoadManifestEntries(rootName: str, sumPath: str) -> !void uses /fs:ro, /io/stderr:wo {
+    zipNameUsed = 0
+    zipEntryCount = 0
+    let fd = fs.open_ro(sumPath)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    guard fsize > 0 && fsize <= (ZipManifestMaxBytes as u64) else {
+        eprintln("package_selfhost_native: invalid SHA256SUMS size {} for zip", fsize)
+        fail ZipErrInval
+    }
+    let total = fsize as usize
+    arena sumArena(1048576) {
+        var raw = sumArena.alloc_zeroed(total)
+        var got: usize
+        while got < total {
+            let n = fs.pread(fd, got as u64, raw[got..total])?
+            guard n > 0 else {
+                fail ZipErrIo
+            }
+            got += n
+        }
+        var st: usize
+        var i: usize
+        while i <= total {
+            if i == total || raw[i] == ZipByteLF {
+                var en = i
+                if en > st && raw[en - 1] == ZipByteCR {
+                    en -= 1
+                }
+                if en > st {
+                    let line = raw[st..en]
+                    guard line.len >= 67 && line[64] == ZipByteSpace && line[65] == ZipByteSpace else {
+                        eprintln("package_selfhost_native: malformed SHA256SUMS line")
+                        fail ZipErrInval
+                    }
+                    for h in 0..64 {
+                        guard zipIsLowerHex(line[h]) else {
+                            eprintln("package_selfhost_native: invalid hex digest in SHA256SUMS")
+                            fail ZipErrInval
+                        }
+                    }
+                    let rel = str.from_bytes(line[66..line.len])
+                    zipAddEntry(rootName, rel)?
+                }
+                st = i + 1
+            }
+            i += 1
+        }
+    }
+    zipAddEntry(rootName, "SHA256SUMS")?
+    zipSortEntries()
+    for i in 1..zipEntryCount {
+        guard zipCmpEntry(&zipEntries[i - 1], &zipEntries[i]) < 0 else {
+            let dup = str.from_bytes(zipNamePool[zipEntries[i].nameStart..zipEntries[i].nameStart + zipEntries[i].nameLen])
+            eprintln("package_selfhost_native: duplicate zip entry: {}", dup)
+            fail ZipErrInval
+        }
+    }
+}
+
+func zipHashRegularFile(fullPath: str, outCrc: &mut u32, outSize: &mut u32, outExec: &mut bool) -> !void uses /fs:ro, /io/stderr:wo {
+    var linkBuf: [4096]u8
+    let rl = fs.readlink(fullPath, linkBuf[..])
+    guard rl.err == ZipErrInval else {
+        eprintln("package_selfhost_native: refusing non-regular or symlink zip input: {}", fullPath)
+        fail ZipErrInval
+    }
+    let mode = fs.mode(fullPath)?
+    guard (mode & ZipUnixModeTypeMask) == ZipUnixModeReg else {
+        eprintln("package_selfhost_native: refusing non-regular zip input: {}", fullPath)
+        fail ZipErrInval
+    }
+    * outExec = (mode & ZipUnixModeExecAny) != 0
+    let fd = fs.open_ro(fullPath)?
+    defer fs.close(fd)
+    let fsize = fs.fsize(fd)?
+    guard fsize <= ZipMaxU32 else {
+        eprintln("package_selfhost_native: file exceeds ZIP32 limit: {}", fullPath)
+        fail ZipErrOverflow
+    }
+    var crc: u32 = 0xffffffff
+    var off: u64
+    while off < fsize {
+        var want: usize = zipIoBuf.len
+        if (want as u64) > fsize - off {
+            want = (fsize - off) as usize
+        }
+        let n = fs.pread(fd, off, zipIoBuf[0..want])?
+        guard n > 0 else {
+            fail ZipErrIo
+        }
+        crc = zipCrc32Update(crc, zipIoBuf[0..n])
+        off += n as u64
+    }
+    // Verify file did not grow after fsize check.
+    let tail = fs.pread(fd, off, zipIoBuf[0..1])?
+    guard tail == 0 && off == fsize else {
+        fail ZipErrIo
+    }
+    * outCrc = crc ^ 0xffffffff
+    * outSize = fsize as u32
+}
+
+// Write a deterministic stored (method 0) ZIP32 archive of the packaged tree.
+// Zero external `zip`, `find`, or `sort` dependency.
+func writeZipFromManifest(dir: str, rootName: str, sumPath: str, outZipPath: str, epoch: u64) -> !u64 uses /fs:rw, /io/stderr:wo {
+    guard zipIsSafeRootName(rootName) else {
+        eprintln("package_selfhost_native: unsafe zip root directory name: {}", rootName)
+        fail ZipErrInval
+    }
+    guard !fs.exists(outZipPath) else {
+        fail ZipErrExist
+    }
+    zipLoadManifestEntries(rootName, sumPath)?
+    let stamp = zipDosFromUnix(epoch)
+    let outFd = fs.open_excl(outZipPath, 0o644)?
+    defer fs.close(outFd)
+    errdefer fs.unlink(outZipPath)
+    var outOff: u64
+    var fullPathBuf: [4096]u8
+    var lfh: [30]u8
+    // 1. Write local file headers + stored file payloads.
+    for i in 0..zipEntryCount {
+        guard outOff < ZipMaxU32 else {
+            eprintln("package_selfhost_native: archive offset exceeds ZIP32 limit")
+            fail ZipErrOverflow
+        }
+        let entryName = zipNamePool[zipEntries[i].nameStart..zipEntries[i].nameStart + zipEntries[i].nameLen]
+        let rel = str.from_bytes(zipNamePool[zipEntries[i].relStart..zipEntries[i].nameStart + zipEntries[i].nameLen])
+        let fullPath = zipJoinPath(fullPathBuf[..], dir, "/", str.from_bytes(entryName))?
+        var crc: u32
+        var sz: u32
+        var isExec = false
+        zipHashRegularFile(fullPath, &mut crc, &mut sz, &mut isExec)?
+        guard rel.len > 0 else {
+            fail ZipErrInval
+        }
+        let headerAndName = 30u64 + (entryName.len as u64)
+        guard headerAndName < ZipMaxU32 - outOff && (sz as u64) < ZipMaxU32 - outOff - headerAndName else {
+            eprintln("package_selfhost_native: archive exceeds ZIP32 size limit")
+            fail ZipErrOverflow
+        }
+        zipEntries[i].offset = outOff as u32
+        zipEntries[i].size = sz
+        zipEntries[i].crc = crc
+        zipEntries[i].isExec = isExec
+        zipPutLe32(lfh[..], 0, ZipSigLocal)
+        zipPutLe16(lfh[..], 4, ZipVersionNeeded)
+        zipPutLe16(lfh[..], 6, zipEntries[i].flags)
+        zipPutLe16(lfh[..], 8, 0)
+        zipPutLe16(lfh[..], 10, stamp.time)
+        zipPutLe16(lfh[..], 12, stamp.date)
+        zipPutLe32(lfh[..], 14, crc)
+        zipPutLe32(lfh[..], 18, sz)
+        zipPutLe32(lfh[..], 22, sz)
+        zipPutLe16(lfh[..], 26, entryName.len as u32)
+        zipPutLe16(lfh[..], 28, 0)
+        outOff = zipWriteAll(outFd, outOff, lfh[..])?
+        outOff = zipWriteAll(outFd, outOff, entryName)?
+        // Pass 2: stream bytes and re-check CRC-32 + exact size against Pass 1.
+        let inFd = fs.open_ro(fullPath)?
+        defer fs.close(inFd)
+        var crc2: u32 = 0xffffffff
+        var readOff: u64
+        let expectedSz = sz as u64
+        while readOff < expectedSz {
+            var want: usize = zipIoBuf.len
+            if (want as u64) > expectedSz - readOff {
+                want = (expectedSz - readOff) as usize
+            }
+            let n = fs.pread(inFd, readOff, zipIoBuf[0..want])?
+            guard n > 0 else {
+                fail ZipErrIo
+            }
+            crc2 = zipCrc32Update(crc2, zipIoBuf[0..n])
+            outOff = zipWriteAll(outFd, outOff, zipIoBuf[0..n])?
+            readOff += n as u64
+        }
+        let tail = fs.pread(inFd, readOff, zipIoBuf[0..1])?
+        guard tail == 0 && readOff == expectedSz && (crc2 ^ 0xffffffff) == crc else {
+            eprintln("package_selfhost_native: zip input changed during packaging: {}", fullPath)
+            fail ZipErrIo
+        }
+    }
+    // 2. Write central directory headers.
+    guard outOff < ZipMaxU32 && zipEntryCount <= ZipMaxU16 else {
+        fail ZipErrOverflow
+    }
+    let cdStart = outOff
+    var cdSizeEst: u64
+    for i in 0..zipEntryCount {
+        let entryBytes = 46u64 + (zipEntries[i].nameLen as u64)
+        guard entryBytes < ZipMaxU32 - cdSizeEst else {
+            fail ZipErrOverflow
+        }
+        cdSizeEst += entryBytes
+    }
+    guard cdSizeEst < ZipMaxU32 && cdStart < ZipMaxU32 - 22u64 && cdSizeEst <= (ZipMaxU32 - 22u64) - cdStart else {
+        fail ZipErrOverflow
+    }
+    var cdh: [46]u8
+    for i in 0..zipEntryCount {
+        let e = zipEntries[i]
+        let entryName = zipNamePool[e.nameStart..e.nameStart + e.nameLen]
+        let extAttr = if e.isExec {
+            ZipExtAttrExec
+        } else {
+            ZipExtAttrFile
+        }
+        zipPutLe32(cdh[..], 0, ZipSigCentral)
+        zipPutLe16(cdh[..], 4, ZipVersionMadeByUnix)
+        zipPutLe16(cdh[..], 6, ZipVersionNeeded)
+        zipPutLe16(cdh[..], 8, e.flags)
+        zipPutLe16(cdh[..], 10, 0)
+        zipPutLe16(cdh[..], 12, stamp.time)
+        zipPutLe16(cdh[..], 14, stamp.date)
+        zipPutLe32(cdh[..], 16, e.crc)
+        zipPutLe32(cdh[..], 20, e.size)
+        zipPutLe32(cdh[..], 24, e.size)
+        zipPutLe16(cdh[..], 28, entryName.len as u32)
+        zipPutLe16(cdh[..], 30, 0)
+        zipPutLe16(cdh[..], 32, 0)
+        zipPutLe16(cdh[..], 34, 0)
+        zipPutLe16(cdh[..], 36, 0)
+        zipPutLe32(cdh[..], 38, extAttr)
+        zipPutLe32(cdh[..], 42, e.offset)
+        outOff = zipWriteAll(outFd, outOff, cdh[..])?
+        outOff = zipWriteAll(outFd, outOff, entryName)?
+    }
+    let cdSize = outOff - cdStart
+    guard cdSize == cdSizeEst && cdSize < ZipMaxU32 && zipEntryCount <= ZipMaxU16 else {
+        fail ZipErrOverflow
+    }
+    // 3. Write End of Central Directory (EOCD) record.
+    var eocd: [22]u8
+    zipPutLe32(eocd[..], 0, ZipSigEocd)
+    zipPutLe16(eocd[..], 4, 0)
+    zipPutLe16(eocd[..], 6, 0)
+    zipPutLe16(eocd[..], 8, zipEntryCount as u32)
+    zipPutLe16(eocd[..], 10, zipEntryCount as u32)
+    zipPutLe32(eocd[..], 12, cdSize as u32)
+    zipPutLe32(eocd[..], 16, cdStart as u32)
+    zipPutLe16(eocd[..], 20, 0)
+    outOff = zipWriteAll(outFd, outOff, eocd[..])?
+    return outOff
+}
+
 func packageCompiler(dir: str, source: str, host: str, platform: str, runQemu: bool) ! uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     let storageMark = end
     let arm = platform == "linux/arm64"
@@ -781,7 +1386,8 @@ func packageCompiler(dir: str, source: str, host: str, platform: str, runQemu: b
         }
     }
     var date: [4]str = ["git", "log", "-1", "--format=%ct"]
-    let stamp = append("--mtime=@", run(date))
+    let stampStr = run(date)
+    let stamp = append("--mtime=@", stampStr)
     let archive = append(name, ".tar.gz")
     var tar: [14]str = ["-C", dir, "-u", "TAR_OPTIONS", "-u", "GZIP", "tar", "--sort=name", stamp, "--owner=0", "--group=0", "-czf", archive, name]
     run(tar)
@@ -789,5 +1395,16 @@ func packageCompiler(dir: str, source: str, host: str, platform: str, runQemu: b
     let digest = run(sha)
     save(append(root, ".tar.gz.sha256"))?
     println("{}", digest)
+    if windows {
+        let zipArchive = append(name, ".zip")
+        let zipPath = append(root, ".zip")
+        let epoch = zipParseEpoch(stampStr)?
+        let zipBytes = writeZipFromManifest(dir, name, sumPath, zipPath, epoch)?
+        println("wrote {} ({} bytes, {} entries)", zipPath, zipBytes, zipEntryCount)
+        var zipSha: [4]str = ["-C", dir, "sha256sum", zipArchive]
+        let zipDigest = run(zipSha)
+        save(append(root, ".zip.sha256"))?
+        println("{}", zipDigest)
+    }
     end = storageMark
 }

@@ -72,6 +72,8 @@ const (
     TarLinuxArm64: str = "kuda-selfhost-linux-arm64.tar.gz"
     TarDarwinArm64: str = "kuda-selfhost-darwin-arm64.tar.gz"
     TarWindowsAmd64: str = "kuda-selfhost-windows-amd64.tar.gz"
+    ZipWindowsAmd64: str = "kuda-selfhost-windows-amd64.zip"
+    ZipSidecarWindowsAmd64: str = "kuda-selfhost-windows-amd64.zip.sha256"
     EntryLinuxAmd64: str = "kuda-selfhost-linux-amd64/bin/kuda"
     EntryLinuxArm64: str = "kuda-selfhost-linux-arm64/bin/kuda"
     V0250Version: str = "0.25.0"
@@ -80,6 +82,7 @@ const (
     V0250ShaLinuxArm64: str = "14441d073c61e2082228e458d227632a2dc1e633efabe3d62ff61f86344040ff"
     V0250ShaDarwinArm64: str = "93c86e6ff53eaab5a6d2d5f1dfa25e0e02b2615cfd2d5123fc41c96775a3a07e"
     V0250ShaWindowsAmd64: str = "166f85e80be3a38ff5cac6319b14576c73782afff452d32bf458bea02bf025a3"
+    PlaceholderSha256: str = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 struct ReleaseChecksums {
@@ -87,10 +90,12 @@ struct ReleaseChecksums {
     linuxArm64: [64]u8,
     darwinArm64: [64]u8,
     windowsAmd64: [64]u8,
+    windowsAmd64Zip: [64]u8,
     hasLinuxAmd64: bool,
     hasLinuxArm64: bool,
     hasDarwinArm64: bool,
     hasWindowsAmd64: bool,
+    hasWindowsAmd64Zip: bool,
 }
 
 struct GzipStream {
@@ -623,9 +628,32 @@ func writeArHeader(fd: i32, off: u64, name: str, memberSize: u64) -> !u64 uses /
     return writeAll(fd, off, hdr[..])
 }
 
+// Convert SemVer prerelease '-' (before optional '+' build metadata) to '~'
+// so Debian package versions sort prereleases before the final release.
+func formatDebianVersion(out: []mut u8, ver: str) -> !str {
+    guard ver.len <= out.len else {
+        fail ErrNoSpace
+    }
+    var replaced = false
+    var inBuild = false
+    for i in 0..ver.len {
+        var b = ver[i]
+        if b == BytePlus {
+            inBuild = true
+        } else if !inBuild && !replaced && b == ByteDash {
+            b = ByteTilde
+            replaced = true
+        }
+        out[i] = b
+    }
+    return str.from_bytes(out[0..ver.len])
+}
+
 func buildControlText(out: []mut u8, ver: str, arch: str, binSize: u64) -> ![]u8 {
+    var debVerBuf: [128]u8
+    let debVer = formatDebianVersion(debVerBuf[..], ver)?
     let installedKiB = (binSize + 1023) / 1024
-    let rendered = format(out, "Package: kuda\nVersion: {ver}\nSection: devel\nPriority: optional\nArchitecture: {arch}\nMaintainer: M31 Labs <kuda@m31labs.dev>\nInstalled-Size: {installedKiB}\nHomepage: https://github.com/odvcencio/kuda\nDescription: Kuda native compiler, formatter, checker, and LSP server\n Kuda is a self-hosted, zero-dependency native systems programming language\n with static capability tracking, built-in verification, formatting, and an\n embedded LSP server.\n")
+    let rendered = format(out, "Package: kuda\nVersion: {debVer}\nSection: devel\nPriority: optional\nArchitecture: {arch}\nMaintainer: M31 Labs <kuda@m31labs.dev>\nInstalled-Size: {installedKiB}\nHomepage: https://github.com/odvcencio/kuda\nDescription: Kuda native compiler, formatter, checker, and LSP server\n Kuda is a self-hosted, zero-dependency native systems programming language\n with static capability tracking, built-in verification, formatting, and an\n embedded LSP server.\n")
     let text = rendered ?? ""
     guard text.len > 0 else {
         fail ErrNoSpace
@@ -768,6 +796,12 @@ func parseSha256Sums(path: str, sums: &mut ReleaseChecksums) -> !void uses /fs:r
                     }
                     copyDigest(sums.windowsAmd64[..], digest)?
                     sums.hasWindowsAmd64 = true
+                } else if name == ZipWindowsAmd64 {
+                    guard !sums.hasWindowsAmd64Zip else {
+                        fail ErrInvalid
+                    }
+                    copyDigest(sums.windowsAmd64Zip[..], digest)?
+                    sums.hasWindowsAmd64Zip = true
                 }
             }
             st = i + 1
@@ -778,6 +812,29 @@ func parseSha256Sums(path: str, sums: &mut ReleaseChecksums) -> !void uses /fs:r
         eprintln("package_dist: SHA256SUMS missing one or more required release tarballs")
         fail ErrInvalid
     }
+}
+
+func parseSingleSidecarSha256(path: str, expectedName: str, outDigest: []mut u8) -> !void uses /fs:ro, /io/stderr:wo {
+    var raw: [4096]u8
+    let n = stdfs.ReadFileAll(path, raw[..])?
+    var en = n
+    if en > 0 && raw[en - 1] == ByteLF {
+        en -= 1
+    }
+    if en > 0 && raw[en - 1] == ByteCR {
+        en -= 1
+    }
+    let line = raw[0..en]
+    guard line.len >= 67 && isValidHex64(line[0..64]) && line[64] == ByteSpace && (line[65] == ByteSpace || line[65] == ByteStar) else {
+        eprintln("package_dist: malformed checksum sidecar: {}", path)
+        fail ErrInvalid
+    }
+    let name = str.from_bytes(line[66..line.len])
+    guard name == expectedName else {
+        eprintln("package_dist: unexpected filename '{}' in sidecar {}", name, path)
+        fail ErrInvalid
+    }
+    copyDigest(outDigest, line[0..64])?
 }
 
 func sha256FileHex(path: str, outHex: []mut u8) -> !void uses /fs:ro {
@@ -1000,10 +1057,6 @@ func renderWingetManifests(ver: str, releaseDate: str, sums: &ReleaseChecksums, 
     // 2. Installer manifest
     sbReset(&mut textBuf)
     sbPush(&mut textBuf, "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json\n")?
-    sbPush(&mut textBuf, "# DRAFT: WinGet 1.6 only extracts .zip archives natively, not .tar.gz.\n")?
-    sbPush(&mut textBuf, "# This manifest is not directly installable until kuda-selfhost-windows-amd64\n")?
-    sbPush(&mut textBuf, "# is published as a .zip containing kuda-selfhost-windows-amd64\\bin\\kuda.exe\n")?
-    sbPush(&mut textBuf, "# and InstallerUrl/InstallerSha256 are updated to that .zip asset.\n")?
     sbPush(&mut textBuf, "PackageIdentifier: M31Labs.Kuda\nPackageVersion: ")?
     sbPush(&mut textBuf, ver)?
     sbPush(&mut textBuf, "\nInstallerType: zip\nNestedInstallerType: portable\nNestedInstallerFiles:\n")?
@@ -1017,8 +1070,8 @@ func renderWingetManifests(ver: str, releaseDate: str, sums: &ReleaseChecksums, 
     sbPush(&mut textBuf, "Installers:\n  - Architecture: x64\n    InstallerUrl: ")?
     sbPush(&mut textBuf, RepoBaseUrl)?
     sbPush(&mut textBuf, ver)?
-    sbPush(&mut textBuf, "/kuda-selfhost-windows-amd64.tar.gz\n    InstallerSha256: ")?
-    sbPushUpperHex(&mut textBuf, sums.windowsAmd64[..])?
+    sbPush(&mut textBuf, "/kuda-selfhost-windows-amd64.zip\n    InstallerSha256: ")?
+    sbPushUpperHex(&mut textBuf, sums.windowsAmd64Zip[..])?
     sbPush(&mut textBuf, "\nManifestType: installer\nManifestVersion: 1.6.0\n")?
     let instPath = joinPath(pathBuf[..], outDir, "M31Labs.Kuda.installer.yaml")?
     writeFileSafe(instPath, textBuf.data[0..textBuf.len])?
@@ -1172,8 +1225,10 @@ func inspectTarGzMember(fd: i32, startOff: u64, size: u64, wantControl: bool, wa
         guard str.contains(ctrl, "Package: kuda\n") else {
             fail ErrProto
         }
+        var debVerBuf: [128]u8
+        let debVer = formatDebianVersion(debVerBuf[..], ver)?
         var expectVerBuf: [128]u8
-        let expectVer = join3(expectVerBuf[..], "Version: ", ver, "\n")?
+        let expectVer = join3(expectVerBuf[..], "Version: ", debVer, "\n")?
         guard str.contains(ctrl, expectVer) else {
             fail ErrProto
         }
@@ -1249,6 +1304,18 @@ func runTool(args: []str, outLen: &mut usize) -> i32 uses /proc:exec {
     return res.val
 }
 
+func checkFileNotContains(path: str, forbidden: []str) -> !void uses /fs:ro, /io/stderr:wo {
+    var raw: [65536]u8
+    let n = stdfs.ReadFileAll(path, raw[..])?
+    let text = str.from_bytes(raw[0..n])
+    for bad in forbidden {
+        guard !str.contains(text, bad) else {
+            eprintln("package_dist: {} unexpectedly contains forbidden substring: {}", path, bad)
+            fail ErrProto
+        }
+    }
+}
+
 func checkFileContains(path: str, needles: []str) -> !void uses /fs:ro, /io/stderr:wo {
     var raw: [65536]u8
     let n = stdfs.ReadFileAll(path, raw[..])?
@@ -1291,6 +1358,11 @@ func verifyNegativeInputs(binPath: str, tmpOut: str) -> !void uses /fs:rw, /io/s
         eprintln("package_dist: expected valid date acceptance")
         fail ErrProto
     }
+    var dvBuf: [128]u8
+    guard formatDebianVersion(dvBuf[..], "0.26.0")? == "0.26.0" && formatDebianVersion(dvBuf[..], "0.26.0-rc.1")? == "0.26.0~rc.1" && formatDebianVersion(dvBuf[..], "0.26.0-rc.1-beta+build-1")? == "0.26.0~rc.1-beta+build-1" && formatDebianVersion(dvBuf[..], "0.26.0+build-1")? == "0.26.0+build-1" else {
+        eprintln("package_dist: Debian prerelease version conversion mismatch")
+        fail ErrProto
+    }
     guard !fs.exists(badPath) else {
         fail ErrProto
     }
@@ -1313,8 +1385,10 @@ func verifyEditorsAndManifests() -> !void uses /fs:ro, /io/stderr:wo {
     checkFileContains("packaging/homebrew/kuda.rb", brewNeedles[..])?
     var winVerNeedles: [3]str = ["PackageIdentifier: M31Labs.Kuda", "PackageVersion: 0.25.0", "ManifestVersion: 1.6.0"]
     checkFileContains("packaging/winget/M31Labs.Kuda.yaml", winVerNeedles[..])?
-    var winInstNeedles: [4]str = ["PackageVersion: 0.25.0", "ManifestVersion: 1.6.0", "kuda-selfhost-windows-amd64.tar.gz", "166F85E80BE3A38FF5CAC6319B14576C73782AFFF452D32BF458BEA02BF025A3"]
+    var winInstNeedles: [7]str = ["PackageVersion: 0.25.0", "ManifestVersion: 1.6.0", "InstallerType: zip", "NestedInstallerType: portable", "kuda-selfhost-windows-amd64\\bin\\kuda.exe", "kuda-selfhost-windows-amd64.zip", PlaceholderSha256]
     checkFileContains("packaging/winget/M31Labs.Kuda.installer.yaml", winInstNeedles[..])?
+    var winInstForbidden: [2]str = ["DRAFT:", ".tar.gz"]
+    checkFileNotContains("packaging/winget/M31Labs.Kuda.installer.yaml", winInstForbidden[..])?
     var winLocNeedles: [3]str = ["PackageVersion: 0.25.0", "ManifestVersion: 1.6.0", "License: MIT"]
     checkFileContains("packaging/winget/M31Labs.Kuda.locale.en-US.yaml", winLocNeedles[..])?
 }
@@ -1359,19 +1433,28 @@ func runVerify(binPath: str, tmpOut: str) -> !i32 uses /fs:rw, /proc:exec, /io/s
     var manifestsBuf: [4096]u8
     let manifestsDir = joinPath(manifestsBuf[..], tmpOut, "manifests")?
     fs.mkdir_all(manifestsDir)?
+    let fakeZipSha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let fakeZipShaUpper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
     var sums: ReleaseChecksums
     copyDigest(sums.linuxAmd64[..], V0250ShaLinuxAmd64.bytes())?
     copyDigest(sums.linuxArm64[..], V0250ShaLinuxArm64.bytes())?
     copyDigest(sums.darwinArm64[..], V0250ShaDarwinArm64.bytes())?
     copyDigest(sums.windowsAmd64[..], V0250ShaWindowsAmd64.bytes())?
+    copyDigest(sums.windowsAmd64Zip[..], fakeZipSha.bytes())?
     var brewBuf: [4096]u8
     let brewPath = joinPath(brewBuf[..], manifestsDir, "kuda.rb")?
     renderHomebrewFormula(V0250Version, &sums, brewPath)?
     renderWingetManifests(V0250Version, V0250ReleaseDate, &sums, manifestsDir)?
+    var renderedInstBuf: [4096]u8
+    let renderedInstPath = joinPath(renderedInstBuf[..], manifestsDir, "M31Labs.Kuda.installer.yaml")?
+    var renderedInstNeedles: [5]str = ["InstallerType: zip", "NestedInstallerType: portable", "kuda-selfhost-windows-amd64\\bin\\kuda.exe", "kuda-selfhost-windows-amd64.zip", fakeZipShaUpper]
+    checkFileContains(renderedInstPath, renderedInstNeedles[..])?
+    var renderedInstForbidden: [3]str = ["DRAFT:", ".tar.gz", "166F85E80BE3A38FF5CAC6319B14576C73782AFFF452D32BF458BEA02BF025A3"]
+    checkFileNotContains(renderedInstPath, renderedInstForbidden[..])?
     verifyEditorsAndManifests()?
     println("PASS editor config metadata (vscode, zed, neovim, helix) and packaging manifests")
     println("NOTE: Zed extension.toml is metadata-only (no language_server_command WASM binary).")
-    println("NOTE: WinGet 1.6 manifest is a draft referencing the .tar.gz release asset; a .zip asset is required before direct WinGet install.")
+    println("NOTE: WinGet 1.6 installer targets kuda-selfhost-windows-amd64.zip (published starting with v0.26.0).")
     println("package_dist --verify: PASS")
     return 0
 }
@@ -1403,6 +1486,14 @@ func runPackage(rawVer: str, distDir: str, outDir: str, releaseDate: str) -> !i3
     var p4: [4096]u8
     let winTar = joinPath(p4[..], distDir, TarWindowsAmd64)?
     verifyTarballSha256(winTar, sums.windowsAmd64[..])?
+    var p5: [4096]u8
+    if !sums.hasWindowsAmd64Zip {
+        let zipSidecar = joinPath(p5[..], distDir, ZipSidecarWindowsAmd64)?
+        parseSingleSidecarSha256(zipSidecar, ZipWindowsAmd64, sums.windowsAmd64Zip[..])?
+        sums.hasWindowsAmd64Zip = true
+    }
+    let winZip = joinPath(p5[..], distDir, ZipWindowsAmd64)?
+    verifyTarballSha256(winZip, sums.windowsAmd64Zip[..])?
     fs.mkdir_all(outDir)?
     var tmpBuf: [4096]u8
     var debBuf: [4096]u8
