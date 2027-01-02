@@ -1,6 +1,6 @@
 # The standard library
 
-This folder holds embedded `std.*` modules, with **64 total `std.*` modules** (**61 named `std.*=` entries** registered in `kudac/standalone/native.libs`, including `std.evdev`, whose source lives at `kudac/standalone/runtime/pointer/pointer.kd`, plus compiler-linked `std.text`, `std.sort`, and `std.crypto`). Run `kuda api tiers` for the Tier-1 core (26) vs. Tier-2 frontier (38) split. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (graduated packages such as `web`, `media`, `mdpp`, `scene3d`, `textlayout`, `font`, and `turboquant` now live under `std.*`). Browser target builds (`--target=browser`) also supply `x.browser` and browser-specific implementations of `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d` from `stdlib/browser/`.
+This folder holds embedded `std.*` modules, with **65 total `std.*` modules** (**62 named `std.*=` entries** registered in `kudac/standalone/native.libs`, including `std.evdev`, whose source lives at `kudac/standalone/runtime/pointer/pointer.kd`, plus compiler-linked `std.text`, `std.sort`, and `std.crypto`). Run `kuda api tiers` for the Tier-1 core (26) vs. Tier-2 frontier (39) split. The compiler has them inside, so a program needs no files from here: write `import std.text` and call `text.Find`. The [`x/`](../x) directory is reserved strictly for experimental incubator modules (graduated packages such as `web`, `media`, `mdpp`, `scene3d`, `textlayout`, `font`, and `turboquant` now live under `std.*`). Browser target builds (`--target=browser`) also supply `x.browser` and browser-specific implementations of `std.scene`, `std.water`, `std.camera`, `std.render`, and `std.scene3d` from `stdlib/browser/`.
 
 To look something up:
 
@@ -51,6 +51,7 @@ To look something up:
 | `std.tar` | Reads tar archives |
 | `std.flate` | Unpacks gzip and DEFLATE data |
 | `std.http` | HTTP/1.1 requests and responses, and a TCP listener |
+| `std.http2` | Pure, zero-capability, freestanding RFC 9113 HTTP/2 frame codec, verified `@fsm` stream state machine, and RFC 7541 HPACK static/dynamic table + Huffman decoder |
 | `std.web` | HTTP/1.1 framing, WebSocket, server-sent events, signed sessions/CSRF/flash, cache tags, scoped CSS, safe HTML/URL escaping, and 24-byte GSXM patches |
 | `std.https` | Fetches a file over HTTPS |
 | `std.url` | Takes `http`, `https` and `unix` addresses apart, and has percent-encoding |
