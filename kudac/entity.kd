@@ -254,6 +254,11 @@ struct EntOpResult {
     has_digests: bool,
 }
 
+struct EntScanItem {
+    key: u32,
+    di: u32,
+}
+
 var g_ent_res_pool: [ENT_MAX_RES_POOL]u8
 
 var g_ent_res_used: u32
@@ -267,6 +272,10 @@ var g_ent_nedges: u32
 var g_ent_eff_pcaps: [ENT_MAX_EFF_PATH_CAPS]EntEffCap
 
 var g_ent_neff_pcaps: u32
+
+var g_ent_pending_scans: [ENT_MAX_KEYS]EntScanItem
+
+var g_ent_npending_scans: u32
 
 var g_ent_ranges: [ENT_MAX_KEYS]EntRange
 
@@ -497,6 +506,7 @@ func ent_reset() {
     g_ent_len = 0
     g_ent_nedges = 0
     g_ent_neff_pcaps = 0
+    g_ent_npending_scans = 0
     g_ent_loading_snip = false
     g_ent_tgt_src_start = 0
     g_ent_tgt_src_len = 0
@@ -1590,7 +1600,12 @@ func ent_extract(src: []u8, di: u32, lead: u32) {
     ent_emit(ent_source(st, end))
     ent_record(key, EntValue.{ full: ent_capture(mark), doc: lead, attrs: attrs, derives: derives, head: head, body: body, signature: signature, cap_start: cap_start, cap_end: g_ent_ncaps, wire: (ast_flags[di] & AST_FLAG_WIRE) != 0 })
     if kind == AST_DECL_FN || kind == AST_DECL_IMPL || kind == AST_DECL_TRAIT || kind == AST_DECL_EXTERN || kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
-        ent_scan_fn_effects(src, key, di, g_ent_side)
+        guard g_ent_npending_scans < ENT_MAX_KEYS else {
+            ent_full(ENT_OF_KEYS, ENT_MAX_KEYS, ENT_MAX_KEYS + 1)
+            return
+        }
+        g_ent_pending_scans[g_ent_npending_scans] = EntScanItem.{ key: key, di: di }
+        g_ent_npending_scans += 1
     }
     let rng = EntRange.{ decl_start: g_ent_cur_decl_start, decl_end: g_ent_cur_decl_end, spec_start: g_ent_cur_decl_start, spec_end: g_ent_cur_decl_end, grouped: false, present: true }
     if g_ent_loading_snip {
@@ -1691,6 +1706,8 @@ func ent_build(blob: []u8, root: u32, raw: []u8, src: []u8) -> u32 {
     g_ent_var_spec = ast_find_sym(blob, "var_spec")
     g_ent_ssym_func_row = ast_find_sym(blob, "func_row")
     g_ent_ssym_param = ast_find_sym(blob, "param")
+    g_ent_ssym_param_list = ast_find_sym(blob, "param_list")
+    g_ent_ssym_func_type = ast_find_sym(blob, "func_type")
     return ar.decl_count
 }
 
@@ -1821,6 +1838,7 @@ func ent_load(blob: []u8, raw: []u8, side: u32) -> bool {
             g_ent_decl_end_off = 0
         }
     }
+    g_ent_npending_scans = 0
     for i in 0u32..decls {
         let start = ast_start[i]
         ent_extract(src, i, ent_source(cursor, start))
@@ -1830,6 +1848,14 @@ func ent_load(blob: []u8, raw: []u8, side: u32) -> bool {
         cursor = ast_end[i]
         if !g_ent_loading_snip && side == ENT_OURS {
             g_ent_decl_end_off = g_ent_cur_decl_end
+        }
+    }
+    if g_ent_error == 0 {
+        for si in 0u32..g_ent_npending_scans {
+            ent_scan_fn_effects(src, g_ent_pending_scans[si].key, g_ent_pending_scans[si].di, g_ent_side)
+            if g_ent_error != 0 {
+                return false
+            }
         }
     }
     let rest = ent_source(cursor, src.len as u32)
@@ -2431,73 +2457,157 @@ func ent_add_eff_pcap(owner: u32, side: u32, path: u32, mode: u32) -> bool {
 
 var g_ent_ssym_param: u32
 
+var g_ent_ssym_param_list: u32
+
+var g_ent_ssym_func_type: u32
+
+func ent_alias_rhs_ident(head: str) -> str {
+    var eq: usize
+    while eq < head.len && head[eq] != 61u8 {
+        eq += 1
+    }
+    if eq >= head.len {
+        return ""
+    }
+    var i = eq + 1
+    while i < head.len && (head[i] == ASCII_SP || head[i] == ASCII_TAB || head[i] == ASCII_CR || head[i] == ASCII_NL) {
+        i += 1
+    }
+    let st = i
+    while i < head.len && ((head[i] >= 65u8 && head[i] <= 90u8) || (head[i] >= 97u8 && head[i] <= 122u8) || (head[i] >= 48u8 && head[i] <= 57u8) || head[i] == 95u8) {
+        i += 1
+    }
+    if i == st {
+        return ""
+    }
+    var j = i
+    while j < head.len && (head[j] == ASCII_SP || head[j] == ASCII_TAB || head[j] == ASCII_CR || head[j] == ASCII_NL || head[j] == ASCII_SEMI) {
+        j += 1
+    }
+    if j != head.len {
+        return ""
+    }
+    return str.slice(head, st, i)
+}
+
 func ent_add_alias_cb_caps(alias_name: str, param_name: u32, side: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) -> bool {
-    var k = g_ent_keys[0].child
-    while k != 0 {
-        let ke = g_ent_keys[k]
-        if ke.kind == AST_DECL_ALIAS {
-            let full = ent_text(ke.name)
-            let need = 8 + alias_name.len
-            if full.len > need && str.slice(full, full.len - alias_name.len, full.len) == alias_name && str.slice(full, full.len - need, full.len - alias_name.len) == "::type::" {
-                var v = g_ent_values[k * 3 + side]
-                if v.full == 0 && side == ENT_THEIRS {
-                    v = g_ent_values[k * 3 + ENT_OURS]
-                }
-                for ci in v.cap_start..v.cap_end {
-                    let row = g_ent_caps[ci]
-                    guard *n_cbs < cbs.len else {
-                        ent_full(ENT_OF_CAPS, cbs.len as u32, (cbs.len + 1) as u32)
-                        return false
+    var cur_name = alias_name
+    for _depth in 0u32..16u32 {
+        var found = false
+        var k = g_ent_keys[0].child
+        while k != 0 {
+            let ke = g_ent_keys[k]
+            if ke.kind == AST_DECL_ALIAS {
+                let full = ent_text(ke.name)
+                let need = 8 + cur_name.len
+                if full.len > need && str.slice(full, full.len - cur_name.len, full.len) == cur_name && str.slice(full, full.len - need, full.len - cur_name.len) == "::type::" {
+                    var v = g_ent_values[k * 3 + side]
+                    if v.full == 0 && side == ENT_THEIRS {
+                        v = g_ent_values[k * 3 + ENT_OURS]
                     }
-                    cbs[*n_cbs] = EntCbCap.{ name: param_name, path: row.path, mode: row.mode }
-                    * n_cbs += 1
+                    if v.cap_end > v.cap_start {
+                        for ci in v.cap_start..v.cap_end {
+                            let row = g_ent_caps[ci]
+                            guard *n_cbs < cbs.len else {
+                                ent_full(ENT_OF_CAPS, cbs.len as u32, (cbs.len + 1) as u32)
+                                return false
+                            }
+                            cbs[*n_cbs] = EntCbCap.{ name: param_name, path: row.path, mode: row.mode }
+                            * n_cbs += 1
+                        }
+                        return true
+                    }
+                    let next_name = ent_alias_rhs_ident(ent_text(v.head))
+                    if next_name.len == 0 || next_name == cur_name {
+                        return true
+                    }
+                    cur_name = next_name
+                    found = true
+                    break
                 }
-                return true
             }
+            k = ke.next
         }
-        k = ke.next
+        if !found {
+            return true
+        }
     }
     return true
 }
 
 func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, side: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) {
     // Collect callback parameter func_rows and named type aliases strictly from
-    // the signature header (before `{`) so invoking `cb(...)` propagates effects.
+    // the function/method's own param_list (skipping receivers and nested
+    // func_type parameters) so invoking `cb(...)` propagates effects accurately.
+    var param_list_depth: u32
+    var func_type_depth: u32
     var cur_param_name: u32
-    var param_sym_seen = false
-    var param_after_colon = false
+    var param_active = false
+    var param_type_done = false
+    var param_is_func_type = false
     walk_begin(nd, decl_start)
     while walk_next() {
         let node = walk_node()
         let sym = cst_sym[node] as u32
         if walk_leaving {
-            if sym == g_ent_ssym_param {
+            if sym == g_ent_ssym_func_type && func_type_depth > 0 {
+                func_type_depth -= 1
+            } else if sym == g_ent_ssym_param && param_list_depth == 1 {
+                param_active = false
                 cur_param_name = 0
-                param_sym_seen = false
-                param_after_colon = false
+                param_type_done = false
+                param_is_func_type = false
+            } else if sym == g_ent_ssym_param_list && param_list_depth > 0 {
+                param_list_depth -= 1
+                if param_list_depth == 0 {
+                    return
+                }
             }
+            continue
+        }
+        if sym == g_ent_ssym_param_list {
+            param_list_depth += 1
+            continue
+        }
+        if param_list_depth != 1 {
+            continue
+        }
+        if sym == g_ent_ssym_param {
+            param_active = true
+            cur_param_name = 0
+            param_type_done = false
+            param_is_func_type = false
+            continue
+        }
+        if !param_active {
+            continue
+        }
+        if sym == g_ent_ssym_func_type {
+            func_type_depth += 1
+            param_is_func_type = true
+            continue
+        }
+        if func_type_depth > 0 {
             continue
         }
         if sym == g_sym_identifier {
             let st = walk_start()
             let en = st + cst_size[node]
-            if en > st && (en as usize) <= src.len && st > decl_start {
-                var seen_lparen = false
-                var q = decl_start
-                while q < st {
-                    if src[q as usize] == 40u8 {
-                        seen_lparen = true
-                    } else if src[q as usize] == 123u8 {
-                        return
+            if en > st && (en as usize) <= src.len {
+                if cur_param_name == 0 {
+                    cur_param_name = ent_source(st, en)
+                } else if !param_type_done && !param_is_func_type {
+                    var p = st
+                    while p > decl_start && (src[(p - 1) as usize] == ASCII_SP || src[(p - 1) as usize] == ASCII_TAB) {
+                        p -= 1
                     }
-                    q += 1
-                }
-                if seen_lparen {
-                    if !param_sym_seen {
-                        cur_param_name = ent_source(st, en)
-                        param_sym_seen = true
-                    } else if !param_after_colon && cur_param_name != 0 {
-                        param_after_colon = true
+                    var q = en
+                    while (q as usize) < src.len && (src[q as usize] == ASCII_SP || src[q as usize] == ASCII_TAB) {
+                        q += 1
+                    }
+                    let direct_alias = p > decl_start && src[(p - 1) as usize] == 58u8 && ((q as usize) >= src.len || (src[q as usize] != 46u8 && src[q as usize] != 60u8))
+                    param_type_done = true
+                    if direct_alias {
                         let tname = src[(st as usize)..(en as usize)].as_str()
                         if !ent_add_alias_cb_caps(tname, cur_param_name, side, cbs, n_cbs) {
                             return
