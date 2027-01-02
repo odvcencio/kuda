@@ -15,7 +15,7 @@ const (
     KMaxSpvHead: u32 = 64
     KMaxSpvEntry: u32 = 256
     KMaxSpvExec: u32 = 128
-    KMaxSpvDec: u32 = 1024
+    KMaxSpvDec: u32 = 8192
     KMaxSpvTypes: u32 = 1024
     KMaxSpvBody: u32 = 4096
     KParamF32RO: u8 = 1
@@ -172,6 +172,7 @@ const (
     SpvDecBinding: u32 = 33
     SpvDecDescriptorSet: u32 = 34
     SpvDecOffset: u32 = 35
+    SpvDecNoContraction: u32 = 42
     SpvBuiltInGlobalInvocationId: u32 = 28
     SpvStorageInput: u32 = 1
     SpvStorageUniform: u32 = 2
@@ -338,7 +339,7 @@ var spv_exec: [128]u32
 
 var spv_exec_len: u32
 
-var spv_dec: [1024]u32
+var spv_dec: [8192]u32
 
 var spv_dec_len: u32
 
@@ -608,7 +609,7 @@ func km_find_guarded_sel(ni: u32, end: u32) -> u32 {
 }
 
 func km_reserved_name(name: str) -> bool {
-    if name.len == 0 || name.starts_with("__") || name.starts_with("kuda_k") {
+    if name.len == 0 || name.starts_with("__") || name.starts_with("kuda_k") || name.starts_with("SirStruct") {
         return true
     }
     return name == "_" || name == "params" || name == "gid" || name == "idx" || name == "filter" || name == "target" || name == "macro" || name == "resource" || name == "arrayLength" || name == "bitcast" || name == "kernel" || name == "device" || name == "constant" || name == "thread" || name == "uniform" || name == "storage" || name == "select" || name == "fn" || name == "func" || name == "let" || name == "var" || name == "const" || name == "struct" || name == "return" || name == "if" || name == "else" || name == "for" || name == "while" || name == "loop" || name == "switch" || name == "case" || name == "default" || name == "break" || name == "continue" || name == "discard" || name == "override" || name == "alias" || name == "module" || name == "align" || name == "enable" || name == "requires" || name == "diagnostic" || name == "true" || name == "false" || name == "null" || name == "void" || name == "bool" || name == "f16" || name == "f32" || name == "f64" || name == "i32" || name == "u32" || name == "int" || name == "uint" || name == "long" || name == "short" || name == "char" || name == "float" || name == "double" || name == "half" || name == "vec2" || name == "vec3" || name == "vec4" || name == "mat2" || name == "mat3" || name == "mat4" || name == "array" || name == "ptr" || name == "sampler" || name == "texture" || name == "private" || name == "workgroup" || name == "function" || name == "read" || name == "write" || name == "read_write" || name == "auto" || name == "register" || name == "static" || name == "extern" || name == "inline" || name == "typedef" || name == "namespace" || name == "using" || name == "class" || name == "union" || name == "enum" || name == "template" || name == "typename" || name == "abs" || name == "fabs" || name == "sqrt" || name == "rsqrt" || name == "inverseSqrt" || name == "exp" || name == "log" || name == "pow" || name == "sin" || name == "cos" || name == "tan" || name == "tanh" || name == "floor" || name == "ceil" || name == "min" || name == "max" || name == "fmin" || name == "fmax" || name == "clamp" || name == "mix" || name == "fma"
@@ -1826,6 +1827,31 @@ func km_verify_kernel() -> bool {
             return false
         }
     }
+    // Verify liveness closure: store root, live operands, and enclosing guards must all be live.
+    guard kw_live[kw_store_node] else {
+        return false
+    }
+    for ni in 0..kw_node_count {
+        if !kw_live[ni] {
+            continue
+        }
+        let nd = kw_nodes[ni]
+        let arity = km_op_arity(nd.op)
+        if arity >= 1 && !kw_live[nd.a] {
+            return false
+        }
+        if arity >= 2 && !kw_live[nd.b] {
+            return false
+        }
+        if arity >= 3 && !kw_live[nd.c] {
+            return false
+        }
+        for s in ni + 1..kw_node_count {
+            if kw_sel_guard[s] != 0 && ni >= kw_sel_t_start[s] && ni < s && !kw_live[s] {
+                return false
+            }
+        }
+    }
     return true
 }
 
@@ -1894,13 +1920,17 @@ func km_try_fold_node(ni: u32) -> bool {
     let rb = kw_nodes[nd.b]
     if la.op == KEConstBool && rb.op == KEConstBool {
         if op == KEAnd {
+            if kw_sel_guard[ni] != 0 {
+                return false
+            }
             kw_nodes[ni] = KNode.{ op: KEConstBool, ty: KTyBool, a: la.a & rb.a, b: 0, c: 0 }
-            kw_sel_guard[ni] = 0
             return true
         }
         if op == KEOr {
+            if kw_sel_guard[ni] != 0 {
+                return false
+            }
             kw_nodes[ni] = KNode.{ op: KEConstBool, ty: KTyBool, a: la.a | rb.a, b: 0, c: 0 }
-            kw_sel_guard[ni] = 0
             return true
         }
         if op == KEEq {
@@ -2349,11 +2379,12 @@ func km_optimize_kernel_ex(allow_fma: bool) {
                     changed = true
                 }
             }
-            if km_try_fold_node(ni) {
+            // Run algebraic/short-circuit rules first so guarded ranges are marked dead.
+            if km_try_alg_node(ni, &mut remap, &mut dead_node) {
                 changed = true
                 continue
             }
-            if km_try_alg_node(ni, &mut remap, &mut dead_node) {
+            if km_try_fold_node(ni) {
                 changed = true
                 continue
             }
@@ -4406,6 +4437,7 @@ func km_emit_spirv_node(ni: u32) {
         } else if nd.op == KEDiv {
             opc = SpvOpFDiv
         }
+        spv_dec_flag(res, SpvDecNoContraction)
         spv_body_w(spv_op(opc, 5))
         spv_body_w(spv_t_f32)
         spv_body_w(res)

@@ -423,17 +423,9 @@ func lksEmitNode(ctx: &mut LksCtx, m: &mut SirModule, ni: u32) {
     let c = kudac.KernelNodeC(ki, ni)
     let rty = lksTy(ctx, ty)
     if op == kudac.KEConstF32 {
-        let ci = SirAddConstF32(m, math.f32_from_bits(a))
-        if ci.err != SirErr.Ok {
-            lksFailSir(ctx, ci.err, "failed to intern f32 constant")
-            return
-        }
-        let inst = SirEmitConst(m, ci.val)
-        if inst.err != SirErr.Ok {
-            lksFailSir(ctx, inst.err, "failed to emit f32 constant")
-            return
-        }
-        ctx.nodeId[ni as usize] = inst.val
+        // Materialize via u32 bitcast so unfolded ops like 1.0/0.0 stay runtime in WGSL.
+        let bits = lksConstU32(ctx, m, a)
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Bitcast, ctx.f32Ty, bits)
         return
     }
     if op == kudac.KEConstU32 {
@@ -647,12 +639,20 @@ func lksEmitNode(ctx: &mut LksCtx, m: &mut SirModule, ni: u32) {
         ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Or, ctx.boolTy, ra, rb)
         return
     }
-    if op == kudac.KEMin {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Min, ctx.f32Ty, ra, rb)
-        return
-    }
-    if op == kudac.KEMax {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Max, ctx.f32Ty, ra, rb)
+    if op == kudac.KEMin || op == kudac.KEMax {
+        // Match direct backends: propagate NaN from either operand (a takes precedence).
+        let sop = if op == kudac.KEMin {
+            SirOp.Min
+        } else {
+            SirOp.Max
+        }
+        let raw = lksEmitBin(ctx, m, sop, ctx.f32Ty, ra, rb)
+        let eqB = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, rb, rb)
+        let nanB = lksEmitUn(ctx, m, SirOp.Not, ctx.boolTy, eqB)
+        let selB = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, nanB, rb, raw)
+        let eqA = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, ra, ra)
+        let nanA = lksEmitUn(ctx, m, SirOp.Not, ctx.boolTy, eqA)
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, nanA, ra, selB)
         return
     }
     if op == kudac.KEPow {
@@ -775,10 +775,29 @@ func lksEmitRange(ctx: &mut LksCtx, m: &mut SirModule, start: u32, end: u32) {
 
 var lksNameBuf: [65536]u8
 
+var lksNameOff: [1024]u32
+
+var lksNameLen: [1024]u32
+
+var lksNameCount: usize
+
 var lksNameUsed: usize
 
+// Reset owned SIR kernel function name storage once previously lowered modules are discarded.
+func SirResetKernelNames() {
+    lksNameCount = 0
+    lksNameUsed = 0
+}
+
 func lksCopyName(src: str) -> str {
-    if src.len > lksNameBuf.len - lksNameUsed {
+    for i in 0..lksNameCount {
+        let off = lksNameOff[i] as usize
+        let len = lksNameLen[i] as usize
+        if len == src.len && str.from_bytes(lksNameBuf[off..off + len]) == src {
+            return str.from_bytes(lksNameBuf[off..off + len])
+        }
+    }
+    if lksNameCount >= lksNameOff.len || src.len > lksNameBuf.len - lksNameUsed {
         return ""
     }
     let start = lksNameUsed
@@ -786,6 +805,9 @@ func lksCopyName(src: str) -> str {
         lksNameBuf[lksNameUsed] = src[i]
         lksNameUsed += 1
     }
+    lksNameOff[lksNameCount] = start as u32
+    lksNameLen[lksNameCount] = src.len as u32
+    lksNameCount += 1
     return str.from_bytes(lksNameBuf[start..lksNameUsed])
 }
 
