@@ -20,7 +20,41 @@ const (
     plMaxGuideRecs: usize = 16
     plExrPartCount: usize = 6
     plExrHeaderBound: usize = 4096
+    // Canonical pipeline pass bitmask flags (PipelinePassFlags).
+    PASS_ENV: u32 = 1u32 << 0u32
+    PASS_VOLUME: u32 = 1u32 << 1u32
+    PASS_SSS: u32 = 1u32 << 2u32
+    PASS_GUIDING: u32 = 1u32 << 3u32
+    PASS_RESTIR: u32 = 1u32 << 4u32
+    PASS_DENOISE: u32 = 1u32 << 5u32
+    PASS_SVGF: u32 = 1u32 << 6u32
+    PASS_POST: u32 = 1u32 << 7u32
+    PASS_EXR: u32 = 1u32 << 8u32
+    PASS_CPU_SUPPORTED: u32 = PASS_ENV | PASS_VOLUME | PASS_SSS | PASS_GUIDING | PASS_DENOISE | PASS_POST | PASS_EXR
+    PASS_GPU_SUPPORTED: u32 = 0u32
+    PIPELINE_MODE_CPU: u32 = 0u32
+    PIPELINE_MODE_CPU_PAR: u32 = 1u32
+    PIPELINE_MODE_GPU: u32 = 2u32
 )
+
+type PipelinePassFlags = u32
+
+// Clock-free deterministic execution summary returned by RenderPipelineRun,
+// RenderPipelineRunParallel, and RenderPipelineRunGpu.
+struct PipelineStats {
+    mode: u32,
+    width: usize,
+    height: usize,
+    samplesPerPixel: u32,
+    passFlags: u32,
+    executedPasses: u32,
+    parallel: bool,
+    exrBytes: usize,
+    renderSamples: u64,
+    denoisePasses: u32,
+    postPasses: u32,
+    gpuErr: i32,
+}
 
 struct CgiConfig {
     base: RenderConfig,
@@ -78,48 +112,12 @@ func DefaultCgiConfig(width: usize, height: usize, spp: u32) -> CgiConfig {
     } else {
         1u32
     }
-    return CgiConfig.{
-        base: RenderConfig.{
-            width: width,
-            height: height,
-            samplesPerPixel: effSpp,
-            maxBounces: 4u32,
-            seed: 2026u32,
-            frame: 0u32,
-            tileSize: 32u32,
-            useSpectral: false,
-        },
-        hasEnv: false,
-        hasVolume: false,
-        enableSss: true,
-        sssG: 0.0,
-        sssMaxSteps: 64u32,
-        enableGuiding: false,
-        guidingTrainPasses: 2u32,
-        guidingProb: 0.5,
-        enableAdaptive: false,
-        adaptive: DefaultAdaptiveConfig(effSpp),
-        fireflyClampLuma: 0.0,
-        enableDenoise: false,
-        post: OpticalPostConfig.{
-            mode: ToneMapMode.Aces2,
-            inputIsACEScg: false,
-            exposureEv: 0.0,
-            bloomThreshold: 1.0,
-            bloomKnee: 0.5,
-            bloomStrength: 0.05,
-            bokehBlades: 6u32,
-            chromaticStrength: 0.002,
-            vignetteStrength: 0.35,
-            vignetteSoftness: 1.0,
-        },
-    }
+    return CgiConfig.{ base: RenderConfig.{ width: width, height: height, samplesPerPixel: effSpp, maxBounces: 4u32, seed: 2026u32, frame: 0u32, tileSize: 32u32, useSpectral: false }, hasEnv: false, hasVolume: false, enableSss: true, sssG: 0.0, sssMaxSteps: 64u32, enableGuiding: false, guidingTrainPasses: 2u32, guidingProb: 0.5, enableAdaptive: false, adaptive: DefaultAdaptiveConfig(effSpp), fireflyClampLuma: 0.0, enableDenoise: false, post: OpticalPostConfig.{ mode: ToneMapMode.Aces2, inputIsACEScg: false, exposureEv: 0.0, bloomThreshold: 1.0, bloomKnee: 0.5, bloomStrength: 0.05, bokehBlades: 6u32, chromaticStrength: 0.002, vignetteStrength: 0.35, vignetteSoftness: 1.0 } }
 }
 
 // ---------------------------------------------------------------------------
 // Internal zero-alloc helpers
 // ---------------------------------------------------------------------------
-
 @assert_fact(allocates == none)
 func plValidateFrameExtent(width: usize, height: usize, beautyLen: usize) -> (usize, bool) {
     if width == 0 || height == 0 {
@@ -340,19 +338,8 @@ func plWriteAovPixel(mut aovs: &mut FilmAovs, pix: usize, sum: &stSampleAccum, i
 // ---------------------------------------------------------------------------
 // Composed single-path integrator (EnvMap + Volume + SSS + Guiding)
 // ---------------------------------------------------------------------------
-
 @assert_fact(allocates == none)
-func plPathEstimate(
-    scene: &StudioScene,
-    cam: &StudioCamera,
-    cfg: &CgiConfig,
-    env: ?&CgiEnvView,
-    vol: ?&VolumeMedium,
-    mut tree: ?&mut SdTree,
-    px: usize,
-    py: usize,
-    sampleIdx: u32,
-) -> stSampleAccum {
+func plPathEstimate(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, env: ?&CgiEnvView, vol: ?&VolumeMedium, mut tree: ?&mut SdTree, px: usize, py: usize, sampleIdx: u32) -> stSampleAccum {
     let base = &cfg.base
     let pixelIdx = (py * base.width + px) as u32
     let camKey = StudioSamplerKey(base.seed, base.frame, pixelIdx, 0u32)
@@ -361,7 +348,6 @@ func plPathEstimate(
     let xiTime = selena.Sample1D(camKey, sampleIdx, 4u32)
     let xiWave = selena.Sample1D(camKey, sampleIdx, 5u32)
     let (ray0, time) = CameraRay(cam, (px as f64) + xiJit[0], (py as f64) + xiJit[1], xiLens, xiTime)
-
     let useEnv = plEnvValid(env, cfg)
     let useVol = plVolValid(vol, cfg)
     let useGuide = cfg.enableGuiding && tree.has_val
@@ -370,7 +356,6 @@ func plPathEstimate(
     } else {
         0.0
     }
-
     var acc: stSampleAccum
     var wl = color.SampleVisibleWavelengths(xiWave)
     var ray = ray0
@@ -386,7 +371,6 @@ func plPathEstimate(
     var firstLobe: u32 = selena.LobeDiffuse
     var guideRecs: [16]plGuideRec
     var guideRecLen: usize = 0
-
     for bounce in 0..(base.maxBounces + 1u32) {
         let bKey = StudioSamplerKey(base.seed, base.frame, pixelIdx, bounce + 1u32)
         let hit = selena.TraceTlas(scene.tlasNodes, scene.tlasOrder, scene.instances, scene.blasList, ray.orig, ray.dir, stRayEps, stFar, time)
@@ -401,7 +385,6 @@ func plPathEstimate(
         } else {
             maxLightT
         }
-
         // Volumetric delta tracking + Planck blackbody emission before surface/light hits.
         if useVol && vol.has_val {
             let v = vol.val
@@ -534,7 +517,6 @@ func plPathEstimate(
                 continue
             }
         }
-
         // Explicit area light hit.
         if lHit.hit {
             if mStack.len > 0 {
@@ -581,7 +563,6 @@ func plPathEstimate(
             }
             break
         }
-
         // Sky / Environment miss (HDRI EnvMap with power-heuristic MIS, or fallback envColor).
         if !hit.hit {
             var eColor = scene.envColor
@@ -613,7 +594,6 @@ func plPathEstimate(
             }
             break
         }
-
         let matIdx = hit.materialId as usize
         if matIdx >= scene.materials.len {
             break
@@ -632,7 +612,6 @@ func plPathEstimate(
             ns = stVecScale(ns, -1.0)
         }
         let tang = stBuildTangent(ns)
-
         let activeBefore = stActiveMedium(&mStack)
         if mStack.len > 0 && stVecLen2(activeBefore.sigmaA) > 0.0 {
             let att = selena.BeerLambertTransmit(activeBefore.sigmaA, hit.t)
@@ -641,7 +620,6 @@ func plPathEstimate(
                 thrSpec = stSpecMul(thrSpec, stBeerLambertSpec(activeBefore.sigmaA, hit.t, wl))
             }
         }
-
         let isSolidDielectric = p.transmissionWeight > 0.0 && !p.geometryThinWalled
         let hitMed = stInstanceMedium(mat.medium, hit.instIdx, hit.objectId)
         var evalEtaI = 1.0
@@ -667,7 +645,6 @@ func plPathEstimate(
         } else if mStack.len > 0 {
             evalEtaI = math.max(1.0e-4, activeBefore.ior)
         }
-
         var sampParams = *p
         let useDispersion = base.useSpectral && isSolidDielectric && p.transmissionDispersionScale > 0.0 && p.transmissionDispersionAbbeNumber > 0.0
         if useDispersion {
@@ -682,7 +659,6 @@ func plPathEstimate(
             sampParams.specularIor = heroMatIor
             color.CollapseToHero(&mut wl)
         }
-
         if bounce == 0u32 {
             acc.albedo = p.baseColor
             acc.normal = ns
@@ -691,7 +667,6 @@ func plPathEstimate(
             acc.cryptoId = selena.CryptoHashToFloat32(hash)
             acc.cryptoCov = 1.0f32
         }
-
         // Surface self-emission.
         if p.emissionLuminance > 0.0 {
             let emitRgb = stVecScale(stVecMul(thrRgb, p.emissionColor), p.emissionLuminance)
@@ -706,13 +681,11 @@ func plPathEstimate(
             }
             stDepositMaybeSpectral(&mut acc, stBucketForEmitterHit(bounce, firstLobe), emitRgb, emitSpec, wl, base.useSpectral)
         }
-
         let willContinue = bounce < base.maxBounces
         let neeEnabled = scene.lights.len > 0 && scene.lightNodes.len > 0
-
         // Separate Random-Walk SSS vs local surface lobes BEFORE direct lighting
         // so diffuse is never double-counted and exit MIS is fully complementary.
-        let sssEligible = cfg.enableSss && p.subsurfaceWeight > 0.0 && !isSolidDielectric && p.subsurfaceRadius > 0.0 && p.transmissionWeight <= 0.0
+        let sssEligible = plMaterialSssEligible(p, cfg.enableSss)
         if sssEligible && willContinue {
             let sW = smath.ClampF64(p.subsurfaceWeight, 0.0, 1.0)
             let metal = smath.ClampF64(p.baseMetalness, 0.0, 1.0)
@@ -733,23 +706,7 @@ func plPathEstimate(
                     thrSpec = stSpecScale(thrSpec, branchScale)
                 }
                 let sssSeed = plSeed64(bKey, sampleIdx, 0x53535331u32)
-                let sss = TraceRandomWalkSSS(
-                    scene.tlasNodes,
-                    scene.tlasOrder,
-                    scene.instances,
-                    scene.blasList,
-                    hit.objectId,
-                    hit.instIdx,
-                    time,
-                    hit.worldPos,
-                    ng,
-                    p.subsurfaceColor,
-                    p.subsurfaceRadius,
-                    p.subsurfaceRadiusScale,
-                    cfg.sssG,
-                    cfg.sssMaxSteps,
-                    sssSeed,
-                )
+                let sss = TraceRandomWalkSSS(scene.tlasNodes, scene.tlasOrder, scene.instances, scene.blasList, hit.objectId, hit.instIdx, time, hit.worldPos, ng, p.subsurfaceColor, p.subsurfaceRadius, p.subsurfaceRadiusScale, cfg.sssG, cfg.sssMaxSteps, sssSeed)
                 if !sss.exited {
                     break
                 }
@@ -885,9 +842,7 @@ func plPathEstimate(
                 }
             }
         }
-
         let canGuide = willContinue && useGuide && tree.has_val && guideProb > 0.0 && !isSolidDielectric && sampParams.transmissionWeight <= 0.0
-
         // Explicit Light Tree NEE with volume ratio transmittance.
         if neeEnabled {
             let xiPick = selena.Sample1D(bKey, sampleIdx, 0u32)
@@ -987,7 +942,6 @@ func plPathEstimate(
                 }
             }
         }
-
         // HDRI EnvMap NEE with power-heuristic MIS + volume ratio transmittance.
         if useEnv && env.has_val {
             let e = env.val
@@ -1048,23 +1002,19 @@ func plPathEstimate(
                 }
             }
         }
-
         if !willContinue {
             break
         }
-
         // Continuation direction sampling: optional SD-Tree mixture guiding + OpenPBR BSDF.
         let xiBsdf0 = selena.Sample2D(bKey, sampleIdx, 4u32)
         let xiBsdf1 = selena.Sample2D(bKey, sampleIdx, 6u32)
         let xiGuideMix = selena.Sample1D(bKey, sampleIdx, 22u32)
         let xiGuideDir = selena.Sample2D(bKey, sampleIdx, 23u32)
-
         var sampDir = selena.Vec3.{  }
         var effPdf = 0.0
         var stepWeightRgb = selena.Vec3.{  }
         var stepLobeFlags: u32 = selena.LobeDiffuse
         var stepIsDelta = false
-
         if canGuide && tree.has_val && xiGuideMix < guideProb {
             // Guide draw: rejected / below-hemisphere draws are zero-contribution
             // samples (terminate bounce; never fall through to BSDF).
@@ -1124,21 +1074,13 @@ func plPathEstimate(
         if bounce == 0u32 {
             firstLobe = stepLobeFlags
         }
-
         // Record guiding vertex before updating throughput.
         if useGuide && !stepIsDelta && guideRecLen < plMaxGuideRecs {
             let preLum = plLuma(acc.beauty)
             let thrLum = plLuma(thrRgb)
-            guideRecs[guideRecLen] = plGuideRec.{
-                pos: hit.worldPos,
-                dir: sampDir,
-                preLum: preLum,
-                thrLum: thrLum,
-                active: thrLum > 1.0e-6,
-            }
+            guideRecs[guideRecLen] = plGuideRec.{ pos: hit.worldPos, dir: sampDir, preLum: preLum, thrLum: thrLum, active: thrLum > 1.0e-6 }
             guideRecLen += 1
         }
-
         thrRgb = stVecMul(thrRgb, stSanitize(stepWeightRgb))
         if base.useSpectral {
             if stepIsDelta {
@@ -1151,7 +1093,6 @@ func plPathEstimate(
                 thrSpec = stSpecMul(thrSpec, stSpecScale(cSpec, cosI / effPdf))
             }
         }
-
         prevBsdfPdf = effPdf
         prevWasDelta = stepIsDelta
         prevShadingPos = hit.worldPos
@@ -1159,7 +1100,6 @@ func plPathEstimate(
         let transHit = (stepLobeFlags & selena.LobeTransmission) != 0u32
         prevNeeEligible = neeEnabled && !transHit && !stepIsDelta && stVecDot(ns, sampDir) > 0.0 && stVecDot(ng, sampDir) > 0.0
         prevEnvEligible = useEnv && !transHit && !stepIsDelta && stVecDot(ns, sampDir) > 0.0 && stVecDot(ng, sampDir) > 0.0
-
         var nextOrig = stVecAdd(hit.worldPos, stVecScale(ng, stRayEps))
         if transHit {
             nextOrig = stVecAdd(hit.worldPos, stVecScale(ng, -stRayEps))
@@ -1176,7 +1116,6 @@ func plPathEstimate(
             }
         }
         ray = stRay.{ orig: nextOrig, dir: sampDir }
-
         if bounce >= 2u32 {
             let maxThr = if base.useSpectral {
                 stSpecMax(thrSpec)
@@ -1192,7 +1131,6 @@ func plPathEstimate(
             thrSpec = stSpecScale(thrSpec, 1.0 / q)
         }
     }
-
     // Back-propagate incident luminance into SD-Tree guiding vertices.
     if useGuide && tree.has_val && guideRecLen > 0 {
         let totalLum = plLuma(acc.beauty)
@@ -1206,49 +1144,39 @@ func plPathEstimate(
             }
         }
     }
-
     return acc
 }
 
 // ---------------------------------------------------------------------------
 // Public CGI Tile & Full-Frame Pipeline API
 // ---------------------------------------------------------------------------
-
 // Renders a bounded tile composing EnvMap (HDRI MIS + NEE), VolumeMedium
 // (delta/ratio tracking + Draine + blackbody emission), Random-Walk SSS,
 // SD-Tree path guiding, Welford adaptive early-stop, and hue-preserving
 // ClampFirefly. Returns the total number of samples taken across the tile.
 @assert_fact(allocates == none)
-func RenderCGITile(
-    scene: &StudioScene,
-    cam: &StudioCamera,
-    cfg: &CgiConfig,
-    env: ?&CgiEnvView,
-    vol: ?&VolumeMedium,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-    sStart: u32,
-    sCount: u32,
-    mut tree: ?&mut SdTree,
-    mut adaptive: ?&mut AdaptivePixelStats,
-    mut aovs: &mut FilmAovs,
-) -> u32 {
+func plMaterialSssEligible(p: &selena.OpenPBRParams, enableSss: bool) -> bool {
+    let isSolidDielectric = p.transmissionWeight > 0.0 && !p.geometryThinWalled
+    return enableSss && p.subsurfaceWeight > 0.0 && !isSolidDielectric && p.subsurfaceRadius > 0.0 && p.transmissionWeight <= 0.0
+}
+
+@assert_fact(allocates == none)
+func plRenderCGITileU64(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, env: ?&CgiEnvView, vol: ?&VolumeMedium, x0: usize, y0: usize, tw: usize, th: usize, sStart: u32, sCount: u32, mut tree: ?&mut SdTree, mut adaptive: ?&mut AdaptivePixelStats, mut aovs: &mut FilmAovs) -> (u64, bool) {
     let base = &cfg.base
     let (_pixels, extOk) = plValidateFrameExtent(base.width, base.height, aovs.beauty.len)
     guard extOk && sCount > 0u32 && base.maxBounces <= 64u32 else {
-        return 0u32
+        return (0u64, false)
+    }
+    guard sStart <= 0xffffffffu32 - (sCount - 1u32) else {
+        return (0u64, false)
     }
     let (bx0, by0, cw, ch) = plClampTileBounds(base.width, base.height, x0, y0, tw, th)
     guard cw > 0 && ch > 0 else {
-        return 0u32
+        return (0u64, false)
     }
-
     let useAdapt = cfg.enableAdaptive && adaptive.has_val
     let useClamp = smath.IsFiniteF64(cfg.fireflyClampLuma) && cfg.fireflyClampLuma > 0.0
-    var totalSamples: u32 = 0u32
-
+    var totalSamples: u64 = 0u64
     for ly in 0..ch {
         let py = by0 + ly
         for lx in 0..cw {
@@ -1263,7 +1191,6 @@ func RenderCGITile(
             var cryptoBits: [64]u32
             var cryptoCovs: [64]f64
             var cryptoLen: usize = 0
-
             for s in 0..sCount {
                 var sa = plPathEstimate(scene, cam, cfg, env, vol, tree, px, py, sStart + s)
                 if useClamp {
@@ -1281,8 +1208,11 @@ func RenderCGITile(
                 }
                 plAddAccum(&mut sum, &sa)
                 taken += 1u32
-                totalSamples += 1u32
-
+                let (okAdd, nextTotal) = gtCheckedAddU64(totalSamples, 1u64)
+                guard okAdd else {
+                    return (totalSamples, false)
+                }
+                totalSamples = nextTotal
                 let idBits = math.f32_bits(sa.cryptoId)
                 if sa.cryptoCov > 0.0f32 && idBits != 0u32 {
                     var found = false
@@ -1300,7 +1230,6 @@ func RenderCGITile(
                         cryptoLen += 1
                     }
                 }
-
                 if useAdapt && adaptive.has_val {
                     let done = AdaptiveUpdatePixel(adaptive.val, pix, plLuma(sa.beauty), &cfg.adaptive)
                     if done {
@@ -1308,7 +1237,6 @@ func RenderCGITile(
                     }
                 }
             }
-
             if taken > 0u32 {
                 let inv = 1.0 / (taken as f64)
                 var bestId = 0.0f32
@@ -1325,7 +1253,16 @@ func RenderCGITile(
             }
         }
     }
-    return totalSamples
+    return (totalSamples, true)
+}
+
+@assert_fact(allocates == none)
+func RenderCGITile(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, env: ?&CgiEnvView, vol: ?&VolumeMedium, x0: usize, y0: usize, tw: usize, th: usize, sStart: u32, sCount: u32, mut tree: ?&mut SdTree, mut adaptive: ?&mut AdaptivePixelStats, mut aovs: &mut FilmAovs) -> u32 {
+    let (count, _ok) = plRenderCGITileU64(scene, cam, cfg, env, vol, x0, y0, tw, th, sStart, sCount, tree, adaptive, aovs)
+    if count > 0xffffffffu64 {
+        return 0xffffffffu32
+    }
+    return count as u32
 }
 
 // Full multi-pass production CGI pipeline:
@@ -1334,16 +1271,7 @@ func RenderCGITile(
 //   3. Optional offline cross-bilateral A-Trous albedo-demodulated denoiser
 //   4. Physical camera optical post-processing into outRgba8
 @assert_fact(allocates == none)
-func RenderCGI(
-    scene: &StudioScene,
-    cam: &StudioCamera,
-    cfg: &CgiConfig,
-    env: ?&CgiEnvView,
-    vol: ?&VolumeMedium,
-    mut aovs: &mut FilmAovs,
-    mut scratch: &mut CgiScratch,
-    mut outRgba8: []mut u8,
-) -> bool {
+func RenderCGI(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, env: ?&CgiEnvView, vol: ?&VolumeMedium, mut aovs: &mut FilmAovs, mut scratch: &mut CgiScratch, mut outRgba8: []mut u8) -> bool {
     let w = cfg.base.width
     let h = cfg.base.height
     let (pixels, extOk) = plValidateFrameExtent(w, h, aovs.beauty.len)
@@ -1355,7 +1283,6 @@ func RenderCGI(
     guard rgbaNeed / 4 == pixels else {
         return false
     }
-
     let tileSize = if cfg.base.tileSize > 0u32 {
         cfg.base.tileSize as usize
     } else {
@@ -1365,9 +1292,7 @@ func RenderCGI(
             h
         }
     }
-
     var sampleCursor: u32 = 0u32
-
     // 1. Guiding training passes (uniform -> refined SD-Tree).
     if cfg.enableGuiding && scratch.hasTree && cfg.guidingTrainPasses > 0u32 {
         var trainCfg = *cfg
@@ -1382,6 +1307,11 @@ func RenderCGI(
         } else {
             1u32
         }
+        let (okTrain, trainTotal) = gtCheckedMulU64(cfg.guidingTrainPasses as u64, trainSpp as u64)
+        let (okRange, rangeEnd) = gtCheckedAddU64(trainTotal, cfg.base.samplesPerPixel as u64)
+        guard okTrain && okRange && rangeEnd <= 0x100000000u64 else {
+            return false
+        }
         for pass in 0..cfg.guidingTrainPasses {
             trainCfg.guidingProb = if pass == 0u32 {
                 0.0
@@ -1392,7 +1322,10 @@ func RenderCGI(
             while ty < h {
                 var tx: usize = 0
                 while tx < w {
-                    let _ = RenderCGITile(scene, cam, &trainCfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, trainSpp, some(&mut scratch.tree), none, aovs)
+                    let (_nTile, tOk) = plRenderCGITileU64(scene, cam, &trainCfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, trainSpp, some(&mut scratch.tree), none, aovs)
+                    guard tOk else {
+                        return false
+                    }
                     tx += tileSize
                 }
                 ty += tileSize
@@ -1401,7 +1334,6 @@ func RenderCGI(
             sampleCursor += trainSpp
         }
     }
-
     // 2. Main tiled render pass.
     if cfg.enableAdaptive && scratch.hasAdaptive {
         plResetAdaptive(&mut scratch.adaptive, pixels)
@@ -1420,12 +1352,14 @@ func RenderCGI(
             } else {
                 none
             }
-            let _ = RenderCGITile(scene, cam, cfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, cfg.base.samplesPerPixel, treeArg, adaptArg, aovs)
+            let (_nTile, tOk) = plRenderCGITileU64(scene, cam, cfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, cfg.base.samplesPerPixel, treeArg, adaptArg, aovs)
+            guard tOk else {
+                return false
+            }
             tx += tileSize
         }
         ty += tileSize
     }
-
     // 3. Optional offline cross-bilateral A-Trous denoiser.
     var useDenoised = false
     if cfg.enableDenoise {
@@ -1440,7 +1374,6 @@ func RenderCGI(
         }
         useDenoised = true
     }
-
     // 4. Physical camera optical post into outRgba8 (or scratch.tmpRgba8 if outRgba8 is empty).
     // Align optical post color space with the film accumulation space:
     // spectral rendering outputs linear ACEScg; RGB rendering outputs linear Rec.709.
@@ -1467,7 +1400,6 @@ func RenderCGI(
 // ---------------------------------------------------------------------------
 // Multi-part OpenEXR 2.0+ Exporter (using selena.EXR_* & ExrEncodeMultiPart)
 // ---------------------------------------------------------------------------
-
 func plWriteCStr(w: &mut wire.ByteWriter, s: str) {
     for i in 0..s.len {
         wire.WriteU8(w, s[i])
@@ -1651,11 +1583,9 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
         return 0
     }
     let totalRaw = fiveRgb + scalarBytes
-
     var emptyRgb: [0]f32
     var emptyCounts: [0]u32
     var emptyBytes: [0]u8
-
     // Fast path: delegate directly to selena.ExrEncodeMultiPart using the
     // non-overlapping tail of outExr for planar scanline staging.
     // Check plExrHeaderBound + height * (plExrPartCount * 20) + totalRaw * 2 <= outExr.len
@@ -1683,37 +1613,12 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
         plFillPlanarScalar(aovs.depth, width, height, outExr[o3..o4])
         plFillPlanarRgb(aovs.directDiffuse, aovs.directGlossy, true, width, height, true, outExr[o4..o5])
         plFillPlanarRgb(aovs.indirectDiffuse, aovs.indirectGlossy, true, width, height, true, outExr[o5..o5 + rgbBytes])
-
-        let bgrCh: [3]selena.ExrChannelSpec = [
-            selena.ExrChannelSpec.{ name: "B", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-            selena.ExrChannelSpec.{ name: "G", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-            selena.ExrChannelSpec.{ name: "R", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-        ]
-        let xyzCh: [3]selena.ExrChannelSpec = [
-            selena.ExrChannelSpec.{ name: "X", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-            selena.ExrChannelSpec.{ name: "Y", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-            selena.ExrChannelSpec.{ name: "Z", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-        ]
-        let zCh: [1]selena.ExrChannelSpec = [
-            selena.ExrChannelSpec.{ name: "Z", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 },
-        ]
+        let bgrCh: [3]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "B", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "G", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "R", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }]
+        let xyzCh: [3]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "X", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "Y", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }, selena.ExrChannelSpec.{ name: "Z", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }]
+        let zCh: [1]selena.ExrChannelSpec = [selena.ExrChannelSpec.{ name: "Z", pixelType: selena.EXR_FLOAT, pLinear: 1u8, xSampling: 1, ySampling: 1 }]
         var noAttrs: [0]selena.ExrStringAttr
-        let parts: [6]selena.ExrPartSpec = [
-            selena.ExrPartSpec.{ name: "beauty", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] },
-            selena.ExrPartSpec.{ name: "albedo", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] },
-            selena.ExrPartSpec.{ name: "normal", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: xyzCh[..], attrs: noAttrs[..] },
-            selena.ExrPartSpec.{ name: "depth", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: zCh[..], attrs: noAttrs[..] },
-            selena.ExrPartSpec.{ name: "direct", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] },
-            selena.ExrPartSpec.{ name: "indirect", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] },
-        ]
-        let payloads: [6]selena.ExrPartPayload = [
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o0..o1], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o1..o2], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o2..o3], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o3..o4], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o4..o5], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-            selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o5..o5 + rgbBytes], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] },
-        ]
+        let parts: [6]selena.ExrPartSpec = [selena.ExrPartSpec.{ name: "beauty", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "albedo", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "normal", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: xyzCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "depth", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: zCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "direct", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] }, selena.ExrPartSpec.{ name: "indirect", kind: "scanlineimage", width: width, height: height, compression: selena.EXR_COMPRESSION_NONE, channels: bgrCh[..], attrs: noAttrs[..] }]
+        let payloads: [6]selena.ExrPartPayload = [selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o0..o1], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o1..o2], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o2..o3], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o3..o4], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o4..o5], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }, selena.ExrPartPayload.{ isDeep: false, pixels: outExr[o5..o5 + rgbBytes], deepCounts: emptyCounts[..], deepSamples: emptyBytes[..] }]
         var dummyScratch: [1]u8
         let encRes = selena.ExrEncodeMultiPart(parts[..], payloads[..], outExr[0..stageBase], dummyScratch[..])
         if encRes.err == 0 {
@@ -1721,7 +1626,6 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
         }
         return 0
     }
-
     // Tight-buffer zero-copy streaming path producing identical OpenEXR 2.0+ bytes.
     let bgrNames: [3]str = ["B", "G", "R"]
     let xyzNames: [3]str = ["X", "Y", "Z"]
@@ -1736,7 +1640,6 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
     plWriteExrPartHeader(&mut w, "direct", bgrNames[..], width, height)
     plWriteExrPartHeader(&mut w, "indirect", bgrNames[..], width, height)
     wire.WriteU8(&mut w, 0u8)
-
     var tableOffs: [6]usize
     for pi in 0..plExrPartCount {
         tableOffs[pi] = w.pos
@@ -1747,7 +1650,6 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
     guard w.err == wire.CursorError.Ok else {
         return 0
     }
-
     for y in 0..height {
         let pos = w.pos
         var tw = wire.NewByteWriter(outExr[tableOffs[0] + y * 8..tableOffs[0] + y * 8 + 8])
@@ -1791,9 +1693,331 @@ func ExportCgiOpenExr(aovs: &FilmAovs, width: usize, height: usize, mut outExr: 
 }
 
 // ---------------------------------------------------------------------------
+// Canonical Render Pipeline Spine (Scene -> BVH -> Transport -> Denoise/Post -> Film/AOV -> EXR)
+// ---------------------------------------------------------------------------
+// Derive default PipelinePassFlags from a CgiConfig. PASS_EXR is left unset
+// until callers provide an output EXR buffer and opt in explicitly.
+@assert_fact(allocates == none)
+func DefaultPipelinePassFlags(cfg: &CgiConfig) -> u32 {
+    var flags: u32 = PASS_POST
+    if cfg.hasEnv {
+        flags |= PASS_ENV
+    }
+    if cfg.hasVolume {
+        flags |= PASS_VOLUME
+    }
+    if cfg.enableSss {
+        flags |= PASS_SSS
+    }
+    if cfg.enableGuiding {
+        flags |= PASS_GUIDING
+    }
+    if cfg.enableDenoise {
+        flags |= PASS_DENOISE
+    }
+    return flags
+}
+
+@assert_fact(allocates == none)
+func plSdTreeValid(tree: &SdTree) -> bool {
+    return tree.spatialCount > 0 && tree.spatialCount <= tree.spatial.len && tree.quadCount > 0 && tree.quadCount <= tree.quad.len && tree.dtreeCount > 0 && tree.dtreeCount <= tree.dtrees.len
+}
+
+@assert_fact(allocates == none)
+func plSceneHasSss(scene: &StudioScene) -> bool {
+    for i in 0..scene.materials.len {
+        if plMaterialSssEligible(&scene.materials[i].params, true) {
+            return true
+        }
+    }
+    return false
+}
+
+@assert_fact(allocates == none)
+func plRunCpuPipeline(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, passFlags: u32, allowParallel: bool, env: ?&CgiEnvView, vol: ?&VolumeMedium, mut aovs: &mut FilmAovs, mut scratch: &mut CgiScratch, mut outRgba8: []mut u8, mut outExr: []mut u8, mut stats: &mut PipelineStats) -> bool {
+    let mode = if allowParallel {
+        PIPELINE_MODE_CPU_PAR
+    } else {
+        PIPELINE_MODE_CPU
+    }
+    let w = cfg.base.width
+    let h = cfg.base.height
+    var st = PipelineStats.{ mode: mode, width: w, height: h, samplesPerPixel: cfg.base.samplesPerPixel, passFlags: passFlags }
+    // Fail closed on unknown flags or passes requiring separate state
+    // (PASS_RESTIR needs reservoir buffers; PASS_SVGF needs SvgfBuffers).
+    if (passFlags & ~PASS_CPU_SUPPORTED) != 0u32 {
+        *stats = st
+        return false
+    }
+    let (pixels, extOk) = plValidateFrameExtent(w, h, aovs.beauty.len)
+    if !extOk || cfg.base.samplesPerPixel == 0u32 || cfg.base.maxBounces > 64u32 {
+        *stats = st
+        return false
+    }
+    let rgbNeed = pixels * 3
+    let rgbaNeed = pixels * 4
+    if rgbaNeed / 4 != pixels {
+        *stats = st
+        return false
+    }
+    var effCfg = *cfg
+    effCfg.hasEnv = cfg.hasEnv && (passFlags & PASS_ENV) != 0u32
+    effCfg.hasVolume = cfg.hasVolume && (passFlags & PASS_VOLUME) != 0u32
+    effCfg.enableSss = cfg.enableSss && (passFlags & PASS_SSS) != 0u32
+    effCfg.enableGuiding = cfg.enableGuiding && (passFlags & PASS_GUIDING) != 0u32
+    effCfg.enableDenoise = (passFlags & PASS_DENOISE) != 0u32
+    // Fail closed if an explicitly requested transport pass lacks prerequisites.
+    if (passFlags & PASS_ENV) != 0u32 && (!cfg.hasEnv || !plEnvValid(env, &effCfg)) {
+        *stats = st
+        return false
+    }
+    if (passFlags & PASS_VOLUME) != 0u32 && (!cfg.hasVolume || !plVolValid(vol, &effCfg)) {
+        *stats = st
+        return false
+    }
+    if (passFlags & PASS_GUIDING) != 0u32 && (!cfg.enableGuiding || !scratch.hasTree || !plSdTreeValid(&scratch.tree)) {
+        *stats = st
+        return false
+    }
+    let useEnv = effCfg.hasEnv
+    let useVol = effCfg.hasVolume
+    let useSss = effCfg.enableSss && plSceneHasSss(scene)
+    let useGuide = effCfg.enableGuiding
+    let useAdapt = effCfg.enableAdaptive && scratch.hasAdaptive
+    let useClamp = smath.IsFiniteF64(effCfg.fireflyClampLuma) && effCfg.fireflyClampLuma > 0.0
+    let baseEligible = !(useEnv || useVol || useSss || useGuide || useAdapt || useClamp) && stAovsReady(aovs, pixels, rgbNeed)
+    // Stage 1: Transport (base path uses RenderFrame / RenderFrameParallel for
+    // exact bit-for-bit parity across all 12 AOV planes).
+    if baseEligible {
+        if allowParallel && h >= 4 {
+            RenderFrameParallel(scene, cam, &effCfg.base, aovs)
+            st.parallel = true
+        } else {
+            RenderFrame(scene, cam, &effCfg.base, aovs)
+            st.parallel = false
+        }
+        let (okSamp, nSamp) = gtCheckedMulU64(pixels as u64, effCfg.base.samplesPerPixel as u64)
+        if !okSamp {
+            *stats = st
+            return false
+        }
+        st.renderSamples = nSamp
+    } else {
+        let tileSize = if effCfg.base.tileSize > 0u32 {
+            effCfg.base.tileSize as usize
+        } else {
+            if w > h {
+                w
+            } else {
+                h
+            }
+        }
+        var sampleCursor: u32 = 0u32
+        var totalSamples: u64 = 0u64
+        if useGuide && effCfg.guidingTrainPasses > 0u32 {
+            let denom = if effCfg.guidingTrainPasses > 2u32 {
+                effCfg.guidingTrainPasses
+            } else {
+                2u32
+            }
+            let trainSpp = if effCfg.base.samplesPerPixel >= denom {
+                effCfg.base.samplesPerPixel / denom
+            } else {
+                1u32
+            }
+            let (okTrain, trainTotal) = gtCheckedMulU64(effCfg.guidingTrainPasses as u64, trainSpp as u64)
+            let (okRange, rangeEnd) = gtCheckedAddU64(trainTotal, effCfg.base.samplesPerPixel as u64)
+            if !okTrain || !okRange || rangeEnd > 0x100000000u64 {
+                *stats = st
+                return false
+            }
+            var trainCfg = effCfg
+            trainCfg.enableAdaptive = false
+            for pass in 0..effCfg.guidingTrainPasses {
+                trainCfg.guidingProb = if pass == 0u32 {
+                    0.0
+                } else {
+                    effCfg.guidingProb
+                }
+                var ty: usize = 0
+                while ty < h {
+                    var tx: usize = 0
+                    while tx < w {
+                        let (nTile, tOk) = plRenderCGITileU64(scene, cam, &trainCfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, trainSpp, some(&mut scratch.tree), none, aovs)
+                        let (okSum, nextSum) = gtCheckedAddU64(totalSamples, nTile)
+                        if !tOk || !okSum {
+                            *stats = st
+                            return false
+                        }
+                        totalSamples = nextSum
+                        tx += tileSize
+                    }
+                    ty += tileSize
+                }
+                SdTreeRefine(&mut scratch.tree, pass)
+                sampleCursor += trainSpp
+            }
+        }
+        if useAdapt {
+            plResetAdaptive(&mut scratch.adaptive, pixels)
+        }
+        var ty: usize = 0
+        while ty < h {
+            var tx: usize = 0
+            while tx < w {
+                let treeArg: ?&mut SdTree = if useGuide {
+                    some(&mut scratch.tree)
+                } else {
+                    none
+                }
+                let adaptArg: ?&mut AdaptivePixelStats = if useAdapt {
+                    some(&mut scratch.adaptive)
+                } else {
+                    none
+                }
+                let (nTile, tOk) = plRenderCGITileU64(scene, cam, &effCfg, env, vol, tx, ty, tileSize, tileSize, sampleCursor, effCfg.base.samplesPerPixel, treeArg, adaptArg, aovs)
+                let (okSum, nextSum) = gtCheckedAddU64(totalSamples, nTile)
+                if !tOk || !okSum {
+                    *stats = st
+                    return false
+                }
+                totalSamples = nextSum
+                tx += tileSize
+            }
+            ty += tileSize
+        }
+        if useEnv {
+            st.executedPasses |= PASS_ENV
+        }
+        if useVol {
+            st.executedPasses |= PASS_VOLUME
+        }
+        if useSss {
+            st.executedPasses |= PASS_SSS
+        }
+        if useGuide {
+            st.executedPasses |= PASS_GUIDING
+        }
+        st.renderSamples = totalSamples
+        st.parallel = false
+    }
+    // Stage 2: Optional offline cross-bilateral A-Trous denoising.
+    var useDenoised = false
+    if (passFlags & PASS_DENOISE) != 0u32 {
+        if aovs.albedo.len < rgbNeed || aovs.normal.len < rgbNeed || aovs.depth.len < pixels {
+            *stats = st
+            return false
+        }
+        if scratch.denoiseIrrA.len < rgbNeed || scratch.denoiseIrrB.len < rgbNeed || scratch.denoiseOutRgb.len < rgbNeed || scratch.denoiseVarA.len < pixels || scratch.denoiseVarB.len < pixels {
+            *stats = st
+            return false
+        }
+        if !DenoiseOfflineAovs(aovs.beauty, aovs.albedo, aovs.normal, aovs.depth, w, h, scratch.denoiseIrrA, scratch.denoiseIrrB, scratch.denoiseVarA, scratch.denoiseVarB, scratch.denoiseOutRgb) {
+            *stats = st
+            return false
+        }
+        useDenoised = true
+        st.executedPasses |= PASS_DENOISE
+        st.denoisePasses = 1u32
+    }
+    // Stage 3: Optional physical camera optical post-processing.
+    if (passFlags & PASS_POST) != 0u32 {
+        var postCfg = effCfg.post
+        postCfg.inputIsACEScg = effCfg.base.useSpectral
+        if scratch.bloomScratch.len < rgbNeed {
+            *stats = st
+            return false
+        }
+        let postSrc = if useDenoised {
+            scratch.denoiseOutRgb
+        } else {
+            aovs.beauty
+        }
+        var postOk = false
+        if outRgba8.len >= rgbaNeed {
+            postOk = ApplyOpticalPost(postSrc, w, h, &postCfg, scratch.bloomScratch, outRgba8)
+        } else if outRgba8.len == 0 && scratch.tmpRgba8.len >= rgbaNeed {
+            postOk = ApplyOpticalPost(postSrc, w, h, &postCfg, scratch.bloomScratch, scratch.tmpRgba8)
+        } else {
+            *stats = st
+            return false
+        }
+        if !postOk {
+            *stats = st
+            return false
+        }
+        st.executedPasses |= PASS_POST
+        st.postPasses = 1u32
+    }
+    // Stage 4: Optional multi-part OpenEXR 2.0+ export.
+    if (passFlags & PASS_EXR) != 0u32 {
+        if outExr.len == 0 {
+            *stats = st
+            return false
+        }
+        let exrLen = ExportCgiOpenExr(aovs, w, h, outExr)
+        if exrLen == 0 {
+            *stats = st
+            return false
+        }
+        st.exrBytes = exrLen
+        st.executedPasses |= PASS_EXR
+    }
+    * stats = st
+    return true
+}
+
+// Sequential canonical spine: Scene -> BVH -> Transport -> Denoise/Post -> Film/AOV -> EXR.
+@assert_fact(allocates == none)
+func RenderPipelineRun(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, passFlags: u32, env: ?&CgiEnvView, vol: ?&VolumeMedium, mut aovs: &mut FilmAovs, mut scratch: &mut CgiScratch, mut outRgba8: []mut u8, mut outExr: []mut u8, mut stats: &mut PipelineStats) -> bool {
+    return plRunCpuPipeline(scene, cam, cfg, passFlags, false, env, vol, aovs, scratch, outRgba8, outExr, stats)
+}
+
+// Parallel canonical spine wiring RenderFrameParallel for eligible base transport
+// passes and producing bit-for-bit identical output vs RenderPipelineRun across
+// all 12 AOV planes.
+@assert_fact(allocates == none)
+func RenderPipelineRunParallel(scene: &StudioScene, cam: &StudioCamera, cfg: &CgiConfig, passFlags: u32, env: ?&CgiEnvView, vol: ?&VolumeMedium, mut aovs: &mut FilmAovs, mut scratch: &mut CgiScratch, mut outRgba8: []mut u8, mut outExr: []mut u8, mut stats: &mut PipelineStats) -> bool {
+    return plRunCpuPipeline(scene, cam, cfg, passFlags, true, env, vol, aovs, scratch, outRgba8, outExr, stats)
+}
+
+// GPU canonical spine wrapper around gpu_trace.kd's GpuTraceDispatchScene.
+// Fails closed with GpuTraceErrUnsupportedControl if any unsupported pass flag
+// is requested; keeps uses /gpu:rw explicit.
+func RenderPipelineRunGpu(spv: []u8, sceneBuf: []u8, workgroupSize: usize, repeats: usize, passFlags: u32, mut filmRgba32f: []mut u8, mut stats: &mut PipelineStats) -> i32 uses /gpu:rw {
+    var st = PipelineStats.{ mode: PIPELINE_MODE_GPU, passFlags: passFlags }
+    if (passFlags & ~PASS_GPU_SUPPORTED) != 0u32 {
+        st.gpuErr = GpuTraceErrUnsupportedControl
+        * stats = st
+        return GpuTraceErrUnsupportedControl
+    }
+    let (vErr, packedW, packedH, _expectedBytes) = GpuSceneBufValidate(sceneBuf)
+    if vErr != GpuTraceOk {
+        st.gpuErr = vErr
+        * stats = st
+        return vErr
+    }
+    st.width = packedW
+    st.height = packedH
+    st.samplesPerPixel = 1u32
+    let rc = GpuTraceDispatchScene(spv, sceneBuf, workgroupSize, repeats, filmRgba32f)
+    st.gpuErr = rc
+    if rc == GpuTraceOk {
+        let (okPix, pixU64) = gtCheckedMulU64(packedW as u64, packedH as u64)
+        if okPix {
+            let (okTot, totU64) = gtCheckedMulU64(pixU64, repeats as u64)
+            if okTot {
+                st.renderSamples = totU64
+            }
+        }
+    }
+    * stats = st
+    return rc
+}
+
+// ---------------------------------------------------------------------------
 // Formal Verification Proofs
 // ---------------------------------------------------------------------------
-
 verify "pipeline_tile_bounds_clamped"(wIn: u16, hIn: u16, x0In: u16, y0In: u16, twIn: u16, thIn: u16) {
     let w = wIn as usize
     let h = hIn as usize
@@ -1802,10 +2026,26 @@ verify "pipeline_tile_bounds_clamped"(wIn: u16, hIn: u16, x0In: u16, y0In: u16, 
     let tw = twIn as usize
     let th = thIn as usize
     let active = w > 0 && h > 0 && x0 < w && y0 < h && tw > 0 && th > 0
-    let remX = if active { w - x0 } else { 0 }
-    let remY = if active { h - y0 } else { 0 }
-    let cw = if tw < remX { tw } else { remX }
-    let ch = if th < remY { th } else { remY }
+    let remX = if active {
+        w - x0
+    } else {
+        0
+    }
+    let remY = if active {
+        h - y0
+    } else {
+        0
+    }
+    let cw = if tw < remX {
+        tw
+    } else {
+        remX
+    }
+    let ch = if th < remY {
+        th
+    } else {
+        remY
+    }
     verify.invariant(!active || (x0 + cw <= w && y0 + ch <= h), "clamped tile fits within image dimensions")
     verify.invariant(!active || (cw > 0 && ch > 0), "active clamped tile has positive area")
     verify.invariant(active || (cw == 0 && ch == 0), "inactive tile yields zero size")

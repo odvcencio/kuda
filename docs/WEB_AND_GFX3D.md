@@ -805,6 +805,39 @@ shimu new nightwatch --template dashboard --name nightwatch
 
 The five web templates are `api`, `fullstack`, `dashboard`, `slides`, and `reactive`. In `reactive`, `shimu split` compiles `.kdm` components into capability-gated server, browser, and WASM artifacts. `kuda.m31labs.dev` uses Shimu for its web-framework layer (routing, SSR, SEO, syntax highlighting, auth/CSRF, rate limiting, API search, and static files), while Kuda renders the 3D scenes (Parallax, Knight, and classic WebGPU).
 
+## Render pipeline spine and geometry layers
+
+Production offline and reference rendering in `std.render` centers on [`stdlib/render/pipeline.kd`](../stdlib/render/pipeline.kd), which composes scene traversal, transport, denoising, optical post-processing, and multi-part OpenEXR export behind explicit `PipelinePassFlags` (`u32` bitmasks) and a clock-free `PipelineStats` summary:
+
+```text
+Scene (StudioScene / FlatStage)
+  -> BVH / TLAS + LightTree (BLAS/TLAS + motion blur + SAOH light sampling)
+  -> Transport
+       - RenderPipelineRun         : sequential CPU spine (RenderFrame when base-eligible, else RenderCGITile)
+       - RenderPipelineRunParallel : RenderFrameParallel (4 disjoint bands, bit-exact across 12 AOVs) when base-eligible
+       - RenderPipelineRunGpu      : GpuTraceDispatchScene wrapper (uses /gpu:rw, fail-closed on unsupported flags)
+     Gated transport flags: PASS_ENV | PASS_VOLUME | PASS_SSS | PASS_GUIDING
+  -> Denoise (PASS_DENOISE: offline cross-bilateral A-Trous albedo-demodulated)
+  -> Post    (PASS_POST: optical post-processing, ACES 2.0 / AgX / PBR Neutral)
+  -> Film / AOVs (12 planes: beauty, emission, direct/indirect diffuse & glossy, transmission, albedo, normal, depth, cryptoId, cryptoCov)
+  -> EXR     (PASS_EXR: 6-part OpenEXR 2.0+ scanline export via ExportCgiOpenExr)
+```
+
+`PASS_RESTIR` and `PASS_SVGF` are reserved bitmask flags for the standalone `restir.kd` (`Reservoir` / `RestirSurface`) and `svgf.kd` (`SvgfBuffers`) modules; `RenderPipelineRun` and `RenderPipelineRunParallel` fail closed (`false`) if those flags or unknown bits are passed, and `RenderPipelineRunGpu` fails closed (`GpuTraceErrUnsupportedControl`) if any unsupported pass flag is requested.
+
+### `stdlib/selena/geometry/` 6-layer architecture
+
+All 43 non-test modules under `stdlib/selena/geometry/` belong to `pkg std.selena` and organize into six layers (no renames or splits):
+
+| Layer | Modules (`stdlib/selena/geometry/*.kd`) | Role |
+| --- | --- | --- |
+| 1. Geometry & Surfaces | `subdivision`, `limit`, `limit_dice`, `limit_refine`, `limit_sample`, `patch`, `micromesh`, `microedges`, `sculpt`, `sculptor`, `strand`, `fields`, `pins`, `uv`, `tangents`, `transport`, `meshlet` | Catmull-Clark control/limit surfaces & bicubic patches, hair strands, signed fields, UV/tangent seams, attribute transport, and GPU meshlet clusters. `microedges` is the complementary edge-table/split/normal-recomputation layer backing `micromesh`'s adaptive `MicroMesh` placement and displacement; `sculpt` is the stateless per-dab `Brush`/`Sculpt` kernel while `sculptor` is the complementary stateful `Sculptor` session driver (probe, mask painting, dab log, depth fit). |
+| 2. Acceleration & Spatial | `ray`, `rayframe`, `bvh`, `bvh_pack`, `bvh_query`, `tlas`, `light_tree`, `sparse_grid`, `pick`, `depth` | Ray/frame math, preorder BVHs and compact binary packing, instanced TLAS+BLAS with shutter-time motion blur, SAOH light tree, `KVG1` NanoVDB-style sparse volume grid, and 1024-square orthographic picking/depth grids. |
+| 3. Materials & Color | `openpbr`, `pbr`, `ggx`, `fiber`, `color`, `fractal` | OpenPBR 1.1.1 closure (with 24 physical recipes and nested-dielectric medium stack), GGX/PBR/hair-fiber CPU references, color conversions, and procedural fractal height/normal perturbation. |
+| 4. Transport & Sampling | `sampling`, `volume` | Hemisphere/low-discrepancy sampling (`HemisphereSample`) and volumetric free-flight sampling (`FreeFlight`). |
+| 5. Film & Post | `film`, `post`, `bake`, `texels` | RGBA16F unpacking and PNG/APNG encoding (`film`), Rec.709 luminance/post reference, and row-major texture baking rasterization. |
+| 6. Interchange & I/O | `exr`, `exr_studio`, `glb`, `ply` | Single-part and multi-part OpenEXR 2.0+ (HALF, pure-Kuda ZIP, deep scanline, Cryptomatte 1.2.0), glTF Binary (GLB), and PLY mesh I/O. |
+
 ## What this repository no longer has
 
 The Go packages `std/web`, `std/gfx3d` and `scene3d` left the tree in version 0.12.0; [CHANGELOG.md](../CHANGELOG.md) has the list. The page loader `createScene` and the commands `kuda dev` and `kuda serve` belonged to the retired Go-based compiler. The slide renderer is now part of Shimu (`shimu slides video`).
