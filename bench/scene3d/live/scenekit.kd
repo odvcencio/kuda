@@ -22,6 +22,7 @@ const (
     ReadbackTimeSlot: f64 = 66
     ReadbackTimeTolerance: f64 = 0.00001
     ReadbackBytesPerRowAlign: f64 = 256
+    DefaultFrameHz: f64 = 120
     BoundaryEpsilonMs: f64 = 0.00000001
 )
 
@@ -360,28 +361,42 @@ func onTime(deltaMs: f64, budgetMs: f64) -> bool {
     return deltaMs <= budgetMs + BoundaryEpsilonMs
 }
 
-// Compute non-mutating count/mean/p50/p95/p99/max statistics matching main.kd stats().
-// Returns all zeros for empty input.
+// Compute non-mutating count/mean/p50/p95/p99/p999/max/within statistics matching main.kd stats().
+// Returns all zeros for empty input and avoids mean overflow on extreme finite samples.
 @export("percentileStats")
 func percentileStats(values: browser.Value) -> browser.Value {
     let env = browser.Global()
     if !values || values.length == 0 {
-        return browser.Object.{ count: 0, mean: 0, p50: 0, p95: 0, p99: 0, max: 0 }
+        return browser.Object.{ count: 0, mean: 0, p50: 0, p95: 0, p99: 0, p999: 0, max: 0, within: 0 }
     }
     let n = values.length
     let copy = env.Array.from(values)
+    let defaultBudget = 1000 / DefaultFrameHz
     var sum = 0
+    var scaledMean = 0
+    var within = 0
     for i in 0..n {
         let v = copy[i]
         require(env.Number.isFinite(v), "timing sample must be finite")
         sum += v
+        scaledMean += v / n
+        if onTime(v, defaultBudget) {
+            within += 1
+        }
     }
+    let mean = if env.Number.isFinite(sum) {
+        sum / n
+    } else {
+        scaledMean
+    }
+    require(env.Number.isFinite(mean), "timing mean overflow")
     copy.sort(|a: browser.Value, b: browser.Value| a - b)
     let m = env.Math
     let i50 = m.max(0, m.min(n - 1, m.ceil(n * 0.5) - 1))
     let i95 = m.max(0, m.min(n - 1, m.ceil(n * 0.95) - 1))
     let i99 = m.max(0, m.min(n - 1, m.ceil(n * 0.99) - 1))
-    return browser.Object.{ count: n, mean: sum / n, p50: copy[i50], p95: copy[i95], p99: copy[i99], max: copy[n - 1] }
+    let i999 = m.max(0, m.min(n - 1, m.ceil(n * 0.999) - 1))
+    return browser.Object.{ count: n, mean: mean, p50: copy[i50], p95: copy[i95], p99: copy[i99], p999: copy[i999], max: copy[n - 1], within: within }
 }
 
 // Compute frame slots due matching main.kd dueSlots(elapsed, budget, early, since).
@@ -427,10 +442,11 @@ func slowestWindow(intervals: browser.Value, windowSize: f64) -> browser.Value {
     for i in 0..n {
         let v = intervals[i]
         require(env.Number.isFinite(v) && v >= 0, "interval must be finite and non-negative")
-        span += v
         if i >= windowSize {
             span -= intervals[i - windowSize]
         }
+        span += v
+        require(env.Number.isFinite(span), "window span overflow")
         if i >= windowSize - 1 {
             if !hasWindow || span > maxSpan {
                 maxSpan = span
@@ -466,6 +482,8 @@ func recordFrame(timer: browser.Value, deltaMs: f64) -> bool {
     let env = browser.Global()
     require(timer && env.Array.isArray(timer.samples) && env.Number.isFinite(timer.budgetMs) && timer.budgetMs > 0, "invalid frame timer")
     require(env.Number.isFinite(deltaMs) && deltaMs >= 0, "frame delta must be finite and non-negative")
+    let nextTotal = timer.totalMs + deltaMs
+    require(env.Number.isFinite(nextTotal), "frame timer total overflow")
     let hit = onTime(deltaMs, timer.budgetMs)
     timer.samples.push(deltaMs)
     if hit {
@@ -473,6 +491,6 @@ func recordFrame(timer: browser.Value, deltaMs: f64) -> bool {
     } else {
         timer.lateCount += 1
     }
-    timer.totalMs += deltaMs
+    timer.totalMs = nextTotal
     return hit
 }
