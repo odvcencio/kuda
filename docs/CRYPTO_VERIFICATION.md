@@ -79,11 +79,11 @@ All five suites pass under `kuda test --require-tests`. Two pre-existing `KD3002
 `stdlib/ec_vectors_test.kd` and `stdlib/tls_vectors_test.kd` remain external test packages (`pkg ec_vectors_test` and `pkg tls_vectors_test`) importing `std.ec` and `std.tls` to exercise the public API boundaries directly.
 
 ### Release Integration
-All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_crypto_vectors.kd`](../scripts/test_kudac_crypto_vectors.kd) (`--require-tests`), which is registered in `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd` as part of the 103-suite release gate (PR `#648`).
+All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_crypto_vectors.kd`](../scripts/test_kudac_crypto_vectors.kd) (`--require-tests`), which is registered in `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd` as part of the 110-suite release gate (originally added in `#648` at 103 suites).
 
 ## Official Project Wycheproof Suite
 
-[`scripts/test_kudac_wycheproof.kd`](../scripts/test_kudac_wycheproof.kd) parses and executes every vector (`valid`, `invalid`, `acceptable`) from six unmodified JSON test files vendored from [C2SP/wycheproof](https://github.com/C2SP/wycheproof/tree/cb2308fa39a7451e03405ef4796d62dc9924d82d/testvectors_v1) (Apache-2.0, commit `cb2308fa39a7451e03405ef4796d62dc9924d82d`, attribution in [`testdata/wycheproof/NOTICE`](../testdata/wycheproof/NOTICE)):
+[`scripts/test_kudac_wycheproof.kd`](../scripts/test_kudac_wycheproof.kd) parses and executes every vector (`valid`, `invalid`, `acceptable`) from six unmodified JSON test files vendored from [C2SP/wycheproof](https://github.com/C2SP/wycheproof/tree/cb2308fa39a7451e03405ef4796d62dc9924d82d/testvectors_v1) (Apache-2.0, commit `cb2308fa39a7451e03405ef4796d62dc9924d82d`; full license text in [`testdata/wycheproof/LICENSE`](../testdata/wycheproof/LICENSE) and attribution in [`testdata/wycheproof/NOTICE`](../testdata/wycheproof/NOTICE)):
 
 | Vector File | Kuda API Exercised | `valid` | `invalid` | `acceptable` | Total | Failed |
 |---|---|---:|---:|---:|---:|---:|
@@ -99,7 +99,7 @@ All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_
 
 For `x25519_test.json`, `acceptable` vectors flagged `LowOrderPublic` or `ZeroSharedSecret` (31 vectors) must be rejected per RFC 8446 §7.4.2; the harness additionally asserts Kuda's contract that `std.x25519.Shared` leaves the output buffer all-zero on rejection (RFC 8446 §7.4.2 requires aborting on an all-zero secret, without prescribing caller buffer contents). The remaining 223 `acceptable` vectors (`Twist`, `NonCanonicalPublic`) must succeed and match the RFC 7748 shared secret byte-for-byte.
 
-Both `scripts/test_kudac_wycheproof.kd` and `scripts/test_kudac_crypto_diff.kd` are standalone suites and are not yet registered in `scripts/run_suites.kd` or `scripts/package_selfhost_native.kd` (deferred to post-merge Wave B integration).
+Both `scripts/test_kudac_wycheproof.kd` and `scripts/test_kudac_crypto_diff.kd` are registered in `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd` as part of the 110-suite release gate (`v0.26.0`, `#727`).
 
 ```sh
 kuda run scripts/test_kudac_wycheproof.kd
