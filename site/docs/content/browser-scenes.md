@@ -248,6 +248,7 @@ Water options passed to `water.create(device, options)`:
 | `x`, `z` | `0`, `0` | Minimum corner of the water patch in metres |
 | `cell`, `depth` | `0.028`, `0.018` | Cell spacing and mean water depth in metres |
 | `hz`, `damping` | `120`, `1.6` | Fixed solver steps per second and exponential decay rate (`0` disables decay) |
+| `batchTicks` | `1` | Maximum ticks per `stepBatch` call, from 1 to 12. Each slot reserves 2 KiB for contacts. |
 
 :::warning
 Creation enforces the CFL stability condition: keep `9.81 * depth / (cell * hz)² < 0.5`. If you shrink `cell` or increase `depth`, raise `hz` or `water.create` rejects the configuration.
@@ -257,6 +258,8 @@ Choose one clock per field:
 
 - **Scene clock:** Call `water.drop(field, x, z, radius, height)` for each contact and `water.advance(field, encoder, elapsedSeconds)` inside `world.onEncode`. After a pause, at most 12 ticks run per frame, applying queued contacts on the last tick. A full queue returns `false` from `drop`.
 - **Simulation clock:** Call `water.step(field, encoder, impacts)` once per tick with a `Float32Array` of up to 128 `(x, z, radius, height)` tuples. Submit the command buffer before the next call because the field reuses its upload buffer.
+
+For two ticks per draw, set `batchTicks: 2` in `water.create`. Call `water.stepBatch(field, encoder, [rain, footfall])` with one `Float32Array` per tick, oldest first. Each array can hold up to 128 contacts. An empty array advances the waves without a new impact. Kuda validates all inputs before recording the ticks in one compute pass. Submit the encoder before the next step or batch on that field.
 
 Custom shaders can sample `field.view` (an `rgba16float` texture holding X slope, Z slope, height in metres, and vertical speed in m/s) using `field.bounds` (`minX`, `minZ`, `spanX`, `spanZ`). When tearing down, destroy in reverse dependency order: `scene.destroy(world)`, then `water.destroy(field)`, then `device.destroy()`.
 

@@ -1,0 +1,130 @@
+pkg water
+
+import x.browser
+
+func recorder() -> browser.Value {
+    let env = browser.Global()
+    if !env.GPUBufferUsage {
+        env.GPUBufferUsage = browser.Object.{ STORAGE: 1, COPY_DST: 2 }
+        env.GPUTextureUsage = browser.Object.{ STORAGE_BINDING: 1, TEXTURE_BINDING: 2, COPY_SRC: 4 }
+    }
+    let log = browser.Object.{ writes: 0, passes: 0, ends: 0, draws: [], freed: 0 }
+    let limits = browser.Object.{ maxBufferSize: 65536, maxStorageBufferBindingSize: 65536, maxTextureDimension2D: 256, maxComputeWorkgroupsPerDimension: 256 }
+    let dev = browser.Object.{ limits: limits, queue: browser.Object.{  } }
+    dev.createBuffer = |options: browser.Value| {
+        return browser.Object.{ size: options.size, createView: || true, destroy: || {
+            log.freed += 1
+        } }
+    }
+    dev.createTexture = dev.createBuffer
+    dev.createShaderModule = |opts: browser.Value| opts
+    dev.createComputePipeline = |opts: browser.Value| {
+        return browser.Object.{ name: opts.compute.entryPoint, getBindGroupLayout: |index: f64| index }
+    }
+    dev.createBindGroup = |opts: browser.Value| opts
+    dev.queue.writeBuffer = |dst: browser.Value, offset: f64, source: browser.Value, start: f64, bytes: f64| {
+        log.writes += 1
+        log.data = browser.New(env.Float32Array, source, start, bytes / 4).slice()
+    }
+    let pass = browser.Object.{  }
+    pass.setPipeline = |p: browser.Value| {
+        pass.name = p.name
+    }
+    pass.setBindGroup = |index: f64, group: browser.Value| {
+        pass.input = group.entries[0].resource
+        pass.output = group.entries[1].resource
+    }
+    pass.dispatchWorkgroups = |x: f64, y: f64| {
+        log.draws.push(browser.Object.{ name: pass.name, input: pass.input, output: pass.output, x: x })
+    }
+    pass.end = || {
+        log.ends += 1
+    }
+    log.encoder = browser.Object.{ beginComputePass: |desc: browser.Value| {
+        log.passes += 1
+        return pass
+    } }
+    log.device = dev
+    return log
+}
+
+test "batch preserves a quiet tick and alternates the water grids in one pass" {
+    let log = recorder()
+    let f = create(log.device, browser.Object.{ width: 32, height: 16, batchTicks: 3 })
+    let floats = browser.Global().Float32Array
+    let first = browser.New(floats, [0.1, 0.2, 0.05, -0.012])
+    let last = browser.New(floats, [0.3, 0.1, 0.07, 0.002, 0.2, 0.1, 0.04, -0.003])
+    stepBatch(f, log.encoder, [first, browser.New(floats, 0), last])
+    let d = log.draws
+    assert(log.passes == 1 && log.ends == 1 && log.writes == 1 && d.length == 5)
+    assert(d[0].name == "scatter" && d[0].x == 1 && d[0].input.offset == 0)
+    assert(d[3].name == "scatter" && d[3].x == 2 && d[3].input.offset == 4096)
+    assert(log.data.length == 1032 && log.data[3] < 0 && log.data[1027] > 0 && log.data[1031] < 0)
+    assert(d[0].output.buffer == d[1].input.buffer && d[3].output.buffer == d[4].input.buffer)
+    assert(d[1].output.buffer == d[2].input.buffer && d[2].output.buffer == d[4].input.buffer)
+    step(f, log.encoder, first)
+    assert(d[4].output.buffer == d[5].output.buffer && d[5].input.offset == 0)
+    assert(log.data.length == 4 && log.writes == 2 && f.index == 0)
+    destroy(f)
+    destroy(f)
+    assert(log.freed == 4)
+}
+
+test "invalid batches leave the queue and field untouched" {
+    let log = recorder()
+    let env = browser.Global()
+    let a = browser.New(env.Float32Array, [0.1, 0.2, 0.04, -0.01])
+    let bad = browser.New(env.Float32Array, [0.1, 0.2, env.NaN, 0.01])
+    let f = create(log.device, browser.Object.{ width: 32, height: 16, batchTicks: 2 })
+    for ticks in [[], [a, a, a], [a, bad], [a, browser.New(env.Float32Array, 3)], [a, browser.New(env.Float32Array, 516)], [a, []]] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            stepBatch(f, log.encoder, ticks)
+            return false
+        }, |error: browser.Value| true)
+        assert(rejected && log.writes == 0 && log.passes == 0 && f.index == 0)
+    }
+    let empty = browser.New(env.Float32Array, 0)
+    stepBatch(f, log.encoder, [empty, empty])
+    assert(log.writes == 0 && log.passes == 1 && log.ends == 1 && log.draws.length == 2)
+    destroy(f)
+    let closed = browser.Try(|unused: browser.Value| {
+        stepBatch(f, log.encoder, [a])
+        return false
+    }, |error: browser.Value| error.message.includes("closed water"))
+    assert(closed && log.writes == 0 && log.passes == 1)
+}
+
+test "the batch limit defaults to one and accepts at most twelve ticks" {
+    let log = recorder()
+    let env = browser.Global()
+    for size in [0, -1, 1.25, 13, env.NaN] {
+        let rejected = browser.Try(|unused: browser.Value| {
+            create(log.device, browser.Object.{ width: 32, height: 16, batchTicks: size })
+            return false
+        }, |error: browser.Value| error.message.includes("water ticks"))
+        assert(rejected)
+    }
+    let f = create(log.device, browser.Object.{ width: 32, height: 16 })
+    let quiet = browser.New(env.Float32Array, 0)
+    let tooMany = browser.Try(|unused: browser.Value| {
+        stepBatch(f, log.encoder, [quiet, quiet])
+        return false
+    }, |error: browser.Value| error.message.includes("batchTicks"))
+    assert(tooMany && f.impulses.size == 2048)
+    destroy(f)
+    let wide = create(log.device, browser.Object.{ width: 32, height: 16, batchTicks: 12 })
+    let ticks = []
+    for i in 0..11 {
+        ticks.push(quiet)
+    }
+    let impacts = browser.New(env.Float32Array, 512)
+    for i in 0..128 {
+        impacts.set([0.2, 0.1, 0.07, 0.01], 4 * i)
+    }
+    ticks.push(impacts)
+    stepBatch(wide, log.encoder, ticks)
+    assert(log.passes == 1 && log.ends == 1 && log.draws.length == 13)
+    assert(log.data.byteLength == wide.impulses.size && log.draws[11].x == 128)
+    assert(log.draws[11].input.offset == 11 * 2048 && wide.index == 0)
+    destroy(wide)
+}

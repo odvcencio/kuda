@@ -5,7 +5,10 @@ pkg water
 
 import x.browser
 
-const MaxImpulses = 128
+const (
+    MaxImpulses = 128
+    MaxTicks = 12
+)
 
 func require(ok: browser.Value, message: str) {
     if !ok {
@@ -30,7 +33,9 @@ func setup(f: browser.Value, wave: f64, diffusion: f64, decay: f64) {
     let d = f.device
     let bytes = f.width * f.height * 12
     let states = [buffer(f, bytes, u.STORAGE), buffer(f, bytes, u.STORAGE)]
-    f.upload = browser.New(env.Float32Array, 4 * MaxImpulses)
+    f.upload = browser.New(env.Float32Array, 4 * MaxImpulses * f.batchTicks)
+    f.counts = browser.New(env.Uint32Array, f.batchTicks)
+    f.groups = browser.New(env.Uint32Array, f.batchTicks)
     f.pending = browser.New(env.Float32Array, 4 * MaxImpulses)
     f.quiet = f.pending.subarray(0, 0)
     f.count = 0
@@ -48,11 +53,19 @@ func setup(f: browser.Value, wave: f64, diffusion: f64, decay: f64) {
     f.advance = d.createComputePipeline(browser.Object.{ layout: "auto", compute: integrate })
     f.sources = browser.Array()
     f.grids = browser.Array()
+    let layout = f.scatter.getBindGroupLayout(0)
+    for slot in 0..f.batchTicks {
+        let input = binding(0, f.impulses)
+        input.resource.offset = slot * 16 * MaxImpulses
+        input.resource.size = 16 * MaxImpulses
+        for i in 0..2 {
+            let hits = [input, binding(1, states[i])]
+            f.sources.push(d.createBindGroup(browser.Object.{ layout: layout, entries: hits }))
+        }
+    }
     for i in 0..2 {
-        let hits = [binding(0, f.impulses), binding(1, states[i])]
         let view = browser.Object.{ binding: 4, resource: f.view }
         let cells = [binding(2, states[i]), binding(3, states[1 - i]), view]
-        f.sources.push(d.createBindGroup(browser.Object.{ layout: f.scatter.getBindGroupLayout(0), entries: hits }))
         f.grids.push(d.createBindGroup(browser.Object.{ layout: f.advance.getBindGroupLayout(0), entries: cells }))
     }
 }
@@ -73,6 +86,8 @@ func create(device: browser.Value, options: browser.Value) -> browser.Value {
     let depth = cfg.depth ?? 0.018
     let hz = cfg.hz ?? 120
     let damping = cfg.damping ?? 1.6
+    let batchTicks = cfg.batchTicks ?? 1
+    require(env.Number.isSafeInteger(batchTicks) && batchTicks >= 1 && batchTicks <= MaxTicks && batchTicks * 16 * MaxImpulses <= limit.maxBufferSize, "expected 1 to 12 water ticks per batch")
     require(env.Number.isSafeInteger(w) && env.Number.isSafeInteger(h) && w >= 2 && h >= 2 && m.max(w, h) <= limit.maxTextureDimension2D, "invalid water grid dimensions")
     let gx = m.ceil(w / 16)
     let gz = m.ceil(h / 8)
@@ -91,6 +106,7 @@ func create(device: browser.Value, options: browser.Value) -> browser.Value {
     let diffusion = m.fround(m.min(0.1 * c, 0.25 * (0.5 - wave)))
     let decay = m.exp(-damping / hz)
     let f = browser.Object.{ device: device, width: w, height: h, cell: cell, depth: depth, hz: hz, damping: damping, bounds: [x, z, w * cell, h * cell], gx: gx, gz: gz, index: 0, closed: false, owned: browser.Array(), pass: browser.Object.{ label: "water" } }
+    f.batchTicks = batchTicks
     browser.Try(|start: browser.Value| {
         setup(f, wave, diffusion, decay)
     }, |error: browser.Value| {
@@ -100,16 +116,14 @@ func create(device: browser.Value, options: browser.Value) -> browser.Value {
     return f
 }
 
-// Record one tick per queue submission. Submit the encoder before the
-// next step, since all impulses share a single upload buffer. Pass an
-// empty Float32Array for a quiet tick. Each tuple is (x,z,radius,height).
-@export("step")
-func step(f: browser.Value, encoder: browser.Value, impulses: browser.Value) {
+// Pack the whole batch before touching the queue or the field's clock.
+// Each dispatch sees its own slice even when later ticks also have rain.
+func pack(f: browser.Value, slot: f64, impulses: browser.Value) {
     let env = browser.Global()
     let m = env.Math
-    require(!f.closed, "closed water field")
     require(impulses && impulses.constructor == env.Float32Array && impulses.length % 4 == 0 && impulses.length <= 4 * MaxImpulses, "expected up to 128 water impulse tuples")
     let packed = f.upload
+    let base = slot * 4 * MaxImpulses
     var count = 0
     var groups = 1
     for i in 0..(impulses.length / 4) {
@@ -126,28 +140,66 @@ func step(f: browser.Value, encoder: browser.Value, impulses: browser.Value) {
             continue
         }
         let k = 1 - 0.25 / (radius * radius)
-        packed[4 * count] = x
-        packed[4 * count + 1] = z
-        packed[4 * count + 2] = radius
-        packed[4 * count + 3] = m.max(-1, m.min(1, amplitude)) / (k * k * k)
+        let at = base + 4 * count
+        packed[at] = x
+        packed[at + 1] = z
+        packed[at + 2] = radius
+        packed[at + 3] = m.max(-1, m.min(1, amplitude)) / (k * k * k)
         let side = m.ceil(2 * radius) + 2
         groups = m.max(groups, m.min(32, m.ceil(side * side / 64)))
         count += 1
     }
-    if count > 0 {
-        f.device.queue.writeBuffer(f.impulses, 0, packed.buffer, 0, count * 16)
+    f.counts[slot] = count
+    f.groups[slot] = groups
+}
+
+func record(f: browser.Value, encoder: browser.Value, ticks: f64) {
+    var bytes = 0
+    for slot in 0..ticks {
+        if f.counts[slot] > 0 {
+            bytes = (slot * MaxImpulses + f.counts[slot]) * 16
+        }
+    }
+    if bytes > 0 {
+        f.device.queue.writeBuffer(f.impulses, 0, f.upload.buffer, 0, bytes)
     }
     let pass = encoder.beginComputePass(f.pass)
-    if count > 0 {
-        pass.setPipeline(f.scatter)
-        pass.setBindGroup(0, f.sources[f.index])
-        pass.dispatchWorkgroups(count, groups)
+    var grid = f.index
+    for slot in 0..ticks {
+        if f.counts[slot] > 0 {
+            pass.setPipeline(f.scatter)
+            pass.setBindGroup(0, f.sources[2 * slot + grid])
+            pass.dispatchWorkgroups(f.counts[slot], f.groups[slot])
+        }
+        pass.setPipeline(f.advance)
+        pass.setBindGroup(0, f.grids[grid])
+        pass.dispatchWorkgroups(f.gx, f.gz)
+        grid = 1 - grid
     }
-    pass.setPipeline(f.advance)
-    pass.setBindGroup(0, f.grids[f.index])
-    pass.dispatchWorkgroups(f.gx, f.gz)
     pass.end()
-    f.index = 1 - f.index
+    f.index = grid
+}
+
+// Submit the encoder before the next step or batch on this field.
+// Each tuple is (x,z,radius,height). An empty Float32Array is a quiet tick.
+@export("step")
+func step(f: browser.Value, encoder: browser.Value, impulses: browser.Value) {
+    require(!f.closed, "closed water field")
+    pack(f, 0, impulses)
+    record(f, encoder, 1)
+}
+
+// Give each tick a separate Float32Array, oldest first. Reserve the
+// maximum batch length in create so catch-up needs no GPU allocations.
+@export("stepBatch")
+func stepBatch(f: browser.Value, encoder: browser.Value, ticks: browser.Value) {
+    require(!f.closed, "closed water field")
+    require(browser.Global().Array.isArray(ticks) && ticks.length >= 1 && ticks.length <= f.batchTicks, "expected 1 to batchTicks water inputs")
+    let n = ticks.length
+    for slot in 0..n {
+        pack(f, slot, ticks[slot])
+    }
+    record(f, encoder, n)
 }
 
 // Queue a world-space impact for the next clock tick. A full queue
@@ -185,7 +237,7 @@ func advance(f: browser.Value, encoder: browser.Value, seconds: f64) {
         return
     }
     if f.tick >= 0 {
-        let missed = env.Math.min(11, tick - f.tick - 1)
+        let missed = env.Math.min(MaxTicks - 1, tick - f.tick - 1)
         for i in 0..missed {
             step(f, encoder, f.quiet)
         }
