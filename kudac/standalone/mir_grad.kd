@@ -3,7 +3,7 @@ pkg main
 // Compile-time reverse-mode SSA automatic differentiation on MIR (`@grad`).
 //
 // Each `@grad` function `func f(x0: T, ..., x_{k-1}: T) -> T` (T in {f32, f64},
-// 1 <= k <= 8, pure with zero `uses` rows) can be differentiated with:
+// 1 <= k <= 16, pure with zero `uses` rows) can be differentiated with:
 //   - `@grad_of(f, x0, ...)`        -> T (k == 1) or (T, ..., T) (k >= 2)
 //   - `@value_and_grad(f, x0, ...)` -> (T, T) (k == 1) or (T, (T, ..., T)) (k >= 2)
 //
@@ -16,7 +16,7 @@ const (
     GradMaxInsts: usize = 4096
     GradMaxBlocks: usize = 256
     GradMaxArgs: usize = 8192
-    GradMaxParams: usize = 8
+    GradMaxParams: usize = 16
 )
 
 struct GradEntry {
@@ -95,6 +95,14 @@ var grAbsPart: [GradMaxInsts]bool // intermediate MBits/MAnd of math.abs idiom
 
 var grAbsArg: [GradMaxInsts]usize // primal float operand of math.abs idiom
 
+var grBitsMatchedUses: [GradMaxInsts]usize // matched uses of MBits(U32/U64, x)
+
+var grBoundIsEq: [GradMaxInsts]bool // eqVal MBits node from mirBound (min/max)
+
+var grBoundA: [GradMaxInsts]usize // primal float operand a of mirBound eqVal
+
+var grBoundB: [GradMaxInsts]usize // primal float operand b of mirBound eqVal
+
 var grCallKind: [GradMaxInsts]u8 // builtin/nested kind for MCall
 
 var grCallTarget: [GradMaxInsts]usize // companion or nested VJP Routine
@@ -156,6 +164,7 @@ const (
     GCAcos: u8 = 10
     GCHypot: u8 = 11
     GCNested: u8 = 12
+    GCClamp: u8 = 13
 )
 
 func gradMark(d: usize, attrStart: usize, name: usize) {
@@ -316,7 +325,7 @@ func gradValidateDecl(d: usize, at: usize) -> usize uses /io/stderr:wo, /io/stdo
         errorAt(at, join("KD2602 @grad function ", name, " must return f32 or f64"))
     }
     if funcs[f].args < 1 || funcs[f].args > GradMaxParams {
-        errorAt(at, join("KD2602 @grad function ", name, " must take between 1 and 8 scalar parameters"))
+        errorAt(at, join("KD2602 @grad function ", name, " must take between 1 and 16 scalar parameters"))
     }
     for j in 0..funcs[f].args {
         if formal[funcs[f].firstArg + j].ty != ret {
@@ -711,13 +720,18 @@ func grIsAllowedBuiltin(cns: usize, cd: usize, cname: str, retTy: usize, nargs: 
         }
         return nargs == 2 && cname == join("math_hypot", suffix, "")
     }
-    if packagePath[cns] == "std.math" && nargs == 1 && !gradHasUsesClause(cd) {
+    if packagePath[cns] == "std.math" && !gradHasUsesClause(cd) {
         let fsuf = if retTy == F32 {
             "F32"
         } else {
             "F64"
         }
-        return cname == join("Exp", fsuf, "") || cname == join("Log", fsuf, "") || cname == join("Tanh", fsuf, "") || cname == join("Sqrt", fsuf, "") || cname == join("Sin", fsuf, "") || cname == join("Cos", fsuf, "")
+        if nargs == 1 {
+            return cname == join("Exp", fsuf, "") || cname == join("Log", fsuf, "") || cname == join("Tanh", fsuf, "") || cname == join("Sqrt", fsuf, "") || cname == join("Sin", fsuf, "") || cname == join("Cos", fsuf, "")
+        }
+        if nargs == 3 {
+            return cname == join("Clamp", fsuf, "")
+        }
     }
     return false
 }
@@ -773,6 +787,10 @@ func grSnapshotAndCheckDAG() uses /io/stderr:wo, /io/stdout:wo {
         grParamIdx[i] = 0
         grAbsPart[i] = false
         grAbsArg[i] = 0
+        grBitsMatchedUses[i] = 0
+        grBoundIsEq[i] = false
+        grBoundA[i] = 0
+        grBoundB[i] = 0
         grCallKind[i] = GCNone
         grCallTarget[i] = 0
         grCallResultSlot[i] = 0
@@ -921,6 +939,12 @@ func grClassifyCall(i: usize) uses /io/stderr:wo, /io/stdout:wo {
             }
         }
     }
+    if packagePath[cns] == "std.math" && nargs == 3 && !gradHasUsesClause(cd) {
+        if cname == join("Clamp", fsuf, "") && funcs[callee].args == 3 && funcs[callee].result == retTy && formal[funcs[callee].firstArg].ty == retTy && formal[funcs[callee].firstArg + 1].ty == retTy && formal[funcs[callee].firstArg + 2].ty == retTy {
+            grCallKind[i] = GCClamp
+            return
+        }
+    }
     // 3. Check nested @grad callee.
     if gradMarked[cd] {
         let valid = gradValidateDecl(cd, grCallAt)
@@ -967,7 +991,7 @@ func grMatchAbsPattern(i: usize) -> bool {
     } else {
         return false
     }
-    if bitsNode == 0 || grInsts[bitsNode].op != MBits || grInsts[bitsNode].ty != intTy || grUseCount[bitsNode] != 1 {
+    if bitsNode == 0 || grInsts[bitsNode].op != MBits || grInsts[bitsNode].ty != intTy {
         return false
     }
     let x = grInsts[bitsNode].a
@@ -975,8 +999,196 @@ func grMatchAbsPattern(i: usize) -> bool {
         return false
     }
     grAbsPart[cleared] = true
-    grAbsPart[bitsNode] = true
+    grBitsMatchedUses[bitsNode] += 1
     grAbsArg[i] = x
+    return true
+}
+
+func grUnwrapBoundOperand(op: usize, bt: usize, ty: usize, outFloat: &mut usize, outBitsNode: &mut usize, outConstBits: &mut usize, outHasConst: &mut bool) -> bool {
+    if op == 0 {
+        return false
+    }
+    if grInsts[op].op == MBits && grInsts[op].ty == bt {
+        let fv = grInsts[op].a
+        if fv == 0 || grInsts[fv].ty != ty {
+            return false
+        }
+        * outFloat = fv
+        * outBitsNode = op
+        * outHasConst = false
+        return true
+    }
+    if grInsts[op].op == MConst && grInsts[op].ty == bt {
+        *outFloat = 0
+        * outBitsNode = 0
+        * outConstBits = grInsts[op].n
+        * outHasConst = true
+        return true
+    }
+    return false
+}
+
+func grFloatConstBitsMatch(node: usize, ty: usize, rawBits: usize) -> bool {
+    if node == 0 || grInsts[node].op != MConst || grInsts[node].ty != ty {
+        return false
+    }
+    if ty == F64 {
+        return grInsts[node].n == rawBits
+    }
+    return (grInsts[node].n & 0xffffffff) == (rawBits & 0xffffffff)
+}
+
+func grMatchBoundEq(i: usize) -> bool {
+    let op = grInsts[i].op
+    let ty = grInsts[i].ty
+    if op != MBits || (ty != F64 && ty != F32) {
+        return false
+    }
+    let bt = if ty == F32 {
+        U32
+    } else {
+        U64
+    }
+    let inner = grInsts[i].a
+    if inner == 0 || grInsts[inner].ty != bt {
+        return false
+    }
+    var fa: usize
+    var fb: usize
+    var ba: usize
+    var bb: usize
+    var caBits: usize
+    var cbBits: usize
+    var hasCa = false
+    var hasCb = false
+    var innerIsComb = false
+    var isConstOnly = false
+    let iop = grInsts[inner].op
+    if (iop == MOr || iop == MAnd) && grUseCount[inner] == 1 {
+        if !grUnwrapBoundOperand(grInsts[inner].a, bt, ty, &mut fa, &mut ba, &mut caBits, &mut hasCa) {
+            return false
+        }
+        if !grUnwrapBoundOperand(grInsts[inner].b, bt, ty, &mut fb, &mut bb, &mut cbBits, &mut hasCb) {
+            return false
+        }
+        if fa == 0 && fb == 0 {
+            isConstOnly = true
+        } else if (fa == 0 || grInsts[fa].op == MConst) && (fb == 0 || grInsts[fb].op == MConst) {
+            isConstOnly = true
+        }
+        innerIsComb = true
+    } else if iop == MBits {
+        let fv = grInsts[inner].a
+        if fv == 0 || grInsts[fv].ty != ty {
+            return false
+        }
+        fa = fv
+        ba = inner
+        if grInsts[fa].op == MConst {
+            isConstOnly = true
+        }
+    } else {
+        return false
+    }
+    if isConstOnly {
+        if innerIsComb {
+            grAbsPart[inner] = true
+            if ba != 0 {
+                grBitsMatchedUses[ba] += 1
+            }
+            if bb != 0 {
+                grBitsMatchedUses[bb] += 1
+            }
+        } else {
+            grBitsMatchedUses[ba] += 1
+        }
+        grBoundIsEq[i] = true
+        grBoundA[i] = 0
+        grBoundB[i] = 0
+        return true
+    }
+    // Verify soundness: eqVal may only be consumed as the true arm of MPick
+    // instructions guarded by MFcmp(==, lhs, rhs) matching the bound operands.
+    var seenUses: usize
+    var eqSelf = false
+    var eqOther = false
+    for k in 0..grPlaced {
+        var u = grBlocks[grOrder[k]].first
+        while u != 0 {
+            let uop = grInsts[u].op
+            let um = mirUses(uop)
+            if (um & UseA) != 0 && grInsts[u].a == i {
+                if uop != MPick {
+                    return false
+                }
+                let cond = grInsts[u].c
+                if cond == 0 || grInsts[cond].op != MFcmp || grInsts[cond].s != 4 {
+                    return false
+                }
+                let lhs = grInsts[cond].a
+                let rhs = grInsts[cond].b
+                var ok = false
+                if innerIsComb {
+                    if !hasCa && !hasCb {
+                        ok = (lhs == fa && rhs == fb) || (lhs == fb && rhs == fa)
+                    } else if !hasCa && hasCb {
+                        ok = (lhs == fa && grFloatConstBitsMatch(rhs, ty, cbBits)) || (rhs == fa && grFloatConstBitsMatch(lhs, ty, cbBits))
+                    } else if hasCa && !hasCb {
+                        ok = (lhs == fb && grFloatConstBitsMatch(rhs, ty, caBits)) || (rhs == fb && grFloatConstBitsMatch(lhs, ty, caBits))
+                    }
+                } else {
+                    if lhs == fa && rhs == fa {
+                        ok = true
+                        eqSelf = true
+                    } else if lhs == fa && grInsts[rhs].op == MConst && grInsts[rhs].ty == ty {
+                        ok = true
+                        eqOther = true
+                    } else if rhs == fa && grInsts[lhs].op == MConst && grInsts[lhs].ty == ty {
+                        ok = true
+                        eqOther = true
+                    }
+                }
+                if !ok {
+                    return false
+                }
+                seenUses += 1
+            }
+            if (um & UseB) != 0 && grInsts[u].b == i {
+                return false
+            }
+            if (um & UseC) != 0 && grInsts[u].c == i {
+                return false
+            }
+            if uop == MPhi || uop == MCall {
+                for idx in grInsts[u].a..grInsts[u].a + grInsts[u].b {
+                    if grArgs[idx] == i {
+                        return false
+                    }
+                }
+            }
+            u = grInsts[u].next
+        }
+    }
+    if seenUses == 0 || seenUses != grUseCount[i] || (eqSelf && eqOther) {
+        return false
+    }
+    if innerIsComb {
+        grAbsPart[inner] = true
+        if ba != 0 {
+            grBitsMatchedUses[ba] += 1
+        }
+        if bb != 0 {
+            grBitsMatchedUses[bb] += 1
+        }
+    } else {
+        grBitsMatchedUses[ba] += 1
+        if eqSelf {
+            fb = fa
+        }
+    }
+    grBoundIsEq[i] = true
+    grBoundA[i] = fa
+    grBoundB[i] = fb
     return true
 }
 
@@ -1011,7 +1223,9 @@ func grValidatePrimal() uses /io/stderr:wo, /io/stdout:wo {
                 grParamIdx[i] = pIdx as u8
             }
             if grInsts[i].op == MBits && (grInsts[i].ty == F64 || grInsts[i].ty == F32) {
-                let _ok = grMatchAbsPattern(i)
+                if !grMatchAbsPattern(i) {
+                    let _ok = grMatchBoundEq(i)
+                }
             }
             if grInsts[i].op == MCall {
                 let callee = grInsts[i].n
@@ -1055,13 +1269,23 @@ func grValidatePrimal() uses /io/stderr:wo, /io/stdout:wo {
             i = grInsts[i].next
         }
     }
+    // Mark integer MBits nodes as idiom parts only when every use belongs to a verified abs/min/max pattern.
+    for k in 0..grPlaced {
+        var i = grBlocks[grOrder[k]].first
+        while i != 0 {
+            if grInsts[i].op == MBits && (grInsts[i].ty == U64 || grInsts[i].ty == U32) && grBitsMatchedUses[i] > 0 && grBitsMatchedUses[i] == grUseCount[i] {
+                grAbsPart[i] = true
+            }
+            i = grInsts[i].next
+        }
+    }
     // Second pass: verify every reachable instruction is in the differentiable fragment.
     for k in 0..grPlaced {
         var i = grBlocks[grOrder[k]].first
         while i != 0 {
             let op = grInsts[i].op
             let ty = grInsts[i].ty
-            if grParamIdx[i] != 0 || grAbsPart[i] || grAbsArg[i] != 0 || grCallRetOf[i] != 0 || grCallFrame[i] || grRetStore[i] {
+            if grParamIdx[i] != 0 || grAbsPart[i] || grAbsArg[i] != 0 || grBoundIsEq[i] || grCallRetOf[i] != 0 || grCallFrame[i] || grRetStore[i] {
                 i = grInsts[i].next
                 continue
             }
@@ -1194,6 +1418,21 @@ func grComputeNeeded() {
             }
             continue
         }
+        if grBoundIsEq[x] {
+            let ba = grBoundA[x]
+            let bb = grBoundB[x]
+            if grIsDiffFloat(ba) && !grNeeded[ba] {
+                grNeeded[ba] = true
+                stack[sp] = ba
+                sp += 1
+            }
+            if grIsDiffFloat(bb) && !grNeeded[bb] {
+                grNeeded[bb] = true
+                stack[sp] = bb
+                sp += 1
+            }
+            continue
+        }
         if grCallRetOf[x] != 0 {
             let c = grCallRetOf[x]
             for idx in grInsts[c].a..grInsts[c].a + grInsts[c].b {
@@ -1231,7 +1470,20 @@ func grComputeNeeded() {
         if op == MAdd || op == MSub || op == MMul || op == MDiv || op == MPick {
             let a = grInsts[x].a
             let bb = grInsts[x].b
-            if grIsDiffFloat(a) && !grNeeded[a] {
+            if op == MPick && grBoundIsEq[a] {
+                let bda = grBoundA[a]
+                let bdb = grBoundB[a]
+                if grIsDiffFloat(bda) && !grNeeded[bda] {
+                    grNeeded[bda] = true
+                    stack[sp] = bda
+                    sp += 1
+                }
+                if grIsDiffFloat(bdb) && !grNeeded[bdb] {
+                    grNeeded[bdb] = true
+                    stack[sp] = bdb
+                    sp += 1
+                }
+            } else if grIsDiffFloat(a) && !grNeeded[a] {
                 grNeeded[a] = true
                 stack[sp] = a
                 sp += 1
@@ -1368,7 +1620,16 @@ func grDiffCall(b: usize, i: usize, valInst: usize, dv: usize) uses /io/stderr:w
     }
     if kind == GCLog {
         let xv = grLoadPrimal(b, a0)
-        grAddAdj(b, a0, grEmitBin(b, MDiv, ty, dv, xv))
+        let zero = grTypedConst(ty, 0.0)
+        let isNeg = grEmitFcmp(b, 2, xv, zero)
+        let raw = grEmitBin(b, MDiv, ty, dv, xv)
+        let qnanBits: usize = if ty == F32 {
+            0x7fc00000
+        } else {
+            0x7ff8000000000000
+        }
+        let qnan = grEmitConst(ty, qnanBits)
+        grAddAdj(b, a0, grEmitPick(b, ty, qnan, raw, isNeg))
         return
     }
     if kind == GCTanh {
@@ -1453,6 +1714,36 @@ func grDiffCall(b: usize, i: usize, valInst: usize, dv: usize) uses /io/stderr:w
         if grIsDiffFloat(a1) {
             let x1 = grLoadPrimal(b, a1)
             grAddAdj(b, a1, grEmitScaledDiv(b, ty, dv, x1, pv))
+        }
+        return
+    }
+    if kind == GCClamp {
+        let a1 = grArgs[grInsts[i].a + 1]
+        let a2 = grArgs[grInsts[i].a + 2]
+        let xv = grLoadPrimal(b, a0)
+        let lov = grLoadPrimal(b, a1)
+        let hiv = grLoadPrimal(b, a2)
+        let zero = grTypedConst(ty, 0.0)
+        let loNaN = grEmitFcmp(b, 5, lov, lov)
+        let hiNaN = grEmitFcmp(b, 5, hiv, hiv)
+        let anyNaN = grEmitBin(b, MOr, Bool, loNaN, hiNaN)
+        let below = grEmitFcmp(b, 2, xv, lov)
+        let above = grEmitFcmp(b, 7, xv, hiv)
+        let notAnyNaN = grEmitBin(b, MXor, Bool, anyNaN, mirNumberOf(1))
+        let notBelow = grEmitBin(b, MXor, Bool, below, mirNumberOf(1))
+        if grIsDiffFloat(a1) {
+            let takeLo = grEmitBin(b, MOr, Bool, anyNaN, below)
+            grAddAdj(b, a1, grEmitPick(b, ty, dv, zero, takeLo))
+        }
+        if grIsDiffFloat(a2) {
+            let notBelowAndAbove = grEmitBin(b, MAnd, Bool, notBelow, above)
+            let takeHi = grEmitBin(b, MOr, Bool, anyNaN, notBelowAndAbove)
+            grAddAdj(b, a2, grEmitPick(b, ty, dv, zero, takeHi))
+        }
+        if grIsDiffFloat(a0) {
+            let notAbove = grEmitBin(b, MXor, Bool, above, mirNumberOf(1))
+            let takeX = grEmitBin(b, MAnd, Bool, notAnyNaN, grEmitBin(b, MAnd, Bool, notBelow, notAbove))
+            grAddAdj(b, a0, grEmitPick(b, ty, dv, zero, takeX))
         }
         return
     }
@@ -1543,6 +1834,23 @@ func grDiffInst(i: usize) uses /io/stderr:wo, /io/stdout:wo {
     let bb = grInsts[i].b
     if grAbsArg[i] != 0 {
         grEmitAbsAdj(grCurBlock, grAbsArg[i], dv, ty)
+    } else if grBoundIsEq[i] {
+        let ba = grBoundA[i]
+        let bb = grBoundB[i]
+        if !grFloatBitsIs(dv, ty, 0.0) {
+            if ba != 0 && ba == bb {
+                grAddAdj(grCurBlock, ba, dv)
+            } else {
+                let half = grTypedConst(ty, 0.5)
+                let halfDv = grEmitBin(grCurBlock, MMul, ty, dv, half)
+                if grIsDiffFloat(ba) {
+                    grAddAdj(grCurBlock, ba, halfDv)
+                }
+                if grIsDiffFloat(bb) {
+                    grAddAdj(grCurBlock, bb, halfDv)
+                }
+            }
+        }
     } else if op == MAdd {
         grAddAdj(grCurBlock, a, dv)
         grAddAdj(grCurBlock, bb, dv)
@@ -1578,7 +1886,25 @@ func grDiffInst(i: usize) uses /io/stderr:wo, /io/stdout:wo {
     } else if op == MPick {
         let cv = grLoadPrimal(grCurBlock, grInsts[i].c)
         let zero = grTypedConst(ty, 0.0)
-        if grIsDiffFloat(a) {
+        if grBoundIsEq[a] {
+            let bda = grBoundA[a]
+            let bdb = grBoundB[a]
+            if grIsDiffFloat(bda) || grIsDiffFloat(bdb) {
+                let eqDv = grEmitPick(grCurBlock, ty, dv, zero, cv)
+                if bda != 0 && bda == bdb {
+                    grAddAdj(grCurBlock, bda, eqDv)
+                } else {
+                    let half = grTypedConst(ty, 0.5)
+                    let halfDv = grEmitBin(grCurBlock, MMul, ty, eqDv, half)
+                    if grIsDiffFloat(bda) {
+                        grAddAdj(grCurBlock, bda, halfDv)
+                    }
+                    if grIsDiffFloat(bdb) {
+                        grAddAdj(grCurBlock, bdb, halfDv)
+                    }
+                }
+            }
+        } else if grIsDiffFloat(a) {
             grAddAdj(grCurBlock, a, grEmitPick(grCurBlock, ty, dv, zero, cv))
         }
         if grIsDiffFloat(bb) {
