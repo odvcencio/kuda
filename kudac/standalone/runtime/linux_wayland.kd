@@ -36,6 +36,7 @@ const (
     WL_SURFACE_COMMIT: usize = 6
     WL_SEAT_GET_POINTER: usize = 0
     WL_SEAT_GET_KEYBOARD: usize = 1
+    WL_SEAT_RELEASE: usize = 3
     WL_POINTER_RELEASE: usize = 1
     WL_KEYBOARD_RELEASE: usize = 0
     WL_SEAT_CAP_POINTER: u32 = 1
@@ -63,6 +64,7 @@ const (
     WL_POLLOUT: u16 = 4
     WL_POLLERR: u16 = 8
     WL_POLLHUP: u16 = 16
+    WL_POLLNVAL: u16 = 32
 )
 
 struct WlMessage {
@@ -123,8 +125,6 @@ var wlSeatName: u32
 
 var wlSeatVer: u32
 
-var wlSeatRemovePending: bool
-
 var wlKeyboard: usize
 
 var wlKeyboardVer: u32
@@ -176,6 +176,12 @@ var wlButtons: i32
 var wlWheelY: i32
 
 var wlWheelAccum: i32
+
+var wlFrameAxisDelta: i32
+
+var wlFrameAxisDiscrete: i32
+
+var wlFrameHasDiscrete: bool
 
 var wlHeld: [256]u8
 
@@ -311,6 +317,9 @@ func wlReleasePointer() {
     wlPointerY = 0
     wlWheelY = 0
     wlWheelAccum = 0
+    wlFrameAxisDelta = 0
+    wlFrameAxisDiscrete = 0
+    wlFrameHasDiscrete = false
 }
 
 func wlReleaseKeyboard() {
@@ -334,12 +343,15 @@ func wlReleaseSeat() {
     wlReleasePointer()
     wlReleaseKeyboard()
     if wlSeat != 0 {
-        wlDestroyProxy(wlSeat)
+        if wlSeatVer >= 5u32 {
+            let _r = wlMarshal(wlSeat, WL_SEAT_RELEASE, 0, wlProxyVer(wlSeat), WL_MARSHAL_FLAG_DESTROY, 0)
+        } else {
+            wlDestroyProxy(wlSeat)
+        }
         wlSeat = 0
         wlSeatName = 0u32
         wlSeatVer = 0u32
     }
-    wlSeatRemovePending = false
 }
 
 func wlBindGlobal(registry: usize, name: u32, iface: usize, ver: u32) -> usize {
@@ -383,6 +395,14 @@ func wlSetTitleBytes(title: str) -> bool {
     return true
 }
 
+func wlReadU32At(ptr: usize) -> u32 {
+    let b0 = readByte(ptr) as u32
+    let b1 = readByte(ptr + 1) as u32
+    let b2 = readByte(ptr + 2) as u32
+    let b3 = readByte(ptr + 3) as u32
+    return b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
 func wlArrayHasMandatoryState(arrPtr: usize) -> bool {
     if arrPtr == 0 {
         return false
@@ -397,14 +417,7 @@ func wlArrayHasMandatoryState(arrPtr: usize) -> bool {
         count = 64
     }
     for i in 0..count {
-        let wordOff = (i / 2) * 8
-        let word = readWord(dataPtr + wordOff)
-        let st = (if (i & 1) == 0 {
-            word
-        } else {
-            word >> 32
-        }
-        ) as u32
+        let st = wlReadU32At(dataPtr + i * 4)
         if st == XDG_TOPLEVEL_STATE_MAXIMIZED || st == XDG_TOPLEVEL_STATE_FULLSCREEN || st == XDG_TOPLEVEL_STATE_RESIZING {
             return true
         }
@@ -426,19 +439,29 @@ func wlReadArrayKeys(arrPtr: usize) {
         count = 256
     }
     for i in 0..count {
-        let wordOff = (i / 2) * 8
-        let word = readWord(dataPtr + wordOff)
-        let evdev = (if (i & 1) == 0 {
-            word
-        } else {
-            word >> 32
-        }
-        ) as u32
+        let evdev = wlReadU32At(dataPtr + i * 4)
         let code = (evdev as usize) + 8
         if code < 256 {
             wlHeld[code] = 1u8
         }
     }
+}
+
+func wlFlushPointerAxisFrame() {
+    if wlFrameHasDiscrete {
+        wlWheelY -= wlFrameAxisDiscrete
+        wlWheelAccum = 0
+    } else if wlFrameAxisDelta != 0 {
+        wlWheelAccum += wlFrameAxisDelta
+        let steps = wlWheelAccum / 256
+        if steps != 0 {
+            wlWheelY -= steps
+            wlWheelAccum -= steps * 256
+        }
+    }
+    wlFrameAxisDelta = 0
+    wlFrameAxisDiscrete = 0
+    wlFrameHasDiscrete = false
 }
 
 func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args: usize) -> i32 {
@@ -478,10 +501,11 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
                 }
             }
         } else if opcode == 1 {
-            // wl_registry::global_remove(name: u32)
+            // wl_registry::global_remove(name: u32) — release immediately so a
+            // replacement seat announced later in the same batch can bind cleanly.
             let name = readWord(args) as u32
             if wlSeat != 0 && name == wlSeatName {
-                wlSeatRemovePending = true
+                wlReleaseSeat()
             }
         }
         return 0
@@ -498,6 +522,12 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
     if impl == WL_OBJ_XDG_SURFACE {
         // xdg_surface::configure(serial: u32)
         if opcode == 0 {
+            if wlCloseRequested {
+                wlPendingWidth = 0
+                wlPendingHeight = 0
+                wlPendingMandatory = false
+                return 0
+            }
             var ackArgs: [1]u64
             ackArgs[0] = (readWord(args) as u32) as u64
             let _r = wlMarshal(target, XDG_SURFACE_ACK_CONFIGURE, 0, wlProxyVer(target), 0, (&ackArgs[0]) as usize)
@@ -510,6 +540,8 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
                 }
                 wlRepaint = true
             }
+            wlPendingWidth = 0
+            wlPendingHeight = 0
             wlPendingMandatory = false
             if !wlConfigured {
                 wlConfigured = true
@@ -521,13 +553,20 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
     if impl == WL_OBJ_XDG_TOPLEVEL {
         // xdg_toplevel::configure(width: i32, height: i32, states: *wl_array)
         if opcode == 0 && args != 0 {
+            // Reset pending geometry on every configure so stale dimensions never leak.
+            wlPendingWidth = 0
+            wlPendingHeight = 0
             let w = (readWord(args) as u32) as i32
             let h = (readWord(args + 8) as u32) as i32
             let statesPtr = readWord(args + 16)
             wlPendingMandatory = wlArrayHasMandatoryState(statesPtr)
-            if w > 0 && h > 0 && w <= 4096 && h <= 4096 {
-                wlPendingWidth = w as usize
-                wlPendingHeight = h as usize
+            if w > 0 && h > 0 {
+                if w <= 4096 && h <= 4096 {
+                    wlPendingWidth = w as usize
+                    wlPendingHeight = h as usize
+                } else if wlPendingMandatory {
+                    wlCloseRequested = true
+                }
             }
         } else if opcode == 1 {
             // xdg_toplevel::close() — close after dispatch_pending returns.
@@ -640,24 +679,25 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
                 }
             }
         } else if opcode == 4 && args != 0 {
-            // axis(time, axis, value) — accumulate 24.8 fixed-point scroll ticks.
+            // axis(time, axis, value) — pair with axis_discrete on wl_pointer.frame (v5+).
             let axis = readWord(args + 8) as u32
             let value = (readWord(args + 16) as u32) as i32
             if axis == 0u32 {
-                wlWheelAccum += value
-                let steps = wlWheelAccum / 256
-                if steps != 0 {
-                    wlWheelY -= steps
-                    wlWheelAccum -= steps * 256
+                wlFrameAxisDelta += value
+                if wlPointerVer < 5u32 {
+                    wlFlushPointerAxisFrame()
                 }
             }
+        } else if opcode == 5 {
+            // frame() — commit buffered axis/axis_discrete without double-counting.
+            wlFlushPointerAxisFrame()
         } else if opcode == 8 && args != 0 {
             // axis_discrete(axis, discrete)
             let axis = readWord(args) as u32
             let discrete = (readWord(args + 8) as u32) as i32
             if axis == 0u32 && discrete != 0 {
-                wlWheelY -= discrete
-                wlWheelAccum = 0
+                wlFrameAxisDiscrete += discrete
+                wlFrameHasDiscrete = true
             }
         }
         return 0
@@ -713,8 +753,10 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     wlButtons = 0
     wlWheelY = 0
     wlWheelAccum = 0
+    wlFrameAxisDelta = 0
+    wlFrameAxisDiscrete = 0
+    wlFrameHasDiscrete = false
     wlPendingChar = 0
-    wlSeatRemovePending = false
     wlSeatName = 0u32
     for i in 0..256 {
         wlHeld[i] = 0u8
@@ -732,9 +774,6 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     }
     if wlSeat != 0 {
         let _seatRt = wlRoundtrip()
-    }
-    if wlSeatRemovePending {
-        wlReleaseSeat()
     }
     wlSurface = wlMarshal(wlCompositor, WL_COMPOSITOR_CREATE_SURFACE, wlSymSlot(WL_SURFACE_INTERFACE), wlCompositorVer as usize, 0, (&noArgs[0]) as usize)
     if wlSurface == 0 {
@@ -914,13 +953,16 @@ func window_poll(mut input: []mut i32) -> bool {
     // Non-blocking ppoll(fd, 1, {0, 0}, NULL, 8).
     let prc = sys(271, (&pfd[0]) as usize, 1, (&ts[0]) as usize, 0, 8, 0)
     let revents = (pfd[6] as u16) | ((pfd[7] as u16) << 8u16)
-    if (revents & (WL_POLLERR | WL_POLLHUP)) != 0 {
+    if (revents & (WL_POLLERR | WL_POLLHUP | WL_POLLNVAL)) != 0 {
         let _c = vkCall1(cancelRead, wlDisplay)
         window_close()
         return false
     }
-    if prc > 0 && (revents & WL_POLLOUT) != 0 {
-        let _fl = wlFlush()
+    if flushRc < 0 && prc > 0 && (revents & WL_POLLOUT) != 0 && wlFlush() < 0 {
+        // Flush failed even though the socket reported writable: treat as fatal.
+        let _c = vkCall1(cancelRead, wlDisplay)
+        window_close()
+        return false
     }
     if prc > 0 && (revents & WL_POLLIN) != 0 {
         if (vkCall1(readEv, wlDisplay) as i32) < 0 {
@@ -934,13 +976,22 @@ func window_poll(mut input: []mut i32) -> bool {
         window_close()
         return false
     }
-    if wlSeatRemovePending {
-        wlReleaseSeat()
-    }
-    let _flAfter = wlFlush()
     if wlCloseRequested {
         window_close()
         return false
+    }
+    if wlFlush() < 0 {
+        vkPutU32(pfd[..], 0, fd as u32)
+        pfd[4] = WL_POLLOUT as u8
+        pfd[5] = 0u8
+        pfd[6] = 0u8
+        pfd[7] = 0u8
+        let fpr = sys(271, (&pfd[0]) as usize, 1, (&ts[0]) as usize, 0, 8, 0)
+        let frev = (pfd[6] as u16) | ((pfd[7] as u16) << 8u16)
+        if (frev & (WL_POLLERR | WL_POLLHUP | WL_POLLNVAL)) != 0 || (fpr > 0 && (frev & WL_POLLOUT) != 0 && wlFlush() < 0) {
+            window_close()
+            return false
+        }
     }
     for i in 0..256 {
         if wlHeld[i] != 0u8 {
