@@ -1,0 +1,762 @@
+#!/usr/bin/env -S kuda run
+
+// Tests for `kuda entity` (list, diff, get, replace, insert, delete, apply).
+// Usage: kuda run scripts/test_kudac_entity.kd -- <path-to-kuda>
+var pool: [1048576]u8
+
+var used: usize
+
+var output: [262144]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+var cases: usize
+
+var failed: usize
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func pjoin(a: str, b: str) -> str {
+    return cat(a, cat("/", b))
+}
+
+func text() -> str {
+    return cat(output[0..outputSize].as_str(), "")
+}
+
+func readStr(path: str) -> str uses /fs:ro {
+    let start = used
+    var buf: [65536]u8
+    let fd = fs.open_ro(path) ?? -1
+    if fd < 0 {
+        return ""
+    }
+    defer fs.close(fd)
+    let n = fs.read_fd(fd, buf[..]) ?? 0
+    assert(n <= pool.len - used)
+    for i in 0..n {
+        pool[start + i] = buf[i]
+    }
+    used = start + n
+    return pool[start..used].as_str()
+}
+
+func save(fullPath: str, data: str) uses /fs:rw {
+    let res = fs.write_file(fullPath, data.bytes())
+    assert(res.err == 0 && res.val == data.len)
+}
+
+func kuda(args: []str) -> i32 uses /proc:exec {
+    return kudaStdin(args, b"")
+}
+
+func kudaStdin(args: []str, stdinData: []u8) -> i32 uses /proc:exec {
+    var cmd: [32]str
+    cmd[0] = "-C"
+    cmd[1] = folder
+    cmd[2] = compiler
+    for i in 0..args.len {
+        cmd[3 + i] = args[i]
+    }
+    outputSize = 0
+    let r = proc.run("/usr/bin/env", cmd[0..3 + args.len], stdinData, output, &mut outputSize, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func waitFor(pid: i32) -> i32 uses /proc:exec, /clock:ro {
+    var status: i32
+    while true {
+        let done = proc.wait_nb(pid, &mut status)
+        if done.err != 0 {
+            return 255
+        }
+        if done.val {
+            return status
+        }
+        clock.sleep_ms(5)
+    }
+}
+
+func report(name: str, ok: bool, detail: str) uses /io/stdout:wo {
+    cases += 1
+    if ok {
+        println("PASS {}", name)
+        return
+    }
+    failed += 1
+    println("FAIL {}: {}", name, detail)
+}
+
+func extractJsonField(json: str, key: str) -> str {
+    let needle = cat("\"", cat(key, "\":\""))
+    let idx = str.index_of(json, needle)
+    if idx < 0 {
+        return ""
+    }
+    let st = (idx as usize) + needle.len
+    var en = st
+    while en < json.len && json[en] != 34u8 {
+        en += 1
+    }
+    return cat(str.slice(json, st, en), "")
+}
+
+func getBodyDigest(file: str, id: str) -> str uses /proc:exec {
+    let args: [4]str = ["entity", "get", "--json", file]
+    var full: [5]str = [args[0], args[1], args[2], args[3], id]
+    let rc = kuda(full[..])
+    if rc != 0 {
+        return ""
+    }
+    return extractJsonField(text(), "body_digest")
+}
+
+func resolveCompiler(raw: str) -> str uses /fs:ro {
+    if raw.starts_with("/") {
+        return raw
+    }
+    var cwdBuf: [4096]u8
+    let cwdLen = fs.readlink("/proc/self/cwd", cwdBuf[..]) ?? 0
+    if cwdLen == 0 {
+        return raw
+    }
+    return cat(cwdBuf[0..cwdLen].as_str(), cat("/", raw))
+}
+
+func prefix16(s: str) -> str {
+    if s.len < 16 {
+        return s
+    }
+    return cat(str.slice(s, 0, 16), "")
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /clock:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() != 2 {
+        eprintln("usage: test_kudac_entity <compiler>")
+        return 2
+    }
+    compiler = resolveCompiler(os.argv(1))
+    var num: [24]u8
+    let base = os.env("TMPDIR") ?? "/tmp"
+    folder = cat(base, cat("/kuda-entity-test-", format(num[..], "{}", os.pid()) ?? "0"))
+    let _rm0 = fs.remove_all(folder)
+    let mk = fs.mkdir_all(folder)
+    assert(mk.err == 0)
+    defer fs.remove_all(folder)
+    // Base fixture file with package, grouped consts, functions, caps, trailing comment.
+    let baseSrc = """
+pkg demo
+
+const (
+    LIMIT: i32 = 10
+    FACTOR: i32 = 2
+)
+
+// Load reads from disk.
+func Load(x: i32) -> i32 uses /fs:ro {
+    return x + LIMIT
+}
+
+func Helper(v: i32) -> i32 {
+    return v * FACTOR
+}
+
+func Alpha(a: i32) -> i32 {
+    return a + 1
+}
+
+func Beta(b: i32) -> i32 {
+    return b + 2
+}
+
+// Trailing file comment.
+"""
+    let sample = pjoin(folder, "sample.kd")
+    save(sample, baseSrc)
+    // 1. list & diff
+    let listRc = kuda(["entity", "list", "sample.kd"])
+    let listOut = text()
+    report("entity list succeeds", listRc == 0 && str.contains(listOut, "demo::fn::Load") && str.contains(listOut, "demo::fn::Helper") && str.contains(listOut, "body_digest="), listOut)
+    let diffTarget = pjoin(folder, "sample_new.kd")
+    save(diffTarget, """
+pkg demo
+
+const (
+    LIMIT: i32 = 10
+    FACTOR: i32 = 2
+)
+
+// Load reads from disk.
+func Load(x: i32) -> i32 uses /fs:rw {
+    return x + LIMIT
+}
+
+func Helper(v: i32) -> i32 {
+    return v * FACTOR
+}
+
+func Alpha(a: i32) -> i32 {
+    return a + 1
+}
+
+func Beta(b: i32) -> i32 {
+    return b + 2
+}
+
+// Trailing file comment.
+""")
+    let diffRc = kuda(["entity", "diff", "sample.kd", "sample_new.kd"])
+    let diffOut = text()
+    report("entity diff reports capability_widened", diffRc == 0 && str.contains(diffOut, "capability_widened demo::fn::Load /fs:rw"), diffOut)
+    // 2. get (plain, --json, stdin -, absent -> exit 1)
+    let getRc = kuda(["entity", "get", "sample.kd", "demo::fn::Helper"])
+    let getOut = text()
+    report("entity get plain prints declaration source", getRc == 0 && str.contains(getOut, "func Helper(v: i32) -> i32") && str.contains(getOut, "return v * FACTOR") && !str.contains(getOut, "func Alpha"), getOut)
+    let getJsonRc = kuda(["entity", "get", "--json", "sample.kd", "demo::fn::Load"])
+    let getJson = text()
+    let loadDigest = extractJsonField(getJson, "body_digest")
+    let loadSig = extractJsonField(getJson, "sig_digest")
+    report("entity get --json has required fields", getJsonRc == 0 && str.contains(getJson, "\"id\":\"demo::fn::Load\"") && str.contains(getJson, "\"kind\":\"fn\"") && str.contains(getJson, "\"caps\":[{\"path\":\"/fs\",\"mode\":\"ro\"}]") && str.contains(getJson, "\"source\":") && loadDigest.len == 64 && loadSig.len == 64, getJson)
+    let getStdinRc = kudaStdin(["entity", "get", "-", "demo::fn::Alpha"], baseSrc.bytes())
+    let getStdinOut = text()
+    report("entity get supports stdin (-)", getStdinRc == 0 && str.contains(getStdinOut, "func Alpha(a: i32) -> i32"), getStdinOut)
+    let getEmptyStdinRc = kudaStdin(["entity", "get", "-", "demo::fn::Alpha"], b"")
+    report("entity get fails closed on empty stdin", getEmptyStdinRc == 1, text())
+    let getMissingRc = kuda(["entity", "get", "sample.kd", "demo::fn::DoesNotExist"])
+    report("entity get exits 1 when id absent", getMissingRc == 1 && str.contains(text(), "entity not found"), text())
+    // 3. replace: auto-prepend pkg, stdout, -o, -i, stdin -, --json
+    let repFile = pjoin(folder, "rep_helper.kd")
+    save(repFile, "func Helper(v: i32) -> i32 {\n    return v * 3\n}\n")
+    let repStdRc = kuda(["entity", "replace", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    let repStdOut = text()
+    report("entity replace stdout auto-prepends pkg", repStdRc == 0 && str.contains(repStdOut, "return v * 3") && str.contains(repStdOut, "func Load(") && str.contains(repStdOut, "func Alpha("), repStdOut)
+    let outFile = pjoin(folder, "out_replaced.kd")
+    let repOutRc = kuda(["entity", "replace", "-o", "out_replaced.kd", "--json", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    let repOutJson = text()
+    let outFileContent = readStr(outFile)
+    let origAfterOut = readStr(sample)
+    report("entity replace -o writes target and keeps input untouched", repOutRc == 0 && str.contains(repOutJson, "\"ok\":true") && str.contains(repOutJson, "\"op\":\"replace\"") && str.contains(outFileContent, "return v * 3") && str.contains(origAfterOut, "return v * FACTOR"), repOutJson)
+    let fmtOutRc = kuda(["fmt", "--check", "out_replaced.kd"])
+    report("entity replace output passes fmt --check", fmtOutRc == 0, text())
+    // Replace via stdin (-)
+    let repStdinRc = kudaStdin(["entity", "replace", "sample.kd", "demo::fn::Helper", "-"], "func Helper(v: i32) -> i32 {\n    return v * 5\n}\n".bytes())
+    let repStdinOut = text()
+    report("entity replace supports stdin snippet (-)", repStdinRc == 0 && str.contains(repStdinOut, "return v * 5"), repStdinOut)
+    // Replace -i preserves file mode (0o640)
+    let ipFile = pjoin(folder, "inplace.kd")
+    save(ipFile, baseSrc)
+    let cm = fs.chmod(ipFile, 0o640)
+    assert(cm.err == 0)
+    let repIpRc = kuda(["entity", "replace", "-i", "inplace.kd", "demo::fn::Helper", "rep_helper.kd"])
+    let ipMode = fs.mode(ipFile)
+    let ipContent = readStr(ipFile)
+    report("entity replace -i updates in-place and preserves mode", repIpRc == 0 && str.contains(ipContent, "return v * 3") && ipMode.err == 0 && (ipMode.val & 511) == 0o640, ipContent)
+    // 4. --expect-digest (16-hex prefix, full 64-hex, mismatch, bad length, non-hex, uppercase)
+    let helperDigest = getBodyDigest("sample.kd", "demo::fn::Helper")
+    let helper16 = prefix16(helperDigest)
+    let cas16Rc = kuda(["entity", "replace", "--expect-digest", helper16, "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace accepts 16-hex expect-digest", cas16Rc == 0 && str.contains(text(), "return v * 3"), text())
+    let cas64Rc = kuda(["entity", "replace", cat("--expect-digest=", helperDigest), "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace accepts 64-hex expect-digest", cas64Rc == 0 && str.contains(text(), "return v * 3"), text())
+    let casMissRc = kuda(["entity", "replace", "--expect-digest", "0000000000000000", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace refuses mismatched expect-digest", casMissRc == 1 && str.contains(text(), "digest mismatch"), text())
+    let casShortRc = kuda(["entity", "replace", "--expect-digest", "abcdef12", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace refuses wrong-length expect-digest", casShortRc == 1 && str.contains(text(), "16 or 64"), text())
+    let casNonHexRc = kuda(["entity", "replace", "--expect-digest", "zzzzzzzzzzzzzzzz", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace refuses non-hex expect-digest", casNonHexRc == 1 && str.contains(text(), "hex"), text())
+    let casUpperRc = kuda(["entity", "replace", "--expect-digest", "ABCDEF0123456789", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace refuses uppercase expect-digest", casUpperRc == 1 && str.contains(text(), "lowercase hex"), text())
+    // 5. Capability widening refusal & --allow-cap-widening
+    let widerFile = pjoin(folder, "rep_wider.kd")
+    save(widerFile, "// Load reads and writes disk.\nfunc Load(x: i32) -> i32 uses /fs:rw {\n    return x + LIMIT\n}\n")
+    let wideGuardFile = pjoin(folder, "wide_guard.kd")
+    save(wideGuardFile, baseSrc)
+    let wideRefuseRc = kuda(["entity", "replace", "-i", "wide_guard.kd", "demo::fn::Load", "rep_wider.kd"])
+    let wideRefuseOut = text()
+    let wideGuardAfter = readStr(wideGuardFile)
+    report("entity replace refuses cap widening without flag", wideRefuseRc == 1 && str.contains(wideRefuseOut, "capability widened") && str.contains(wideRefuseOut, "/fs:rw") && wideGuardAfter == baseSrc, wideRefuseOut)
+    let wideAllowRc = kuda(["entity", "replace", "-i", "--allow-cap-widening", "wide_guard.kd", "demo::fn::Load", "rep_wider.kd"])
+    let wideAfterAllow = readStr(wideGuardFile)
+    report("entity replace allows cap widening with --allow-cap-widening", wideAllowRc == 0 && str.contains(wideAfterAllow, "uses /fs:rw"), wideAfterAllow)
+    // 6. Malformed / wrong-ID / wrong-pkg / multi-decl / empty / import-in-snippet refusal
+    let badTarget = pjoin(folder, "bad_target.kd")
+    save(badTarget, baseSrc)
+    let synFile = pjoin(folder, "bad_syntax.kd")
+    save(synFile, "func Helper(v: i32) -> i32 {\n    return v +\n")
+    let synRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "bad_syntax.kd"])
+    report("entity replace refuses malformed snippet", synRc == 1 && readStr(badTarget) == baseSrc, text())
+    let wrongIdFile = pjoin(folder, "wrong_id.kd")
+    save(wrongIdFile, "func Other(v: i32) -> i32 {\n    return v\n}\n")
+    let wrongIdRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "wrong_id.kd"])
+    report("entity replace refuses wrong-ID snippet", wrongIdRc == 1 && str.contains(text(), "does not match") && readStr(badTarget) == baseSrc, text())
+    let wrongPkgFile = pjoin(folder, "wrong_pkg.kd")
+    save(wrongPkgFile, "pkg other\nfunc Helper(v: i32) -> i32 {\n    return v\n}\n")
+    let wrongPkgRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "wrong_pkg.kd"])
+    report("entity replace refuses wrong-package snippet", wrongPkgRc == 1 && readStr(badTarget) == baseSrc, text())
+    let multiFile = pjoin(folder, "multi.kd")
+    save(multiFile, "func Helper(v: i32) -> i32 {\n    return v\n}\nfunc Extra() {}\n")
+    let multiRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "multi.kd"])
+    report("entity replace refuses multi-decl snippet", multiRc == 1 && str.contains(text(), "exactly 1") && readStr(badTarget) == baseSrc, text())
+    let impFile = pjoin(folder, "with_import.kd")
+    save(impFile, "import std.path\nfunc Helper(v: i32) -> i32 {\n    return v\n}\n")
+    let impRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "with_import.kd"])
+    report("entity replace refuses import in snippet", impRc == 1 && readStr(badTarget) == baseSrc, text())
+    let emptyFile = pjoin(folder, "empty.kd")
+    save(emptyFile, "")
+    let emptyRc = kuda(["entity", "replace", "-i", "bad_target.kd", "demo::fn::Helper", "empty.kd"])
+    report("entity replace refuses empty snippet file", emptyRc == 1 && readStr(badTarget) == baseSrc, text())
+    // Grouped const replace & delete
+    let constRep = pjoin(folder, "const_rep.kd")
+    save(constRep, "const LIMIT: i32 = 99\n")
+    let cRepRc = kuda(["entity", "replace", "sample.kd", "demo::const::LIMIT", "const_rep.kd"])
+    let cRepOut = text()
+    report("entity replace handles grouped const spec", cRepRc == 0 && str.contains(cRepOut, "LIMIT: i32 = 99") && str.contains(cRepOut, "FACTOR: i32 = 2"), cRepOut)
+    let cDelRc = kuda(["entity", "delete", "sample.kd", "demo::const::FACTOR"])
+    let cDelOut = text()
+    report("entity delete handles grouped const spec", cDelRc == 0 && str.contains(cDelOut, "LIMIT: i32 = 10") && !str.contains(cDelOut, "FACTOR: i32 = 2"), cDelOut)
+    // 7. insert (default before trailing comment, --after, --before, dup refusal, missing anchor)
+    let insFile = pjoin(folder, "ins_gamma.kd")
+    save(insFile, "func Gamma() -> i32 {\n    return 7\n}\n")
+    let insDefRc = kuda(["entity", "insert", "sample.kd", "ins_gamma.kd"])
+    let insDefOut = text()
+    let gammaPos = str.index_of(insDefOut, "func Gamma(")
+    let trailerPos = str.index_of(insDefOut, "// Trailing file comment.")
+    report("entity insert default places decl before trailing comment", insDefRc == 0 && gammaPos > 0 && trailerPos > gammaPos, insDefOut)
+    let insAfterRc = kuda(["entity", "insert", "--after", "demo::fn::Helper", "sample.kd", "ins_gamma.kd"])
+    let insAfterOut = text()
+    let helperAfterPos = str.index_of(insAfterOut, "func Helper(")
+    let gammaAfterPos = str.index_of(insAfterOut, "func Gamma(")
+    let alphaAfterPos = str.index_of(insAfterOut, "func Alpha(")
+    report("entity insert --after places decl right after anchor", insAfterRc == 0 && helperAfterPos < gammaAfterPos && gammaAfterPos < alphaAfterPos, insAfterOut)
+    let insBeforeRc = kuda(["entity", "insert", "--before", "demo::fn::Helper", "sample.kd", "ins_gamma.kd"])
+    let insBeforeOut = text()
+    let loadBeforePos = str.index_of(insBeforeOut, "func Load(")
+    let gammaBeforePos = str.index_of(insBeforeOut, "func Gamma(")
+    let helperBeforePos = str.index_of(insBeforeOut, "func Helper(")
+    report("entity insert --before places decl right before anchor", insBeforeRc == 0 && loadBeforePos < gammaBeforePos && gammaBeforePos < helperBeforePos, insBeforeOut)
+    let insStdinRc = kudaStdin(["entity", "insert", "sample.kd", "-"], "func Delta() -> i32 {\n    return 8\n}\n".bytes())
+    report("entity insert supports stdin snippet (-)", insStdinRc == 0 && str.contains(text(), "func Delta("), text())
+    let insDupRc = kuda(["entity", "insert", "sample.kd", "rep_helper.kd"])
+    report("entity insert refuses duplicate id", insDupRc == 1 && str.contains(text(), "already exists"), text())
+    let insNoAnchorRc = kuda(["entity", "insert", "--after", "demo::fn::Ghost", "sample.kd", "ins_gamma.kd"])
+    report("entity insert refuses missing anchor", insNoAnchorRc == 1 && str.contains(text(), "entity not found"), text())
+    let insBothRc = kuda(["entity", "insert", "--after", "demo::fn::Alpha", "--before", "demo::fn::Beta", "sample.kd", "ins_gamma.kd"])
+    report("entity insert rejects --after and --before together", insBothRc == 2, text())
+    // 8. delete (plain, CAS pass/fail, absent)
+    let delRc = kuda(["entity", "delete", "sample.kd", "demo::fn::Beta"])
+    let delOut = text()
+    report("entity delete removes declaration", delRc == 0 && !str.contains(delOut, "func Beta(") && str.contains(delOut, "func Alpha("), delOut)
+    let betaDigest = getBodyDigest("sample.kd", "demo::fn::Beta")
+    let delCasOkRc = kuda(["entity", "delete", "--expect-digest", prefix16(betaDigest), "sample.kd", "demo::fn::Beta"])
+    report("entity delete accepts matching CAS digest", delCasOkRc == 0 && !str.contains(text(), "func Beta("), text())
+    let delCasBadRc = kuda(["entity", "delete", "--expect-digest", "1111111111111111", "sample.kd", "demo::fn::Beta"])
+    report("entity delete refuses mismatched CAS digest", delCasBadRc == 1 && str.contains(text(), "digest mismatch"), text())
+    let delMissingRc = kuda(["entity", "delete", "sample.kd", "demo::fn::Ghost"])
+    report("entity delete exits 1 on absent id", delMissingRc == 1 && str.contains(text(), "entity not found"), text())
+    // 9. apply (array form, {"ops":[...]} form, stdin -, atomic rollback on mid-batch CAS mismatch, cap widening, strict JSON errors)
+    let applyFile = pjoin(folder, "apply_target.kd")
+    save(applyFile, baseSrc)
+    let patchOk = cat("[{\"op\":\"replace\",\"id\":\"demo::fn::Helper\",\"expect_digest\":\"", cat(helper16, "\",\"source\":\"func Helper(v: i32) -> i32 {\\n    return v * 4\\n}\\n\"},{\"op\":\"insert\",\"after\":\"demo::fn::Helper\",\"source\":\"func Gamma() -> i32 {\\n    return 9\\n}\\n\"},{\"op\":\"delete\",\"id\":\"demo::fn::Beta\"}]"))
+    let patchOkPath = pjoin(folder, "patch_ok.json")
+    save(patchOkPath, patchOk)
+    let applyOkRc = kuda(["entity", "apply", "-i", "--json", "apply_target.kd", "patch_ok.json"])
+    let applyOkJson = text()
+    let applyAfter = readStr(applyFile)
+    report("entity apply executes batch atomically", applyOkRc == 0 && str.contains(applyOkJson, "\"applied\":3") && str.contains(applyAfter, "return v * 4") && str.contains(applyAfter, "func Gamma(") && !str.contains(applyAfter, "func Beta("), applyOkJson)
+    let fmtApplyRc = kuda(["fmt", "--check", "apply_target.kd"])
+    report("entity apply output passes fmt --check", fmtApplyRc == 0, text())
+    // {"ops":[...]} wrapper via stdin
+    let wrapFile = pjoin(folder, "wrap_target.kd")
+    save(wrapFile, baseSrc)
+    let wrapPatch = "{\"ops\":[{\"op\":\"insert\",\"source\":\"func Zeta() -> i32 { return 1 }\"}]}"
+    let wrapRc = kudaStdin(["entity", "apply", "-i", "wrap_target.kd", "-"], wrapPatch.bytes())
+    report("entity apply supports {\"ops\":[...]} via stdin", wrapRc == 0 && str.contains(readStr(wrapFile), "func Zeta("), text())
+    // Mid-batch CAS mismatch rollback: op 1 is valid, op 2 fails CAS -> zero writes!
+    let rbFile = pjoin(folder, "rollback.kd")
+    save(rbFile, baseSrc)
+    let patchRb = "[{\"op\":\"replace\",\"id\":\"demo::fn::Helper\",\"source\":\"func Helper(v: i32) -> i32 { return v * 99 }\"},{\"op\":\"delete\",\"id\":\"demo::fn::Beta\",\"expect_digest\":\"deadbeefdeadbeef\"}]"
+    let patchRbPath = pjoin(folder, "patch_rb.json")
+    save(patchRbPath, patchRb)
+    let rbRc = kuda(["entity", "apply", "-i", "rollback.kd", "patch_rb.json"])
+    report("entity apply rolls back atomically on mid-batch CAS mismatch", rbRc == 1 && str.contains(text(), "digest mismatch") && readStr(rbFile) == baseSrc, text())
+    // Cap widening in apply
+    let awFile = pjoin(folder, "apply_wide.kd")
+    save(awFile, baseSrc)
+    let patchWide = "[{\"op\":\"replace\",\"id\":\"demo::fn::Load\",\"source\":\"func Load(x: i32) -> i32 uses /fs:rw { return x }\"}]"
+    let awRefuseRc = kudaStdin(["entity", "apply", "-i", "apply_wide.kd", "-"], patchWide.bytes())
+    report("entity apply refuses cap widening without flag", awRefuseRc == 1 && str.contains(text(), "capability widened") && readStr(awFile) == baseSrc, text())
+    let awAllowRc = kudaStdin(["entity", "apply", "-i", "--allow-cap-widening", "apply_wide.kd", "-"], patchWide.bytes())
+    report("entity apply allows cap widening with flag", awAllowRc == 0 && str.contains(readStr(awFile), "uses /fs:rw"), text())
+    // Strict JSON error rejections
+    let badJson1 = kudaStdin(["entity", "apply", "sample.kd", "-"], "[] trailing".bytes())
+    report("entity apply rejects trailing JSON garbage", badJson1 == 1 && str.contains(text(), "trailing"), text())
+    let badJson2 = kudaStdin(["entity", "apply", "sample.kd", "-"], "[{\"op\":\"delete\",\"op\":\"delete\",\"id\":\"demo::fn::Beta\"}]".bytes())
+    report("entity apply rejects duplicate JSON key", badJson2 == 1 && str.contains(text(), "duplicate key"), text())
+    let badJson3 = kudaStdin(["entity", "apply", "sample.kd", "-"], "[{\"op\":\"delete\",\"id\":\"demo::fn::Beta\",\"bogus\":\"x\"}]".bytes())
+    report("entity apply rejects unknown JSON key", badJson3 == 1 && str.contains(text(), "unknown key"), text())
+    let badJson4 = kudaStdin(["entity", "apply", "sample.kd", "-"], "[{\"op\":\"delete\",\"id\":123}]".bytes())
+    report("entity apply rejects wrong JSON value type", badJson4 == 1 && str.contains(text(), "expected string"), text())
+    let badJson5 = kudaStdin(["entity", "apply", "sample.kd", "-"], "[{\"op\":\"delete\",\"id\":\"a\\x\"}]".bytes())
+    report("entity apply rejects invalid JSON escape", badJson5 == 1 && str.contains(text(), "escape"), text())
+    let badJson6 = kudaStdin(["entity", "apply", "sample.kd", "-"], b"")
+    report("entity apply rejects empty stdin patch", badJson6 == 1, text())
+    // 10. Symlink and directory refusal on -i and -o
+    let symReal = pjoin(folder, "real.kd")
+    save(symReal, baseSrc)
+    let symLink = pjoin(folder, "link.kd")
+    let sl = fs.symlink("real.kd", symLink)
+    assert(sl.err == 0)
+    let symIpRc = kuda(["entity", "replace", "-i", "link.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace -i refuses symlink", symIpRc == 1 && readStr(symReal) == baseSrc, text())
+    let symOutRc = kuda(["entity", "replace", "-o", "link.kd", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace -o refuses symlink target", symOutRc == 1 && readStr(symReal) == baseSrc, text())
+    let dangLink = pjoin(folder, "dangling.kd")
+    let dl = fs.symlink("nonexistent_target.kd", dangLink)
+    assert(dl.err == 0)
+    let dangRc = kuda(["entity", "replace", "-i", "dangling.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace -i refuses dangling symlink", dangRc == 1, text())
+    let subDir = pjoin(folder, "subdir")
+    assert(fs.mkdir_all(subDir).err == 0)
+    let dirRc = kuda(["entity", "replace", "-i", "subdir", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity replace -i refuses directory", dirRc == 1, text())
+    // 11. CLI usage errors
+    let u1 = kuda(["entity", "replace", "-i", "-o", "x.kd", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    let u2 = kuda(["entity", "replace", "-i", "-", "demo::fn::Helper", "rep_helper.kd"])
+    let u3 = kudaStdin(["entity", "replace", "-", "demo::fn::Helper", "-"], b"x")
+    let u4 = kuda(["entity", "replace", "-o", "sample.kd", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    let u5 = kuda(["entity", "replace", "-o", "./sample.kd", "sample.kd", "demo::fn::Helper", "rep_helper.kd"])
+    report("entity CLI rejects invalid flag combinations and output aliases", u1 == 2 && u2 == 2 && u3 == 2 && u4 == 2 && u5 == 2, text())
+    // 11b. Delete + insert widening bypass in apply is rejected
+    let diFile = pjoin(folder, "del_ins_wide.kd")
+    save(diFile, baseSrc)
+    let diPatch = "[{\"op\":\"delete\",\"id\":\"demo::fn::Load\"},{\"op\":\"insert\",\"source\":\"func Load(x: i32) -> i32 uses /fs:rw { return x }\"}]"
+    let diRefuseRc = kudaStdin(["entity", "apply", "-i", "del_ins_wide.kd", "-"], diPatch.bytes())
+    report("entity apply blocks delete+insert cap-widening bypass", diRefuseRc == 1 && str.contains(text(), "capability widened") && readStr(diFile) == baseSrc, text())
+    let diAllowRc = kudaStdin(["entity", "apply", "-i", "--allow-cap-widening", "del_ins_wide.kd", "-"], diPatch.bytes())
+    report("entity apply allows delete+insert widening with flag", diAllowRc == 0 && str.contains(readStr(diFile), "uses /fs:rw"), text())
+    // 11c. Inferred capability widening on private helper (direct & intra-file transitive)
+    let infFile = pjoin(folder, "inferred.kd")
+    let infSrc = """
+pkg demo
+
+func secret() -> i32 {
+    let _ = fs.open_ro("/tmp/nope")
+    return 1
+}
+
+func pureHelper(x: i32) -> i32 {
+    return x + 1
+}
+"""
+    save(infFile, infSrc)
+    let infDirectRc = kudaStdin(["entity", "replace", "-i", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    let _ = fs.open_ro(\"/tmp/other\")\n    return x + 1\n}\n".bytes())
+    report("entity replace blocks inferred direct capability widening", infDirectRc == 1 && str.contains(text(), "capability widened") && str.contains(text(), "/fs:ro") && readStr(infFile) == infSrc, text())
+    let infTransRc = kudaStdin(["entity", "replace", "-i", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    return secret() + x\n}\n".bytes())
+    report("entity replace blocks inferred transitive capability widening", infTransRc == 1 && str.contains(text(), "capability widened") && str.contains(text(), "/fs:ro") && readStr(infFile) == infSrc, text())
+    let infAllowRc = kudaStdin(["entity", "replace", "-i", "--allow-cap-widening", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    return secret() + x\n}\n".bytes())
+    report("entity replace allows inferred widening with flag", infAllowRc == 0 && str.contains(readStr(infFile), "secret()"), text())
+    // 11c2. Newly missed runtime calls (fs.unlink, proc.kill) and path-scoped helper widening
+    let unlinkRc = kudaStdin(["entity", "replace", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    fs.unlink(\"/tmp/nope\")\n    return x\n}\n".bytes())
+    report("entity replace blocks inferred fs.unlink widening", unlinkRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let killRc = kudaStdin(["entity", "replace", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    let _ = proc.kill(1, 0)\n    return x\n}\n".bytes())
+    report("entity replace blocks inferred proc.kill widening", killRc == 1 && str.contains(text(), "/proc:exec"), text())
+    let pathScopeFile = pjoin(folder, "path_scope.kd")
+    save(pathScopeFile, """
+pkg demo
+
+func ReadData() -> i32 uses /fs/data:ro {
+    return 1
+}
+
+func ReadPrivate() -> i32 uses /fs/private:ro {
+    return 2
+}
+
+func Caller() -> i32 uses /fs/data:ro {
+    return ReadData()
+}
+""")
+    let psRc = kudaStdin(["entity", "replace", "-i", "path_scope.kd", "demo::fn::Caller", "-"], "func Caller() -> i32 uses /fs/data:ro {\n    return ReadPrivate()\n}\n".bytes())
+    report("entity replace blocks transitive path-scope widening", psRc == 1 && str.contains(text(), "/fs/private:ro"), text())
+    let factFile = pjoin(folder, "fact_scope.kd")
+    save(factFile, """
+pkg demo
+
+func NetOnly() -> i32 uses /net:rw {
+    return 1
+}
+""")
+    let factRc = kudaStdin(["entity", "replace", "-i", "fact_scope.kd", "demo::fn::NetOnly", "-"], "func NetOnly() -> i32 uses /net:rw {\n    let _ = factotum.close(0)\n    return 1\n}\n".bytes())
+    report("entity replace refuses /net covering /factotum", factRc == 1 && str.contains(text(), "/factotum:rw"), text())
+    // 11c3. Receiver method propagation, strict /audio mode, and func_row alias widening
+    let methodFile = pjoin(folder, "method_caps.kd")
+    save(methodFile, """
+pkg demo
+
+struct Box {
+    n: i32,
+}
+
+func (b: Box) TouchDisk() -> i32 {
+    let _ = fs.open_ro("/tmp/nope")
+    return b.n
+}
+
+func UseBox(b: Box) -> i32 {
+    return b.n
+}
+""")
+    let methRc = kudaStdin(["entity", "replace", "-i", "method_caps.kd", "demo::fn::UseBox", "-"], "func UseBox(b: Box) -> i32 {\n    return b.TouchDisk()\n}\n".bytes())
+    report("entity replace blocks intra-file method cap widening", methRc == 1 && str.contains(text(), "/fs:ro"), text())
+    let audioFile = pjoin(folder, "audio_caps.kd")
+    save(audioFile, """
+pkg demo
+
+func AudioRo() -> i32 uses /audio:ro {
+    return 1
+}
+""")
+    let audioRc = kudaStdin(["entity", "replace", "-i", "audio_caps.kd", "demo::fn::AudioRo", "-"], "func AudioRo() -> i32 uses /audio:ro {\n    let _ = audio.open(48000, 2)\n    return 1\n}\n".bytes())
+    report("entity replace refuses /audio:ro covering audio.open", audioRc == 1 && str.contains(text(), "/audio:rw"), text())
+    let fnAliasFile = pjoin(folder, "fn_alias.kd")
+    save(fnAliasFile, "pkg demo\n\ntype Hook = func(i32) -> i32 uses /fs:ro\n")
+    let fnAliasRc = kudaStdin(["entity", "replace", "-i", "fn_alias.kd", "demo::type::Hook", "-"], "type Hook = func(i32) -> i32 uses /fs:rw\n".bytes())
+    report("entity replace blocks func_row type alias cap widening", fnAliasRc == 1 && str.contains(text(), "/fs:rw"), text())
+    // 11c4. Global function-var func_row widening, impl method propagation,
+    // fs.create_new fail-closed, /net/tcp exact path, and generic struct arity batch check.
+    let globalCbFile = pjoin(folder, "global_cb.kd")
+    save(globalCbFile, "pkg demo\n\nvar cb: func(i32) -> i32 uses /fs:ro\n")
+    let globalCbRc = kudaStdin(["entity", "replace", "-i", "global_cb.kd", "demo::var::cb", "-"], "var cb: func(i32) -> i32 uses /fs:rw\n".bytes())
+    report("entity replace blocks global func-var cap widening", globalCbRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let implFile = pjoin(folder, "impl_caps.kd")
+    save(implFile, """
+pkg demo
+
+struct Store {
+    n: i32,
+}
+
+impl Store {
+    func Peek(self: Store) -> i32 {
+        let _ = fs.open_ro("/tmp/nope")
+        return self.n
+    }
+}
+
+func UseStore(s: Store) -> i32 {
+    return s.n
+}
+""")
+    let implRc = kudaStdin(["entity", "replace", "-i", "impl_caps.kd", "demo::fn::UseStore", "-"], "func UseStore(s: Store) -> i32 {\n    return s.Peek()\n}\n".bytes())
+    report("entity replace blocks impl method cap widening", implRc == 1 && str.contains(text(), "/fs:ro"), text())
+    let createNewRc = kudaStdin(["entity", "replace", "inferred.kd", "demo::fn::pureHelper", "-"], "func pureHelper(x: i32) -> i32 {\n    let _ = fs.create_new(\"/tmp/x\", 420)\n    return x\n}\n".bytes())
+    report("entity replace blocks inferred fs.create_new widening", createNewRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let netSubFile = pjoin(folder, "net_sub.kd")
+    save(netSubFile, "pkg demo\n\nfunc NetSub() -> i32 uses /net/tcp/sub:rw {\n    return 1\n}\n")
+    let netSubRc = kudaStdin(["entity", "replace", "-i", "net_sub.kd", "demo::fn::NetSub", "-"], "func NetSub() -> i32 uses /net/tcp/sub:rw {\n    let _ = net.dial(\"127.0.0.1:80\")\n    return 1\n}\n".bytes())
+    report("entity replace refuses /net/tcp/sub covering net.dial", netSubRc == 1 && str.contains(text(), "/net/tcp:rw"), text())
+    let arityFile = pjoin(folder, "arity.kd")
+    save(arityFile, "pkg demo\n\nstruct Ring<T> {\n    x: T,\n}\n")
+    let arityPatch = "[{\"op\":\"delete\",\"id\":\"demo::struct::Ring\"},{\"op\":\"insert\",\"source\":\"struct Ring<T, N> { x: T, }\"}]"
+    let arityRc = kudaStdin(["entity", "apply", "-i", "arity.kd", "-"], arityPatch.bytes())
+    report("entity apply handles generic struct arity change", arityRc == 0 && str.contains(readStr(arityFile), "Ring<T, N>"), text())
+    // 11c5. Callback param isolation, global func-var propagation, fs.write_file=/fs:rw,
+    // factotum.dial_unix=/factotum:ctl, and overloaded generic structs in apply.
+    let cbParamFile = pjoin(folder, "cb_param.kd")
+    save(cbParamFile, "pkg demo\n\nfunc Run(cb: func(i32) -> i32 uses /fs:rw) -> i32 {\n    return cb(1)\n}\n")
+    let cbParamRc = kudaStdin(["entity", "replace", "-i", "cb_param.kd", "demo::fn::Run", "-"], "func Run(cb: func(i32) -> i32 uses /fs:rw) -> i32 uses /fs:rw {\n    return cb(1)\n}\n".bytes())
+    report("entity replace does not let callback param cover fn grant", cbParamRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let gCallFile = pjoin(folder, "global_call.kd")
+    save(gCallFile, "pkg demo\n\nvar hook: func(i32) -> i32 uses /fs:rw\n\nfunc Invoke() -> i32 {\n    return 0\n}\n")
+    let gCallRc = kudaStdin(["entity", "replace", "-i", "global_call.kd", "demo::fn::Invoke", "-"], "func Invoke() -> i32 {\n    return hook(1)\n}\n".bytes())
+    report("entity replace blocks inferred global func-var call widening", gCallRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let wfFile = pjoin(folder, "write_wo.kd")
+    save(wfFile, "pkg demo\n\nfunc WriteWo() -> i32 uses /fs:wo {\n    return 0\n}\n")
+    let wfRc = kudaStdin(["entity", "replace", "-i", "write_wo.kd", "demo::fn::WriteWo", "-"], "func WriteWo() -> i32 uses /fs:wo {\n    let _ = fs.write_file(\"/tmp/x\", b\"a\")\n    return 0\n}\n".bytes())
+    report("entity replace refuses /fs:wo covering fs.write_file", wfRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let facDialFile = pjoin(folder, "fac_dial.kd")
+    save(facDialFile, "pkg demo\n\nfunc Dial() -> i32 uses /factotum:rw {\n    return 0\n}\n")
+    let facDialRc = kudaStdin(["entity", "replace", "-i", "fac_dial.kd", "demo::fn::Dial", "-"], "func Dial() -> i32 uses /factotum:rw {\n    let _ = factotum.dial_unix(\"/tmp/f\", 10)\n    return 0\n}\n".bytes())
+    report("entity replace refuses /factotum:rw covering dial_unix", facDialRc == 1 && str.contains(text(), "/factotum:ctl"), text())
+    let ovFile = pjoin(folder, "overload.kd")
+    save(ovFile, "pkg demo\n\nstruct Ring<T> {\n    x: T,\n}\n\nstruct Ring<T, N> {\n    y: T,\n}\n\nfunc Ping() -> i32 {\n    return 1\n}\n")
+    let ovPatch = "[{\"op\":\"replace\",\"id\":\"demo::fn::Ping\",\"source\":\"func Ping() -> i32 { return 2 }\"}]"
+    let ovRc = kudaStdin(["entity", "apply", "-i", "overload.kd", "-"], ovPatch.bytes())
+    report("entity apply supports legal generic struct overloads", ovRc == 0 && str.contains(readStr(ovFile), "return 2"), text())
+    // 11c6. Per-method impl widening, ambiguous receiver isolation, callback invocation
+    // effect propagation, and /factotum:ro vs factotum.close.
+    let implTwoFile = pjoin(folder, "impl_two.kd")
+    save(implTwoFile, """
+pkg demo
+
+struct Repo {
+    n: i32,
+}
+
+impl Repo {
+    func A(self: Repo) -> i32 {
+        let _ = fs.open_ro("/tmp/a")
+        return self.n
+    }
+
+    func B(self: Repo) -> i32 {
+        return self.n
+    }
+}
+""")
+    let implTwoRc = kudaStdin(["entity", "replace", "-i", "impl_two.kd", "demo::impl::Repo", "-"], "impl Repo {\n    func A(self: Repo) -> i32 {\n        let _ = fs.open_ro(\"/tmp/a\")\n        return self.n\n    }\n    func B(self: Repo) -> i32 {\n        let _ = fs.open_ro(\"/tmp/b\")\n        return self.n\n    }\n}\n".bytes())
+    report("entity replace catches widening in second impl method", implTwoRc == 1 && str.contains(text(), "/fs:ro"), text())
+    let ambigFile = pjoin(folder, "ambig_recv.kd")
+    save(ambigFile, """
+pkg demo
+
+struct PureR {
+    n: i32,
+}
+
+struct EffR {
+    n: i32,
+}
+
+func (r: PureR) Read() -> i32 {
+    return r.n
+}
+
+func (r: EffR) Read() -> i32 {
+    let _ = fs.open_ro("/tmp/secret")
+    return r.n
+}
+
+func Use(p: PureR, e: EffR) -> i32 {
+    return p.Read()
+}
+""")
+    let ambigRc = kudaStdin(["entity", "replace", "-i", "ambig_recv.kd", "demo::fn::Use", "-"], "func Use(p: PureR, e: EffR) -> i32 {\n    return e.Read()\n}\n".bytes())
+    report("entity replace blocks switching ambiguous receiver call", ambigRc == 1 && str.contains(text(), "/fs:ro"), text())
+    let cbInvokeFile = pjoin(folder, "cb_invoke.kd")
+    save(cbInvokeFile, "pkg demo\n\nfunc Run(cb: func(i32) -> i32 uses /fs:rw) -> i32 {\n    return 0\n}\n")
+    let cbInvokeRc = kudaStdin(["entity", "replace", "-i", "cb_invoke.kd", "demo::fn::Run", "-"], "func Run(cb: func(i32) -> i32 uses /fs:rw) -> i32 {\n    return cb(1)\n}\n".bytes())
+    report("entity replace blocks newly invoking effectful callback param", cbInvokeRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let facRoFile = pjoin(folder, "fac_ro.kd")
+    save(facRoFile, "pkg demo\n\nfunc FacRo() -> i32 uses /factotum:ro {\n    return 0\n}\n")
+    let facRoRc = kudaStdin(["entity", "replace", "-i", "fac_ro.kd", "demo::fn::FacRo", "-"], "func FacRo() -> i32 uses /factotum:ro {\n    let _ = factotum.close(0)\n    return 0\n}\n".bytes())
+    report("entity replace refuses /factotum:ro covering factotum.close", facRoRc == 1 && str.contains(text(), "/factotum:rw"), text())
+    // 11d. Strict JSON rejects malformed raw UTF-8 bytes
+    let badUtf8: [12]u8 = [91, 123, 34, 111, 112, 34, 58, 34, 0xff, 34, 125, 93]
+    let badUtf8Rc = kudaStdin(["entity", "apply", "sample.kd", "-"], badUtf8[..])
+    report("entity apply rejects malformed raw UTF-8 in JSON", badUtf8Rc == 1 && str.contains(text(), "UTF-8"), text())
+    // 12. Shebang preservation
+    let shFile = pjoin(folder, "script.kd")
+    let shSrc = "#!/usr/bin/env -S kuda run\n\npkg demo\n\nfunc One() -> i32 {\n    return 1\n}\n"
+    save(shFile, shSrc)
+    let shRep = pjoin(folder, "sh_rep.kd")
+    save(shRep, "func One() -> i32 {\n    return 42\n}\n")
+    let shRc = kuda(["entity", "replace", "-i", "script.kd", "demo::fn::One", "sh_rep.kd"])
+    let shAfter = readStr(shFile)
+    let shFmt = kuda(["fmt", "--check", "script.kd"])
+    report("entity replace preserves shebang and formatting", shRc == 0 && shAfter.starts_with("#!/usr/bin/env -S kuda run\n\n") && str.contains(shAfter, "return 42") && shFmt == 0, shAfter)
+    // Round-7 regression checks: forward-declared callback alias (plus chain),
+    // nested func(Loud) callback type, and receiver method first callback param.
+    let fwdAliasFile = pjoin(folder, "fwd_alias.kd")
+    save(fwdAliasFile, "pkg demo\n\nfunc Invoke(cb: OuterHook) {\n    cb()\n}\n\nfunc Caller(cb: OuterHook) {}\n\ntype OuterHook = InnerHook\n\ntype InnerHook = func() uses /fs:rw\n")
+    let fwdAliasRc = kudaStdin(["entity", "replace", "-i", "fwd_alias.kd", "demo::fn::Caller", "-"], "func Caller(cb: OuterHook) {\n    Invoke(cb)\n}\n".bytes())
+    report("entity replace blocks forward-declared chained callback alias widening", fwdAliasRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let nestedCbFile = pjoin(folder, "nested_cb.kd")
+    save(nestedCbFile, "pkg demo\n\ntype Loud = func() uses /io/stdout:wo\n\nfunc Run(f: func(Loud), cb: Loud) {\n    f(cb)\n}\n")
+    let nestedCbRc = kudaStdin(["entity", "replace", "-i", "nested_cb.kd", "demo::fn::Run", "-"], "func Run(f: func(Loud), cb: Loud) {\n    println(\"hi\")\n    f(cb)\n}\n".bytes())
+    report("entity replace blocks nested callback alias granting enclosing stdout", nestedCbRc == 1 && str.contains(text(), "/io/stdout:wo"), text())
+    let recvCbFile = pjoin(folder, "recv_cb.kd")
+    save(recvCbFile, "pkg demo\n\ntype Hook = func() uses /fs:rw\n\nstruct Repo {\n    x: i32,\n}\n\nfunc (r: &Repo) Run(cb: Hook) {}\n")
+    let recvCbRc = kudaStdin(["entity", "replace", "-i", "recv_cb.kd", "demo::fn::Repo.Run", "-"], "func (r: &Repo) Run(cb: Hook) {\n    cb()\n}\n".bytes())
+    report("entity replace blocks receiver method invoking first callback alias", recvCbRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let cmtCbFile = pjoin(folder, "cmt_cb.kd")
+    save(cmtCbFile, "pkg demo\n\nfunc Invoke(cb: /*note*/ OuterHook) {\n    cb()\n}\n\nfunc Caller(cb: /*note*/ OuterHook) {}\n\ntype OuterHook = /*note*/ InnerHook\n\ntype InnerHook = func() uses /fs:rw\n")
+    let cmtCbRc = kudaStdin(["entity", "replace", "-i", "cmt_cb.kd", "demo::fn::Caller", "-"], "func Caller(cb: /*note*/ OuterHook) {\n    Invoke(cb)\n}\n".bytes())
+    report("entity replace handles commented callback alias chain", cmtCbRc == 1 && str.contains(text(), "/fs:rw"), text())
+    let deepAliasFile = pjoin(folder, "deep_alias.kd")
+    save(deepAliasFile, "pkg demo\n\nfunc Caller(cb: A01) {}\n\ntype A01 = A02\ntype A02 = A03\ntype A03 = A04\ntype A04 = A05\ntype A05 = A06\ntype A06 = A07\ntype A07 = A08\ntype A08 = A09\ntype A09 = A10\ntype A10 = A11\ntype A11 = A12\ntype A12 = A13\ntype A13 = A14\ntype A14 = A15\ntype A15 = A16\ntype A16 = A17\ntype A17 = A18\ntype A18 = func() uses /fs:rw\n")
+    let deepAliasRc = kudaStdin(["entity", "replace", "-i", "deep_alias.kd", "demo::fn::Caller", "-"], "func Caller(cb: A01) {\n    cb()\n}\n".bytes())
+    report("entity replace handles 18-hop callback alias chain", deepAliasRc == 1 && str.contains(text(), "/fs:rw"), text())
+    // 13. 2-worker parallel edit test: disjoint entities succeed; colliding fails closed.
+    let parDisjoint = pjoin(folder, "par_disjoint.kd")
+    save(parDisjoint, baseSrc)
+    let dAlpha = getBodyDigest("par_disjoint.kd", "demo::fn::Alpha")
+    let dBeta = getBodyDigest("par_disjoint.kd", "demo::fn::Beta")
+    let repAlpha = pjoin(folder, "rep_alpha.kd")
+    save(repAlpha, "func Alpha(a: i32) -> i32 {\n    return a + 100\n}\n")
+    let repBeta = pjoin(folder, "rep_beta.kd")
+    save(repBeta, "func Beta(b: i32) -> i32 {\n    return b + 200\n}\n")
+    let logA = pjoin(folder, "par_a.log")
+    let logB = pjoin(folder, "par_b.log")
+    let noneEnv: [1]str = [""]
+    let argsA: [10]str = ["-C", folder, compiler, "entity", "replace", "-i", "--expect-digest", prefix16(dAlpha), "par_disjoint.kd", "demo::fn::Alpha"]
+    var fullA: [11]str = [argsA[0], argsA[1], argsA[2], argsA[3], argsA[4], argsA[5], argsA[6], argsA[7], argsA[8], argsA[9], "rep_alpha.kd"]
+    var fullB: [11]str = ["-C", folder, compiler, "entity", "replace", "-i", "--expect-digest", prefix16(dBeta), "par_disjoint.kd", "demo::fn::Beta", "rep_beta.kd"]
+    let pidA = proc.start("/usr/bin/env", fullA[..], noneEnv[0..0], "", "", logA, logA)
+    let pidB = proc.start("/usr/bin/env", fullB[..], noneEnv[0..0], "", "", logB, logB)
+    let stA = if pidA.err == 0 {
+        waitFor(pidA.val)
+    } else {
+        255
+    }
+    let stB = if pidB.err == 0 {
+        waitFor(pidB.val)
+    } else {
+        255
+    }
+    let parDisjointAfter = readStr(parDisjoint)
+    report("parallel disjoint entity edits both succeed", stA == 0 && stB == 0 && str.contains(parDisjointAfter, "return a + 100") && str.contains(parDisjointAfter, "return b + 200"), cat(readStr(logA), readStr(logB)))
+    // Colliding entity edit with same --expect-digest: exactly 1 succeeds, 1 fails closed.
+    let parCollide = pjoin(folder, "par_collide.kd")
+    save(parCollide, baseSrc)
+    let dCol = getBodyDigest("par_collide.kd", "demo::fn::Alpha")
+    let repAlpha2 = pjoin(folder, "rep_alpha2.kd")
+    save(repAlpha2, "func Alpha(a: i32) -> i32 {\n    return a + 300\n}\n")
+    let logC1 = pjoin(folder, "col_1.log")
+    let logC2 = pjoin(folder, "col_2.log")
+    let colA: [11]str = ["-C", folder, compiler, "entity", "replace", "-i", "--expect-digest", prefix16(dCol), "par_collide.kd", "demo::fn::Alpha", "rep_alpha.kd"]
+    let colB: [11]str = ["-C", folder, compiler, "entity", "replace", "-i", "--expect-digest", prefix16(dCol), "par_collide.kd", "demo::fn::Alpha", "rep_alpha2.kd"]
+    let pidC1 = proc.start("/usr/bin/env", colA[..], noneEnv[0..0], "", "", logC1, logC1)
+    let pidC2 = proc.start("/usr/bin/env", colB[..], noneEnv[0..0], "", "", logC2, logC2)
+    let stC1 = if pidC1.err == 0 {
+        waitFor(pidC1.val)
+    } else {
+        255
+    }
+    let stC2 = if pidC2.err == 0 {
+        waitFor(pidC2.val)
+    } else {
+        255
+    }
+    let exactlyOneWon = (stC1 == 0 && stC2 == 1) || (stC1 == 1 && stC2 == 0)
+    let loserLog = if stC1 == 1 {
+        readStr(logC1)
+    } else {
+        readStr(logC2)
+    }
+    report("parallel colliding entity edit fails closed on CAS", exactlyOneWon && str.contains(loserLog, "digest mismatch"), cat(readStr(logC1), readStr(logC2)))
+    println("test_kudac_entity: {}/{} passed (failed={})", cases - failed, cases, failed)
+    return if failed == 0 {
+        0
+    } else {
+        1
+    }
+}
