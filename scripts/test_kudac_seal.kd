@@ -1357,8 +1357,265 @@ func outputHardening() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stder
     return true
 }
 
+func readBinFile(file: str) -> usize uses /fs:ro {
+    let fd = fs.open_ro(file)
+    if fd.err != 0 {
+        return 0
+    }
+    var n: usize = 0
+    while n < image.len {
+        let part = fs.pread(fd.val, n as u64, image[n..image.len])
+        if part.err != 0 || part.val == 0 {
+            break
+        }
+        n += part.val
+    }
+    fs.close(fd.val)
+    if n == image.len {
+        return 0
+    }
+    return n
+}
+
+func putLeU64Bytes(mut buf: []mut u8, off: usize, v: usize) {
+    var x = v
+    for i in 0..8 {
+        buf[off + i] = (x & 255) as u8
+        x >>= 8
+    }
+}
+
+func writeMutatedAndReject(srcFile: str, dstFile: str, offset: usize, xorByte: u8, label: str) -> bool uses /proc:exec, /fs:rw, /io/stderr:wo {
+    let n = readBinFile(srcFile)
+    if n == 0 || offset >= n {
+        eprintln("FAIL dynamicElfSeal read/offset for {}", label)
+        return false
+    }
+    image[offset] ^= xorByte
+    fs.unlink(dstFile)
+    let made = fs.create_executable(dstFile, image[0..n])
+    if made.err != 0 || made.val != n {
+        eprintln("FAIL dynamicElfSeal write for {}", label)
+        return false
+    }
+    let vr: [3]str = ["verify-receipt", "--json", dstFile]
+    if run(compiler, vr[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL verify-receipt accepted tampered {} ({}): [{}]", label, dstFile, text())
+        return false
+    }
+    let ri: [4]str = ["receipt", "inspect", "--json", dstFile]
+    if run(compiler, ri[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt inspect accepted tampered {} ({}): [{}]", label, dstFile, text())
+        return false
+    }
+    return true
+}
+
+func dynamicElfSeal() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // 1. Static ELF baseline check (3 PHDRs).
+    let staticN = readBinFile(path("hello"))
+    if staticN < 232 || leU16(image[0..staticN], 56) != 3 {
+        eprintln("FAIL expected static 3-PHDR hello ELF")
+        return false
+    }
+    let staticRi: [4]str = ["receipt", "inspect", "--json", path("hello")]
+    if run(compiler, staticRi[..]) != 0 || !str.contains(text(), "\"valid\":true") {
+        eprintln("FAIL receipt inspect on static hello: [{}]", text())
+        return false
+    }
+    // 2. Build dynamic 7-PHDR Linux ELF via imported /gpu:rw package.
+    let projDir = path("dyn_seal")
+    let libDir = cat(projDir, "/gpulib")
+    let mkLib: [2]str = ["-p", libDir]
+    if run("/bin/mkdir", mkLib[..]) != 0 {
+        eprintln("FAIL mkdir {}", libDir)
+        return false
+    }
+    let manifestPath = cat(projDir, "/kuda.toml")
+    let libSrc = cat(libDir, "/lib.kd")
+    let mainSrc = cat(projDir, "/main.kd")
+    if !save(manifestPath, b"[package]\nname = \"vkseal\"\nversion = \"0.1.0\"\n") || !save(libSrc, b"pkg gpulib\nfunc ping() -> i32 { return 7 }\nfunc touch_gpu() uses /gpu:rw {}\n") || !save(mainSrc, b"pkg main\nimport vkseal.gpulib\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"hi {}\", gpulib.ping())\n    return 0\n}\n") {
+        eprintln("FAIL writing dynamic seal fixture sources")
+        return false
+    }
+    let dynBin = cat(projDir, "/dyn-sealed")
+    let bSeal: [5]str = ["build", "--seal", "-o", dynBin, mainSrc]
+    if run(compiler, bSeal[..]) != 0 {
+        eprintln("FAIL dynamic ELF --seal build: [{}]", text())
+        return false
+    }
+    let dynStrict = cat(projDir, "/dyn-strict")
+    let bStrict: [5]str = ["build", "--seal=strict", "-o", dynStrict, mainSrc]
+    if run(compiler, bStrict[..]) != 0 {
+        eprintln("FAIL dynamic ELF --seal=strict build: [{}]", text())
+        return false
+    }
+    let dynFacts = cat(projDir, "/dyn-facts")
+    let bFacts: [6]str = ["build", "--seal", "--facts", "-o", dynFacts, mainSrc]
+    if run(compiler, bFacts[..]) != 0 {
+        eprintln("FAIL dynamic ELF --seal --facts build: [{}]", text())
+        return false
+    }
+    // 3. ML-DSA-65 signed dynamic ELF seal.
+    let keyPath = cat(projDir, "/dyn.key")
+    let kgArgs: [5]str = ["mod", "keygen", "--out", keyPath, "--json"]
+    if run(compiler, kgArgs[..]) != 0 {
+        eprintln("FAIL mod keygen for dynamic seal: [{}]", text())
+        return false
+    }
+    let pkPrefix = "\"pubkey\":\""
+    let keyOut = text()
+    var pkStart: usize = keyOut.len
+    if keyOut.len >= pkPrefix.len {
+        for i in 0..keyOut.len - pkPrefix.len + 1 {
+            if str.slice(keyOut, i, i + pkPrefix.len) == pkPrefix {
+                pkStart = i + pkPrefix.len
+                break
+            }
+        }
+    }
+    var pkEnd = pkStart
+    while pkEnd < keyOut.len && keyOut[pkEnd] != 34u8 {
+        pkEnd += 1
+    }
+    let pubkey = cat(str.slice(keyOut, pkStart, pkEnd), "")
+    if pubkey.len != 3904 {
+        eprintln("FAIL unexpected dynamic seal pubkey len {}", pubkey.len)
+        return false
+    }
+    let dynSigned = cat(projDir, "/dyn-signed")
+    let bSigned: [6]str = ["build", "--seal", cat("--sign-key=", keyPath), "-o", dynSigned, mainSrc]
+    if run(compiler, bSigned[..]) != 0 {
+        eprintln("FAIL signed dynamic ELF --seal build: [{}]", text())
+        return false
+    }
+    // 4. Inspect dynamic ELF PHDR layout and verify offsets.
+    let n = readBinFile(dynBin)
+    if n < 512 {
+        eprintln("FAIL dynamic ELF too small: {}", n)
+        return false
+    }
+    let phoff = leU64(image[0..n], 32)
+    let phentsize = leU16(image[0..n], 54)
+    let phnum = leU16(image[0..n], 56)
+    if phoff != 64 || phentsize != 56 || phnum != 7 {
+        eprintln("FAIL expected dynamic 7-PHDR ELF (phoff={} phentsize={} phnum={})", phoff, phentsize, phnum)
+        return false
+    }
+    var loadRxOff: usize = 0
+    var loadRwOff: usize = 0
+    var loadEnd: usize = 0
+    var dynOff: usize = 0
+    var interpOff: usize = 0
+    var hasPhdr = false
+    for i in 0..phnum {
+        let base = phoff + i * phentsize
+        let pType = leU32(image[0..n], base)
+        let pOff = leU64(image[0..n], base + 8)
+        let pFilesz = leU64(image[0..n], base + 32)
+        if pType == 6 {
+            hasPhdr = true
+        } else if pType == 3 {
+            interpOff = pOff
+        } else if pType == 2 {
+            dynOff = pOff
+        } else if pType == 1 && pFilesz > 0 {
+            if pOff == 0 {
+                loadRxOff = pOff
+            } else {
+                loadRwOff = pOff
+            }
+            if pOff + pFilesz > loadEnd {
+                loadEnd = pOff + pFilesz
+            }
+        }
+    }
+    if !hasPhdr || interpOff == 0 || dynOff == 0 || loadRwOff == 0 || loadEnd <= loadRwOff || loadEnd >= n {
+        eprintln("FAIL unexpected dynamic PHDR layout (phdr={} interp={} dyn={} rw={} end={} n={})", hasPhdr, interpOff, dynOff, loadRwOff, loadEnd, n)
+        return false
+    }
+    // 5. Verify --seal, --seal=strict, --facts, and ML-DSA-65 signed dynamic ELFs.
+    let vrOk: [3]str = ["verify-receipt", "--json", dynBin]
+    if run(compiler, vrOk[..]) != 0 || !str.contains(text(), "\"valid\":true") {
+        eprintln("FAIL verify-receipt on dynamic --seal: [{}]", text())
+        return false
+    }
+    let riOk: [4]str = ["receipt", "inspect", "--json", dynBin]
+    if run(compiler, riOk[..]) != 0 || !str.contains(text(), "\"valid\":true") {
+        eprintln("FAIL receipt inspect on dynamic --seal: [{}]", text())
+        return false
+    }
+    let riStrict: [4]str = ["receipt", "inspect", "--json", dynStrict]
+    if run(compiler, riStrict[..]) != 0 || !str.contains(text(), "\"valid\":true") || !str.contains(text(), "\"mode\":\"strict\"") {
+        eprintln("FAIL receipt inspect on dynamic --seal=strict: [{}]", text())
+        return false
+    }
+    let riFacts: [5]str = ["receipt", "inspect", "--require-facts", "--json", dynFacts]
+    if run(compiler, riFacts[..]) != 0 || !str.contains(text(), "\"valid\":true") || !str.contains(text(), "\"facts_verified\":true") {
+        eprintln("FAIL receipt inspect on dynamic --seal --facts: [{}]", text())
+        return false
+    }
+    let riSigned: [7]str = ["receipt", "inspect", "--pubkey", pubkey, "--require-signed", "--json", dynSigned]
+    if run(compiler, riSigned[..]) != 0 || !str.contains(text(), "\"valid\":true") || !str.contains(text(), "\"sig_valid\":true") {
+        eprintln("FAIL receipt inspect on signed dynamic --seal: [{}]", text())
+        return false
+    }
+    // 6. Flip 1 byte in RX PT_LOAD, RW/DYNAMIC PT_LOAD, PT_INTERP, manifest body, and digest.
+    if !writeMutatedAndReject(dynBin, cat(projDir, "/tamper-rx"), loadRxOff + 0x200, 1u8, "RX PT_LOAD") || !writeMutatedAndReject(dynBin, cat(projDir, "/tamper-rw"), loadRwOff + 0x20, 1u8, "RW/DYNAMIC PT_LOAD") || !writeMutatedAndReject(dynBin, cat(projDir, "/tamper-interp"), interpOff, 1u8, "PT_INTERP") || !writeMutatedAndReject(dynBin, cat(projDir, "/tamper-dyn"), dynOff, 1u8, "PT_DYNAMIC") || !writeMutatedAndReject(dynBin, cat(projDir, "/tamper-manifest"), loadEnd + 16, 1u8, "manifest body") {
+        return false
+    }
+    // 7. Mutate PHDRs directly (e_phnum=2, e_phnum=17, PT_DYNAMIC past loadEnd, PT_GNU_STACK filesz=1).
+    let n2 = readBinFile(dynBin)
+    if n2 == 0 {
+        return false
+    }
+    image[56] = 2u8
+    image[57] = 0u8
+    let badPh2 = cat(projDir, "/bad-ph2")
+    fs.unlink(badPh2)
+    let _w1 = fs.create_executable(badPh2, image[0..n2])
+    let riPh2: [4]str = ["receipt", "inspect", "--json", badPh2]
+    if run(compiler, riPh2[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt inspect accepted e_phnum=2: [{}]", text())
+        return false
+    }
+    let _n3 = readBinFile(dynBin)
+    image[56] = 17u8
+    image[57] = 0u8
+    let badPh17 = cat(projDir, "/bad-ph17")
+    fs.unlink(badPh17)
+    let _w2 = fs.create_executable(badPh17, image[0..n2])
+    let riPh17: [4]str = ["receipt", "inspect", "--json", badPh17]
+    if run(compiler, riPh17[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt inspect accepted e_phnum=17: [{}]", text())
+        return false
+    }
+    let _n4 = readBinFile(dynBin)
+    putLeU64Bytes(image[0..n2], 64 + 5 * 56 + 32, 0x10000)
+    let badDynSz = cat(projDir, "/bad-dynsz")
+    fs.unlink(badDynSz)
+    let _w3 = fs.create_executable(badDynSz, image[0..n2])
+    let riDynSz: [4]str = ["receipt", "inspect", "--json", badDynSz]
+    if run(compiler, riDynSz[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt inspect accepted PT_DYNAMIC past loadEnd: [{}]", text())
+        return false
+    }
+    let _n5 = readBinFile(dynBin)
+    putLeU64Bytes(image[0..n2], 64 + 6 * 56 + 32, 1)
+    let badStack = cat(projDir, "/bad-stack")
+    fs.unlink(badStack)
+    let _w4 = fs.create_executable(badStack, image[0..n2])
+    let riStack: [4]str = ["receipt", "inspect", "--json", badStack]
+    if run(compiler, riStack[..]) == 0 || !str.contains(text(), "\"valid\":false") {
+        eprintln("FAIL receipt inspect accepted PT_GNU_STACK filesz=1: [{}]", text())
+        return false
+    }
+    println("PASS dynamic 7-PHDR ELF --seal, --seal=strict, --facts, ML-DSA-65, and tamper/PHDR rejections")
+    return true
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage() && proofReceipts() && outputHardening()
+    return probe() && basics() && options() && arm64Seal() && sealV2() && programs() && network() && children() && damage() && proofReceipts() && outputHardening() && dynamicElfSeal()
 }
 
 func strictScheduler() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

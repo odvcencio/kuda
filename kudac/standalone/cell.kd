@@ -27,6 +27,14 @@ const (
     EM_X86_64: usize = 62
     EM_AARCH64: usize = 183
     // Minimum ELF header + 3 program headers (PT_LOAD RX, PT_LOAD RW BSS, PT_GNU_STACK).
+    SealElfHdrSize: usize = 64
+    SealPhdrSize: usize = 56
+    SealMinPhnum: usize = 3
+    SealMaxPhnum: usize = 16
+    SealMaxPhdrBytes: usize = 896
+    SealPtLoad: usize = 1
+    SealPtPhdr: usize = 6
+    SealPtGnuStack: usize = 0x6474e551
     SealMinLoadEnd: usize = 232
     // Landlock names each right to a file by a bit. Version 1 has the first 13,
     // version 2 adds the move to another folder and version 3 truncation.
@@ -267,7 +275,16 @@ func sealRecord(text: []u8) -> []u8 uses /io/stderr:wo, /io/stdout:wo {
     if embeddedLen > SealLimit {
         problem("--seal: the manifest is too long")
     }
-    if pc < SealMinLoadEnd || littleEndian(image[0..64], 40, 8) != 0 || littleEndian(image[0..64], 58, 6) != 0 || littleEndian(image[64..120], 32, 8) != pc {
+    let phnum = littleEndian(image[0..64], 56, 2)
+    if pc < SealMinLoadEnd || littleEndian(image[0..64], 32, 8) != SealElfHdrSize || littleEndian(image[0..64], 40, 8) != 0 || littleEndian(image[0..64], 52, 2) != SealElfHdrSize || littleEndian(image[0..64], 54, 2) != SealPhdrSize || phnum < SealMinPhnum || phnum > SealMaxPhnum || littleEndian(image[0..64], 58, 6) != 0 {
+        problem("--seal: unexpected ELF header layout")
+    }
+    let phdrBytes = phnum * SealPhdrSize
+    if pc < SealElfHdrSize + phdrBytes {
+        problem("--seal: unexpected ELF header layout")
+    }
+    let loadEnd = elfLoadEnd(image[SealElfHdrSize..SealElfHdrSize + phdrBytes], phnum, pc)
+    if loadEnd == 0 || loadEnd != pc {
         problem("--seal: unexpected ELF header layout")
     }
     kudac.pkg_sha256_init()
@@ -339,13 +356,83 @@ func validSectionEntry(table: []u8, base: usize, nameKind: usize, from: usize, s
     return littleEndian(table, base, 8) == nameKind && littleEndian(table, base + 8, 8) == 0 && littleEndian(table, base + 16, 8) == 0 && littleEndian(table, base + 24, 8) == from && littleEndian(table, base + 32, 8) == size && littleEndian(table, base + 40, 8) == 0 && littleEndian(table, base + 48, 8) == 1 && littleEndian(table, base + 56, 8) == 0
 }
 
+// Scan all ELF program headers with overflow-safe bounds checks and return
+// the highest byte covered by PT_LOAD segments, or 0 if invalid.
+// Rejects any segment whose file bytes fall outside [0..loadEnd], requires a
+// PT_LOAD covering [0..phdrEnd], and preserves the exact 3-PHDR static layout.
+func elfLoadEnd(phdrs: []u8, phnum: usize, limit: usize) -> usize {
+    if phnum < SealMinPhnum || phnum > SealMaxPhnum {
+        return 0
+    }
+    let phdrBytes = phnum * SealPhdrSize
+    let phdrEnd = SealElfHdrSize + phdrBytes
+    if phdrs.len != phdrBytes || limit < phdrEnd {
+        return 0
+    }
+    if phnum == SealMinPhnum {
+        if littleEndian(phdrs, 0, 4) != SealPtLoad || littleEndian(phdrs, 8, 8) != 0 {
+            return 0
+        }
+        if littleEndian(phdrs, SealPhdrSize, 4) != SealPtLoad || littleEndian(phdrs, SealPhdrSize + 32, 8) != 0 {
+            return 0
+        }
+        if littleEndian(phdrs, 2 * SealPhdrSize, 4) != SealPtGnuStack || littleEndian(phdrs, 2 * SealPhdrSize + 32, 8) != 0 {
+            return 0
+        }
+    }
+    var hasZeroLoad = false
+    var loadEnd: usize = 0
+    for i in 0..phnum {
+        let base = i * SealPhdrSize
+        let pType = littleEndian(phdrs, base, 4)
+        let pOffset = littleEndian(phdrs, base + 8, 8)
+        let pFilesz = littleEndian(phdrs, base + 32, 8)
+        if pType == SealPtGnuStack && pFilesz != 0 {
+            return 0
+        }
+        if pType == SealPtPhdr && (pOffset != SealElfHdrSize || pFilesz != phdrBytes) {
+            return 0
+        }
+        if pFilesz > 0 {
+            if pOffset > limit || pFilesz > limit - pOffset {
+                return 0
+            }
+            if pType == SealPtLoad {
+                let pEnd = pOffset + pFilesz
+                if pOffset == 0 && pFilesz >= phdrEnd {
+                    hasZeroLoad = true
+                }
+                if pEnd > loadEnd {
+                    loadEnd = pEnd
+                }
+            }
+        }
+    }
+    if !hasZeroLoad || loadEnd < phdrEnd {
+        return 0
+    }
+    // Every program header carrying file bytes must lie within [0..loadEnd]
+    // so zero unhashed mapped bytes can live past loadEnd.
+    for i in 0..phnum {
+        let base = i * SealPhdrSize
+        let pOffset = littleEndian(phdrs, base + 8, 8)
+        let pFilesz = littleEndian(phdrs, base + 32, 8)
+        if pFilesz > 0 {
+            if pOffset > loadEnd || pFilesz > loadEnd - pOffset {
+                return 0
+            }
+        }
+    }
+    return loadEnd
+}
+
 // The manifest in a program, or "" if the file does not have exactly the
 // sections and program-header layout that sealRecord writes. A search for a
 // text would not do: other programs, such as this compiler, contain the same
 // words.
 func sealOf(fd: i32) -> str uses /fs:ro {
     var head: [64]u8
-    var phdrs: [168]u8
+    var phdrs: [SealMaxPhdrBytes]u8
     var table: [192]u8
     var names: [22]u8 // SealNames
     var pad: [8]u8
@@ -357,21 +444,17 @@ func sealOf(fd: i32) -> str uses /fs:ro {
     let size = whole.val as usize
     let at = littleEndian(head, 40, 8)
     let machine = littleEndian(head, 18, 2)
+    let phnum = littleEndian(head, 56, 2)
     // ELF, 64 bits, little endian, x86-64 or aarch64, exact header & section table sizes.
-    if littleEndian(head, 0, 6) != 0x0102464c457f || (machine != EM_X86_64 && machine != EM_AARCH64) || littleEndian(head, 32, 8) != 64 || littleEndian(head, 52, 6) != 0x000300380040 || littleEndian(head, 58, 6) != 0x200030040 {
+    if littleEndian(head, 0, 6) != 0x0102464c457f || (machine != EM_X86_64 && machine != EM_AARCH64) || littleEndian(head, 32, 8) != SealElfHdrSize || littleEndian(head, 52, 2) != SealElfHdrSize || littleEndian(head, 54, 2) != SealPhdrSize || phnum < SealMinPhnum || phnum > SealMaxPhnum || littleEndian(head, 58, 6) != 0x200030040 {
         return ""
     }
-    if size < SealMinLoadEnd || !readAt(fd, 64, phdrs) {
+    let phdrBytes = phnum * SealPhdrSize
+    if size < SealElfHdrSize + phdrBytes || !readAt(fd, SealElfHdrSize, phdrs[0..phdrBytes]) {
         return ""
     }
-    // ph0 must be PT_LOAD starting at file offset 0; ph1 (PT_LOAD BSS) and ph2
-    // (PT_GNU_STACK) must carry no file bytes so nothing outside [0..loadEnd]
-    // is mapped by the kernel.
-    let loadEnd = littleEndian(phdrs, 32, 8)
-    if littleEndian(phdrs, 0, 4) != 1 || littleEndian(phdrs, 8, 8) != 0 || loadEnd < SealMinLoadEnd {
-        return ""
-    }
-    if littleEndian(phdrs, 56, 4) != 1 || littleEndian(phdrs, 56 + 32, 8) != 0 || littleEndian(phdrs, 112, 4) != 0x6474e551 || littleEndian(phdrs, 112 + 32, 8) != 0 {
+    let loadEnd = elfLoadEnd(phdrs[0..phdrBytes], phnum, size)
+    if loadEnd == 0 {
         return ""
     }
     if at % 8 != 0 || at > size || size - at != table.len || !readAt(fd, at, table) {
