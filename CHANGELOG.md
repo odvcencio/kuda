@@ -11,13 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **WebGPU pass profiling (`std.gpu.pprof`, `#733`, `#734`):** [profile WebGPU passes](docs/PROFILING.md#profile-webgpu-render-and-compute-passes) with `std.gpu.pprof`, inspect captures with `kuda pprof top --focus NAME` (including executions below timestamp resolution), and download GPU pass profiles from all five browser benchmarks.
+- **WebGPU pass profiling (`std.gpu.pprof`, `#733`, `#734`, `#738`, `#740`):** [profile WebGPU passes](docs/PROFILING.md#profile-webgpu-render-and-compute-passes) with `std.gpu.pprof`, inspect captures with `kuda pprof top --focus NAME` (including executions below timestamp resolution), profile individual GPU solver stages in Dock 07 (`#738`), match slow WebGPU frames to browser/submission/GPU timings (`#740`), and download GPU pass profiles from all five browser benchmarks.
+- **Zero-alloc image codecs (`#743`):** added image probe, resizer, GIF89a, JPEG, and WebP VP8L codecs in `stdlib/image`.
 - **Batched WebGPU water ticks (`#732`):** `std.water.stepBatch` advances multiple simulation ticks in one WebGPU compute pass (`batchTicks` in [`docs/WEB_AND_GFX3D.md`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane)); Dock 07 includes all water ticks between draws in measured frame timings.
 - **New 1440p WebGPU benchmarks (`#730`):** added Whitecaps, Cut Glass, and Tidal Lock alongside Dock 07 and High Pass.
 - **Deep documentation, embedded CLI reference & site upgrade (`#735`, `#736`, `#737`):** aligned core `docs/`, `internal/apidoc/topics.md` (adding all 12 missing `std.*` modules), `docs/IDIOMATIC_KUDA.md`, `docs/KUDA_STYLE_GUIDE.md`, and `docs/CRYPTO_VERIFICATION.md` with `v0.26.x`; expanded the site handbook from **46 to 49 chapters** (`crypto-verification`, `portable-gpu-and-autodiff`, `fast-builds-and-distribution`); upgraded the site landing page, `/benchmarks` top nav, search/shortcuts, **8 playground modes** (`verify-strict`, `facts`), and **16 presets** (`grad-autodiff`, `strict-contracts`, `interval-transcendentals`).
 
 ### Fixed
 
+- **Cooperative `factotum.*` scheduling & suite diagnostics (`#739`):** routed `factotum.{dial_unix,read,write,close}` through the task-aware `linuxrt` scheduler in `parallel` non-Windows/non-iOS builds so fibers sharing a worker thread yield instead of deadlocking inside raw `poll()` (fixing `test_std_tls_mtls` under single-CPU contention), added a deterministic `@budget(threads = 1)` regression test in `scripts/test_std_factotum.kd`, and printed the last non-empty log lines in `scripts/run_suites.kd` when a suite exits non-zero without a `FAIL` prefix.
 - **Browser animation & CI reliability (`#728`, `#729`, `#731`):** handled early callbacks and reported browser clock in `scene3d` (`#728`), reduced browser allocations in Dock 07 animation (`#731`), synced `v0.26.0` CI seed digests and packaging manifests, and eliminated three `SIGPIPE=SIG_IGN` stdin pipe races in `scripts/test_kudac_cell.kd` (`#729`).
 
 ## [0.26.0] - 2027-01-01
