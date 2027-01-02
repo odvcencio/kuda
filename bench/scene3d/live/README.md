@@ -62,6 +62,18 @@ Dock 07 advances the water at 120 Hz. When two through six ticks fall between dr
 
 For example, a GPU span of 5 ms followed by 12 ms before the next frame starts leaves room to investigate the browser schedule. Check `scheduledMs` and `deadlines` alongside the GPU times. An average of 120 submissions per second can include late completions.
 
+### Find a pause in a live run
+
+With `measure&timings` and GPU timestamp support, **Save JSON** includes `slowFrames`. It keeps up to eight intervals, longest first. Each row belongs to the incoming frame, even at a camera cut. `frame` is its zero-based submission index, `atMs` is the time since the first draw tick, and `shot` is empty for an unnamed camera.
+
+Start with the three intervals that determine `longestMs` in each row.
+
+- `drawIntervalMs` measures the time between animation callbacks that drew frames.
+- `submitIntervalMs` measures the time between returns from submitting those frames.
+- `gpuIntervalMs` includes both the gap before the new frame (`gpuGapMs`) and its GPU work (`gpuSpanMs`).
+
+If the callback is on time but submission is late, check `queueWaitMs` for time waiting for an earlier frame and `cpuMs` for time in the current draw and submission. `completionMs` starts at the same point as `cpuMs` and ends when the browser reports queue completion. These times overlap. A separate presentation trace is needed to tell when Chrome displayed a frame.
+
 ## Profile a GPU pass
 
 Open the [54-second Dock 07 profile](http://localhost:3131/?dock&story&pprof&varied&seed=413&caustics&gpuBudgetMs=6.5). After the run, select **Save pprof**. From the directory containing the download, run
@@ -76,7 +88,7 @@ The first report ranks passes by total GPU time. The second includes each camera
 
 All five scenes support `pprof`. You can also select **Profile GPU** on a timed live result to repeat the run with pass timestamps. The button requires WebGPU timestamp queries and browser gzip support. **Run without profiling** removes the option if capture fails.
 
-**Save JSON** includes `gpuProfile` only for a recorded run. Its `passes` and `gpuNs` match the profile totals. `stacks` counts distinct paths through the profile. `skipped` counts passes that already write their own timestamps. Keep a separate run without `pprof` to measure frame pacing. The pass totals exclude work between passes and profiling itself can affect the frame rate.
+**Save JSON** includes `gpuProfile` only for a recorded run. Its `passes` and `gpuNs` match the profile totals. `stacks` counts distinct paths through the profile. `skipped` counts passes that already write their own timestamps, including the two empty markers when the renderer samples its GPU budget. Keep a separate run without `pprof` to measure frame pacing. The pass totals exclude work between passes and profiling itself can affect the frame rate.
 
 ## Water, light and orbital motion
 
