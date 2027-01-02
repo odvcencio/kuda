@@ -137,7 +137,7 @@ func u32le(off: usize) -> u32 {
     return (binBuf[off] as u32) | ((binBuf[off + 1] as u32) << 8) | ((binBuf[off + 2] as u32) << 16) | ((binBuf[off + 3] as u32) << 24)
 }
 
-func validateSpirv(len: usize, wantEntries: u32, checkGlsl: bool) -> bool uses /io/stdout:wo {
+func validateSpirvEx(len: usize, wantEntries: u32, checkGlsl: bool, expectNonWritable: bool) -> bool uses /io/stdout:wo {
     if len < 20 || (len % 4) != 0 {
         println("  spv: bad size {}", len)
         return false
@@ -293,7 +293,7 @@ func validateSpirv(len: usize, wantEntries: u32, checkGlsl: bool) -> bool uses /
         section = rank
         pos += wc
     }
-    let baseOk = hasCap && hasExt && hasGlsl && hasMem && entries == wantEntries && execModes == wantEntries && hasArrayStride && hasBlock && hasOffset && hasDescSet && hasBinding && hasNonWritable && hasBuiltIn && hasReturn && hasFnEnd
+    let baseOk = hasCap && hasExt && hasGlsl && hasMem && entries == wantEntries && execModes == wantEntries && hasArrayStride && hasBlock && hasOffset && hasDescSet && hasBinding && (!expectNonWritable || hasNonWritable) && hasBuiltIn && hasReturn && hasFnEnd
     if !baseOk {
         println("  spv: missing core op/dec entries={}/{}", entries, wantEntries)
         return false
@@ -303,6 +303,10 @@ func validateSpirv(len: usize, wantEntries: u32, checkGlsl: bool) -> bool uses /
         return false
     }
     return true
+}
+
+func validateSpirv(len: usize, wantEntries: u32, checkGlsl: bool) -> bool uses /io/stdout:wo {
+    return validateSpirvEx(len, wantEntries, checkGlsl, true)
 }
 
 func testMultiKernel() uses /proc:exec, /fs:rw, /io/stdout:wo {
@@ -483,7 +487,7 @@ func testBf16AndFailures() uses /proc:exec, /fs:rw, /io/stdout:wo {
         @kernel
         func badop(x: []f32, out: []mut f32) {
             par for i in 0..out.len {
-                out[i] = math.sin(x[i])
+                out[i] = math.tan(x[i])
             }
         }
         """)
@@ -1063,6 +1067,436 @@ func testRuntimeDispatchAbiParity() uses /fs:rw, /proc:exec, /io/stdout:wo {
     ok("abi parity bf16 metal uint16_t slices and _Params at buffer(4)", bm.contains("device const uint16_t* b0 [[buffer(0)]]") && bm.contains("device uint16_t* b1 [[buffer(1)]]") && bm.contains("constant uint& n0 [[buffer(2)]]") && bm.contains("constant uint& n1 [[buffer(3)]]") && bm.contains("constant kuda_k0_Params& params [[buffer(4)]]"), "unexpected bf16 metal layout")
 }
 
+func runSpirvVal(name: str, spvPath: str) uses /proc:exec, /io/stdout:wo {
+    if runCmd("/usr/bin/test", ["-x", "/usr/bin/spirv-val"]) != 0 {
+        println("SKIP spirv-val {}: /usr/bin/spirv-val absent", name)
+        return
+    }
+    let rc = runCmd("/usr/bin/spirv-val", [spvPath])
+    ok(name, rc == 0, procText())
+}
+
+func spirvHasOp(len: usize, wantOp: u32) -> bool {
+    let words = len / 4
+    var pos: usize = 5
+    while pos < words {
+        let inst = u32le(pos * 4)
+        let wc = (inst >> 16) as usize
+        if wc == 0 || pos + wc > words {
+            return false
+        }
+        if (inst & 0xffffu32) == wantOp {
+            return true
+        }
+        pos += wc
+    }
+    return false
+}
+
+func spirvHasGlsl(len: usize, wantGop: u32) -> bool {
+    let words = len / 4
+    var pos: usize = 5
+    while pos < words {
+        let inst = u32le(pos * 4)
+        let wc = (inst >> 16) as usize
+        if wc == 0 || pos + wc > words {
+            return false
+        }
+        if (inst & 0xffffu32) == 12u32 && wc >= 6 && u32le((pos + 4) * 4) == wantGop {
+            return true
+        }
+        pos += wc
+    }
+    return false
+}
+
+func testMath3dIntrinsics() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let src = writeSrc("math3d_ops.kd", """
+        pkg math3dk
+        @kernel
+        func shade_math(a: []f32, b: []f32, t: f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let s = math.sin(a[i])
+                let c = math.cos(a[i])
+                let l = math.log(math.abs(a[i]) + 1.0f32)
+                let p = math.pow(math.abs(b[i]) + 1.0f32, 2.2f32)
+                let fl = math.floor(s + c)
+                let ce = math.ceil(l)
+                let cl = math.clamp(p, 0.0f32, 4.0f32)
+                let m = math.mix(fl, ce, t)
+                let r = math.rsqrt(math.abs(m) + cl + 1.0f32)
+                out[i] = r
+            }
+        }
+        """)
+    let ptxOut = pathJoin(tmpDir, "math3d.ptx")
+    let wgslOut = pathJoin(tmpDir, "math3d.wgsl")
+    let metalOut = pathJoin(tmpDir, "math3d.metal")
+    let spvOut = pathJoin(tmpDir, "math3d.spv")
+    ok("math3d ptx builds", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, "ptx failed")
+    let ptx = readText(ptxOut)
+    ok("math3d ptx has all 9 intrinsics", ptx.contains("sin.approx.f32") && ptx.contains("cos.approx.f32") && ptx.contains("lg2.approx.f32") && ptx.contains("0f3f317218") && ptx.contains("ex2.approx.f32") && ptx.contains("cvt.rmi.f32.f32") && ptx.contains("cvt.rpi.f32.f32") && ptx.contains("rsqrt.approx.f32") && ptx.contains("max.f32") && ptx.contains("min.f32") && ptx.contains("fma.rn.f32"), "missing ptx op")
+    ok("math3d wgsl builds", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, "wgsl failed")
+    let wgsl = readText(wgslOut)
+    ok("math3d wgsl has all 9 intrinsics", wgsl.contains("sin(") && wgsl.contains("cos(") && wgsl.contains("log(") && wgsl.contains("pow(") && wgsl.contains("floor(") && wgsl.contains("ceil(") && wgsl.contains("clamp(") && wgsl.contains("mix(") && wgsl.contains("inverseSqrt("), "missing wgsl op")
+    ok("math3d metal builds", runCmd(compiler, ["build", "--target=metal", src, metalOut]) == 0, "metal failed")
+    let metal = readText(metalOut)
+    ok("math3d metal has all 9 intrinsics", metal.contains("sin(") && metal.contains("cos(") && metal.contains("log(") && metal.contains("pow(") && metal.contains("floor(") && metal.contains("ceil(") && metal.contains("clamp(") && metal.contains("mix(") && metal.contains("rsqrt("), "missing metal op")
+    ok("math3d spirv builds", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, "spirv failed")
+    let spvLen = readBin(spvOut)
+    ok("math3d spirv structure valid", validateSpirv(spvLen, 1, false), "invalid math3d spirv")
+    ok("math3d spirv has all 9 GLSL.std.450 ids", spirvHasGlsl(spvLen, 8u32) && spirvHasGlsl(spvLen, 9u32) && spirvHasGlsl(spvLen, 13u32) && spirvHasGlsl(spvLen, 14u32) && spirvHasGlsl(spvLen, 26u32) && spirvHasGlsl(spvLen, 28u32) && spirvHasGlsl(spvLen, 32u32) && spirvHasGlsl(spvLen, 43u32) && spirvHasGlsl(spvLen, 46u32), "missing GLSL.std.450 id")
+    runSpirvVal("math3d spirv-val", spvOut)
+    // Fail-closed arity and type checks on new math intrinsics.
+    let badArity1 = writeSrc("bad_sin_arity.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.sin(x[i], 1.0f32) }
+        }
+        """)
+    let badArity2 = writeSrc("bad_clamp_arity.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.clamp(x[i], 0.0f32) }
+        }
+        """)
+    let badPowTy = writeSrc("bad_pow_ty.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.pow(x[i], 2u32) }
+        }
+        """)
+    let badMixTy = writeSrc("bad_mix_ty.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, m: u32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.mix(x[i], x[i], m) }
+        }
+        """)
+    let badNameSin = writeSrc("bad_name_sin.kd", """
+        pkg bad
+        @kernel
+        func sin(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.sin(x[i]) }
+        }
+        """)
+    let badNameInvSqrt = writeSrc("bad_name_invsqrt.kd", """
+        pkg bad
+        @kernel
+        func inverseSqrt(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = math.rsqrt(x[i]) }
+        }
+        """)
+    let badOut = pathJoin(tmpDir, "bad_m3d.out")
+    let targets: [4]str = ["ptx", "wgsl", "metal", "spirv"]
+    for t in targets {
+        let flag = match t {
+            "ptx" => "--target=ptx",
+            "wgsl" => "--target=wgsl",
+            "metal" => "--target=metal",
+            _ => "--target=spirv",
+        }
+        ok("reject sin wrong arity", runCmd(compiler, ["build", flag, badArity1, badOut]) == 1, t)
+        ok("reject clamp wrong arity", runCmd(compiler, ["build", flag, badArity2, badOut]) == 1, t)
+        ok("reject pow u32 arg", runCmd(compiler, ["build", flag, badPowTy, badOut]) == 1, t)
+        ok("reject mix u32 arg", runCmd(compiler, ["build", flag, badMixTy, badOut]) == 1, t)
+        ok("reject reserved math name sin", runCmd(compiler, ["build", flag, badNameSin, badOut]) == 1, t)
+        ok("reject reserved math name inverseSqrt", runCmd(compiler, ["build", flag, badNameInvSqrt, badOut]) == 1, t)
+    }
+}
+
+func testStridedIndexing() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let src = writeSrc("strided.kd", """
+        pkg stridek
+        @kernel
+        func rgba_luma(a: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let r = a[i * 4 + 0]
+                let g = a[i * 4 + 1]
+                let b = a[i * 4 + 2]
+                let alpha = a[i * 4 + 3]
+                out[i] = (0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b) * alpha
+            }
+        }
+        @kernel
+        func pack_alpha(a: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i * 4 + 3] = math.clamp(a[i * 4 + 3], 0.0f32, 1.0f32)
+            }
+        }
+        @kernel
+        func mat4_diag(m: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = m[i * 16] + m[i * 16 + 5] + m[i * 16 + 10] + m[i * 16 + 15]
+            }
+        }
+        @kernel
+        func accum_lane(a: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i * 2 + 1] += a[i * 2 + 0]
+            }
+        }
+        """)
+    let ptxOut = pathJoin(tmpDir, "strided.ptx")
+    let wgslOut = pathJoin(tmpDir, "strided.wgsl")
+    let metalOut = pathJoin(tmpDir, "strided.metal")
+    let spvOut = pathJoin(tmpDir, "strided.spv")
+    ok("strided ptx builds", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, "ptx failed")
+    let ptx = readText(ptxOut)
+    ok("strided ptx has overflow-guarded bounds and mad.lo.u64", ptx.contains("setp.le.u64 %done, %size, 3") && ptx.contains("sub.u64 %sidx, %size, 4") && ptx.contains("div.u64 %sidx, %sidx, 4") && ptx.contains("setp.gt.u64 %done, %i, %sidx") && ptx.contains("mad.lo.u64 %sidx, %i, 4, 3") && ptx.contains("mad.lo.u64 %sidx, %i, 16, 15") && ptx.contains("mad.lo.u64 %sidx, %i, 2, 1"), "bad strided ptx")
+    ok("strided wgsl builds", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, "wgsl failed")
+    let wgsl = readText(wgslOut)
+    ok("strided wgsl has overflow-guarded bounds and indexing", wgsl.contains("arrayLength(&kuda_k0_b0) <= 3u") && wgsl.contains("idx > (arrayLength(&kuda_k0_b0) - 1u - 3u) / 4u") && wgsl.contains("[idx * 4u + 3u]") && wgsl.contains("gid.x > (arrayLength(&kuda_k1_b1) - 1u - 3u) / 4u") && wgsl.contains("[idx * 16u + 15u]") && wgsl.contains("arrayLength(&kuda_k3_b0) <= 0u") && wgsl.contains("idx > (arrayLength(&kuda_k3_b0) - 1u) / 2u"), "bad strided wgsl")
+    ok("strided metal builds", runCmd(compiler, ["build", "--target=metal", src, metalOut]) == 0, "metal failed")
+    let metal = readText(metalOut)
+    ok("strided metal has overflow-guarded bounds and indexing", metal.contains("if (n0 <= 3u)") && metal.contains("if (gid > (n0 - 1u - 3u) / 4u)") && metal.contains("b0[gid * 4u + 3u]") && metal.contains("b1[gid * 4u + 3u]") && metal.contains("b0[gid * 16u + 15u]") && metal.contains("if (n0 <= 0u)") && metal.contains("if (gid > (n0 - 1u) / 2u)"), "bad strided metal")
+    ok("strided spirv builds", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, "spirv failed")
+    let spvLen = readBin(spvOut)
+    ok("strided spirv structure valid", validateSpirv(spvLen, 4, false), "invalid strided spirv")
+    ok("strided spirv has guard and index ops", spirvHasOp(spvLen, 178u32) && spirvHasOp(spvLen, 130u32) && spirvHasOp(spvLen, 134u32) && spirvHasOp(spvLen, 172u32) && spirvHasOp(spvLen, 132u32) && spirvHasOp(spvLen, 128u32), "missing spirv stride op")
+    runSpirvVal("strided spirv-val", spvOut)
+    // BF16 strided indexing succeeds on PTX/Metal and fails closed on WGSL/SPIR-V.
+    let bfStride = writeSrc("bf16_strided.kd", """
+        pkg bfstride
+        @kernel
+        func copy_bf_v2(x: []u16, out: []mut u16) {
+            par for i in 0..out.len {
+                out[i * 2 + 1] = math.bf16_bits(math.bf16_from_bits(x[i * 2 + 0]) * 2.0f32)
+            }
+        }
+        """)
+    let bfsOut = pathJoin(tmpDir, "bfs.out")
+    ok("bf16 strided ptx succeeds", runCmd(compiler, ["build", "--target=ptx", bfStride, bfsOut]) == 0, "ptx failed")
+    ok("bf16 strided metal succeeds", runCmd(compiler, ["build", "--target=metal", bfStride, bfsOut]) == 0, "metal failed")
+    ok("bf16 strided wgsl fails closed", runCmd(compiler, ["build", "--target=wgsl", bfStride, bfsOut]) != 0, "wgsl should fail")
+    ok("bf16 strided spirv fails closed", runCmd(compiler, ["build", "--target=spirv", bfStride, bfsOut]) != 0, "spirv should fail")
+    // Invalid / out-of-range stride forms must fail closed on all 4 backends.
+    let badK17 = writeSrc("bad_k17.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 17 + 0] }
+        }
+        """)
+    let badK1 = writeSrc("bad_k1.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 1 + 0] }
+        }
+        """)
+    let badK0 = writeSrc("bad_k0.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 0 + 0] }
+        }
+        """)
+    let badCEqK = writeSrc("bad_ceqk.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 4 + 4] }
+        }
+        """)
+    let badOutC = writeSrc("bad_outc.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i * 4 + 5] = a[i] }
+        }
+        """)
+    let badSub = writeSrc("bad_idx_sub.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 4 - 1] }
+        }
+        """)
+    let badDynK = writeSrc("bad_dynk.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, k: u32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * k + 0] }
+        }
+        """)
+    let badDynC = writeSrc("bad_dync.kd", """
+        pkg bad
+        @kernel
+        func f(a: []f32, c: u32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = a[i * 4 + c] }
+        }
+        """)
+    let badOutAlias = writeSrc("bad_out_alias.kd", """
+        pkg bad
+        @kernel
+        func f(out: []mut f32) {
+            par for i in 0..out.len { out[i * 2 + 1] += out[i * 2 + 0] }
+        }
+        """)
+    let badOut = pathJoin(tmpDir, "bad_stride.out")
+    let targets: [4]str = ["ptx", "wgsl", "metal", "spirv"]
+    for t in targets {
+        let flag = match t {
+            "ptx" => "--target=ptx",
+            "wgsl" => "--target=wgsl",
+            "metal" => "--target=metal",
+            _ => "--target=spirv",
+        }
+        ok("reject stride K=17", runCmd(compiler, ["build", flag, badK17, badOut]) == 1, t)
+        ok("reject stride K=1", runCmd(compiler, ["build", flag, badK1, badOut]) == 1, t)
+        ok("reject stride K=0", runCmd(compiler, ["build", flag, badK0, badOut]) == 1, t)
+        ok("reject stride C==K", runCmd(compiler, ["build", flag, badCEqK, badOut]) == 1, t)
+        ok("reject out stride C>K", runCmd(compiler, ["build", flag, badOutC, badOut]) == 1, t)
+        ok("reject stride subtraction", runCmd(compiler, ["build", flag, badSub, badOut]) == 1, t)
+        ok("reject dynamic stride K", runCmd(compiler, ["build", flag, badDynK, badOut]) == 1, t)
+        ok("reject dynamic offset C", runCmd(compiler, ["build", flag, badDynC, badOut]) == 1, t)
+        ok("reject out alias different offset", runCmd(compiler, ["build", flag, badOutAlias, badOut]) == 1 && procText().contains("KD3007"), t)
+    }
+}
+
+func testU32Ops() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let src = writeSrc("u32_ops.kd", """
+        pkg u32k
+        @kernel
+        func grid_hash(width: u32, shift: u32, mask: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                let y = i / width
+                let x = i % width
+                let a = (x + 17u32) * (y + 31u32)
+                let b = (a - x) ^ (y | 0x55u32)
+                let c = ((b << shift) | (b >> (32u32 - shift))) & mask
+                let pick = if (c & 1u32) != 0u32 { c } else { b }
+                out[i] = if pick > 128u32 { 1.0f32 } else { 0.0f32 }
+            }
+        }
+        """)
+    let ptxOut = pathJoin(tmpDir, "u32_ops.ptx")
+    let wgslOut = pathJoin(tmpDir, "u32_ops.wgsl")
+    let metalOut = pathJoin(tmpDir, "u32_ops.metal")
+    let spvOut = pathJoin(tmpDir, "u32_ops.spv")
+    ok("u32 ptx builds", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, "ptx failed")
+    let ptx = readText(ptxOut)
+    ok("u32 ptx has all ops and guards", ptx.contains("cvt.u32.u64") && ptx.contains("add.u32") && ptx.contains("sub.u32") && ptx.contains("mul.lo.u32") && ptx.contains("setp.eq.u32 %kpz") && ptx.contains("selp.u32 %kdiv, 1,") && ptx.contains("div.u32") && ptx.contains("rem.u32") && ptx.contains("and.b32") && ptx.contains("or.b32") && ptx.contains("xor.b32") && ptx.contains("shl.b32") && ptx.contains("shr.u32") && ptx.contains(", 31;") && ptx.contains("selp.u32 %vu"), "bad u32 ptx")
+    ok("u32 wgsl builds", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, "wgsl failed")
+    let wgsl = readText(wgslOut)
+    ok("u32 wgsl has all ops and guards", wgsl.contains(" == 0u;") && wgsl.contains(", 1u,") && wgsl.contains(" / v") && wgsl.contains(" % v") && wgsl.contains(" + v") && wgsl.contains(" - v") && wgsl.contains(" * v") && wgsl.contains(" & v") && wgsl.contains(" | v") && wgsl.contains(" ^ v") && wgsl.contains(" << (v") && wgsl.contains(" >> (v") && wgsl.contains(" & 31u)"), "bad u32 wgsl")
+    ok("u32 metal builds", runCmd(compiler, ["build", "--target=metal", src, metalOut]) == 0, "metal failed")
+    let metal = readText(metalOut)
+    ok("u32 metal has all ops and guards", metal.contains("== 0u);") && metal.contains("? 1u :") && metal.contains("? 0u :") && metal.contains(" / v") && metal.contains(" % v") && metal.contains(" + v") && metal.contains(" - v") && metal.contains(" * v") && metal.contains(" & v") && metal.contains(" | v") && metal.contains(" ^ v") && metal.contains(" << (v") && metal.contains(" >> (v") && metal.contains(" & 31u)"), "bad u32 metal")
+    ok("u32 spirv builds", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, "spirv failed")
+    let spvLen = readBin(spvOut)
+    ok("u32 spirv structure valid", validateSpirvEx(spvLen, 1, false, false), "invalid u32 spirv")
+    ok("u32 spirv has all 10 integer/bitwise ops", spirvHasOp(spvLen, 128u32) && spirvHasOp(spvLen, 130u32) && spirvHasOp(spvLen, 132u32) && spirvHasOp(spvLen, 134u32) && spirvHasOp(spvLen, 137u32) && spirvHasOp(spvLen, 199u32) && spirvHasOp(spvLen, 197u32) && spirvHasOp(spvLen, 198u32) && spirvHasOp(spvLen, 196u32) && spirvHasOp(spvLen, 194u32), "missing spirv u32 op")
+    runSpirvVal("u32 spirv-val", spvOut)
+    // Reject mixed or invalid operand types for u32 arithmetic/bitwise ops.
+    let badMix = writeSrc("bad_f32_u32.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, w: u32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] + w }
+        }
+        """)
+    let badModF = writeSrc("bad_f32_mod.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] % 2.0f32 }
+        }
+        """)
+    let badBitF = writeSrc("bad_f32_and.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] & 1.0f32 }
+        }
+        """)
+    let badShlF = writeSrc("bad_f32_shl.kd", """
+        pkg bad
+        @kernel
+        func f(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] << 1u32 }
+        }
+        """)
+    let badOut = pathJoin(tmpDir, "bad_u32.out")
+    let targets: [4]str = ["ptx", "wgsl", "metal", "spirv"]
+    for t in targets {
+        let flag = match t {
+            "ptx" => "--target=ptx",
+            "wgsl" => "--target=wgsl",
+            "metal" => "--target=metal",
+            _ => "--target=spirv",
+        }
+        ok("reject f32 + u32", runCmd(compiler, ["build", flag, badMix, badOut]) == 1, t)
+        ok("reject f32 % f32", runCmd(compiler, ["build", flag, badModF, badOut]) == 1, t)
+        ok("reject f32 & f32", runCmd(compiler, ["build", flag, badBitF, badOut]) == 1, t)
+        ok("reject f32 << u32", runCmd(compiler, ["build", flag, badShlF, badOut]) == 1, t)
+    }
+}
+
+func testEndToEnd3dCompute() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    // End-to-end RGBA shading + wave + 2D grid hash kernel compiled to ALL 4
+    // GPU targets (plus spirv-val) AND executed natively on CPU!
+    let src = writeSrc("e2e_3d.kd", """
+        pkg main
+
+        @kernel
+        func rgba_wave_shade(rgba: []f32, phase: f32, width: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                let r = rgba[i * 4 + 0]
+                let g = rgba[i * 4 + 1]
+                let b = rgba[i * 4 + 2]
+                let a = rgba[i * 4 + 3]
+                let wave = 0.5f32 + 0.5f32 * math.sin(phase) * math.cos(phase)
+                let base = math.sqrt(r * r + g * g + b * b)
+                let quant = math.floor(base) + math.ceil(wave)
+                let luma = math.min(math.max(quant * a, 0.0f32), 4.0f32)
+                let y = i / width
+                let x = i % width
+                let h = ((x * 73856093u32) ^ (y * 19349663u32)) & 255u32
+                let dither = if (h >> 7u32) != 0u32 { 0.25f32 } else { 0.0f32 }
+                out[i] = luma + dither
+            }
+        }
+
+        func main() {
+            var rgba: [16]f32 = [
+                1.0f32, 0.0f32, 0.0f32, 1.0f32,
+                0.0f32, 2.0f32, 0.0f32, 0.5f32,
+                0.0f32, 0.0f32, 3.0f32, 1.0f32,
+                3.0f32, 4.0f32, 0.0f32, 1.0f32,
+            ]
+            var out: [4]f32
+            rgba_wave_shade(rgba[..], 0.5f32, 2u32, out[..])
+            // wave = 0.5 + 0.5*sin(0.5)*cos(0.5) in (0, 1), so ceil(wave) = 1.0
+            // i=0 (x=0,y=0): h=0 -> dither=0, base=1 -> quant=2 -> luma=2.0 -> 2.0
+            // i=1 (x=1,y=0): base=2 -> quant=3 -> luma=1.5
+            // i=2 (x=0,y=1): base=3 -> quant=4 -> luma=4.0
+            // i=3 (x=1,y=1): base=5 -> quant=6 -> clamped luma=4.0
+            assert(out[0] == 2.0f32)
+            assert(out[1] == 1.5f32 || out[1] == 1.75f32)
+            assert(out[2] == 4.0f32 || out[2] == 4.25f32)
+            assert(out[3] == 4.0f32 || out[3] == 4.25f32)
+        }
+        """)
+    let binOut = pathJoin(tmpDir, "e2e_3d")
+    let ptxOut = pathJoin(tmpDir, "e2e_3d.ptx")
+    let wgslOut = pathJoin(tmpDir, "e2e_3d.wgsl")
+    let metalOut = pathJoin(tmpDir, "e2e_3d.metal")
+    let spvOut = pathJoin(tmpDir, "e2e_3d.spv")
+    ok("e2e 3d native build", runCmd(compiler, ["build", "-o", binOut, src]) == 0, procText())
+    ok("e2e 3d native run", runCmd(binOut, []) == 0, procText())
+    ok("e2e 3d ptx", runCmd(compiler, ["build", "--target=ptx", src, ptxOut]) == 0, procText())
+    ok("e2e 3d wgsl", runCmd(compiler, ["build", "--target=wgsl", src, wgslOut]) == 0, procText())
+    ok("e2e 3d metal", runCmd(compiler, ["build", "--target=metal", src, metalOut]) == 0, procText())
+    ok("e2e 3d spirv", runCmd(compiler, ["build", "--target=spirv", src, spvOut]) == 0, procText())
+    ok("e2e 3d spirv valid", validateSpirv(readBin(spvOut), 1, false), "invalid e2e_3d spirv")
+    runSpirvVal("e2e 3d spirv-val", spvOut)
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_kernel <path-to-kuda>")
@@ -1077,6 +1511,10 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testBf16AndFailures()
     testHardening()
     testRuntimeDispatchAbiParity()
+    testMath3dIntrinsics()
+    testStridedIndexing()
+    testU32Ops()
+    testEndToEnd3dCompute()
     println("test_kudac_kernel: {} passed, {} failed", passed, failed)
     if failed != 0 {
         return 1

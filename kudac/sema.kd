@@ -7095,6 +7095,10 @@ var fl_eff_atomic: bool
 // Keep reads of different indices visible to the same conflict check.
 var fl_eff_index: u32
 
+var fl_eff_elem_key: [1024]u32
+
+var fl_eff_last_key: u32
+
 // A view created by an iteration can have its own offset. Its subscript
 // alone cannot prove that it names disjoint storage across iterations.
 func fl_iteration_view(src: []u8, name: u32) -> bool {
@@ -7131,7 +7135,113 @@ func fl_iteration_root(src: []u8, name: u32) -> u32 {
     return root
 }
 
+func fl_iteration_unwrap_parens(n: u32) -> u32 {
+    var cur = n
+    var steps: u32
+    while cur != 0 && fl_sym(cur) == fl_paren && steps < 32 {
+        cur = lw_next[lw_first[cur]]
+        steps += 1
+    }
+    return cur
+}
+
+func fl_iteration_const_u32(src: []u8, n: u32) -> u32 {
+    if n == 0 || fl_sym(n) != fl_int {
+        return 0xffffffffu32
+    }
+    let text = fl_text(src, n)
+    if text.len == 0 {
+        return 0xffffffffu32
+    }
+    var end = text.len
+    if text.ends_with("u32") {
+        end -= 3
+    } else if text.ends_with("u8") || text.ends_with("u16") || text.ends_with("u64") || text.ends_with("i8") || text.ends_with("i16") || text.ends_with("i32") || text.ends_with("i64") || text.ends_with("usize") || text.ends_with("isize") {
+        return 0xffffffffu32
+    }
+    if end == 0 {
+        return 0xffffffffu32
+    }
+    var val: u32
+    var i: usize
+    if end >= 3 && text[0] == 48u8 && (text[1] == 120u8 || text[1] == 88u8) {
+        i = 2
+        var any = false
+        while i < end {
+            let c = text[i]
+            if c == 95u8 {
+                i += 1
+                continue
+            }
+            var d: u32
+            if c >= 48u8 && c <= 57u8 {
+                d = (c - 48u8) as u32
+            } else if c >= 97u8 && c <= 102u8 {
+                d = (10u8 + (c - 97u8)) as u32
+            } else if c >= 65u8 && c <= 70u8 {
+                d = (10u8 + (c - 65u8)) as u32
+            } else {
+                return 0xffffffffu32
+            }
+            if val > 1u32 || (val == 1u32 && d > 0u32) {
+                return 0xffffffffu32
+            }
+            val = val * 16u32 + d
+            any = true
+            i += 1
+        }
+        if !any {
+            return 0xffffffffu32
+        }
+        return val
+    }
+    var any = false
+    while i < end {
+        let c = text[i]
+        if c == 95u8 {
+            i += 1
+            continue
+        }
+        if c < 48u8 || c > 57u8 {
+            return 0xffffffffu32
+        }
+        let d = (c - 48u8) as u32
+        if val > 1u32 || (val == 1u32 && d > 6u32) {
+            return 0xffffffffu32
+        }
+        val = val * 10u32 + d
+        any = true
+        i += 1
+    }
+    if !any {
+        return 0xffffffffu32
+    }
+    return val
+}
+
+func fl_iteration_stride_mul(src: []u8, n: u32) -> u32 {
+    let cur = fl_iteration_unwrap_parens(n)
+    if cur == 0 || fl_sym(cur) != fl_binary {
+        return 0
+    }
+    let op_tok = lw_next[lw_first[cur]]
+    if op_tok == 0 || !lw_eq(src, op_tok, "*") {
+        return 0
+    }
+    let lhs = fl_iteration_unwrap_parens(lw_first[cur])
+    let rhs = fl_iteration_unwrap_parens(lw_last[cur])
+    if lhs == 0 || fl_sym(lhs) != g_sym_identifier || fl_text(src, lhs) != fl_text(src, fl_eff_index) || fl_eff_hidden(src, lhs, 1, false) {
+        return 0
+    }
+    let k = fl_iteration_const_u32(src, rhs)
+    if k < 2u32 || k > 16u32 {
+        return 0
+    }
+    return k
+}
+
 func fl_iteration_element(src: []u8, n: u32) -> bool {
+    fl_eff_last_key = 0xffffffffu32
     var item = n
     while fl_sym(item) == g_ssym_field_expr {
         item = lw_first[item]
@@ -7139,12 +7249,57 @@ func fl_iteration_element(src: []u8, n: u32) -> bool {
     if fl_sym(item) != fl_index || fl_sym(lw_first[item]) != g_sym_identifier {
         return false
     }
-    let index = lw_next[lw_next[lw_first[item]]]
-    if fl_sym(index) != g_sym_identifier || fl_text(src, index) != fl_text(src, fl_eff_index) {
+    let open = lw_next[lw_first[item]]
+    let index = lw_next[open]
+    if open == 0 || index == 0 || lw_next[index] != lw_last[item] {
         return false
     }
-    // An inner binding with the same spelling is a different index.
-    return !fl_eff_hidden(src, index, 1, false) && !fl_iteration_view(src, lw_first[item])
+    if fl_iteration_view(src, lw_first[item]) {
+        return false
+    }
+    let cur = fl_iteration_unwrap_parens(index)
+    if cur == 0 {
+        return false
+    }
+    if fl_sym(cur) == g_sym_identifier {
+        if fl_text(src, cur) != fl_text(src, fl_eff_index) {
+            return false
+        }
+        // An inner binding with the same spelling is a different index.
+        if fl_eff_hidden(src, cur, 1, false) {
+            return false
+        }
+        fl_eff_last_key = 0u32
+        return true
+    }
+    if fl_sym(cur) != fl_binary {
+        return false
+    }
+    let op_tok = lw_next[lw_first[cur]]
+    if op_tok == 0 {
+        return false
+    }
+    if lw_eq(src, op_tok, "*") {
+        let k = fl_iteration_stride_mul(src, cur)
+        if k == 0 {
+            return false
+        }
+        fl_eff_last_key = k << 8
+        return true
+    }
+    if lw_eq(src, op_tok, "+") {
+        let k = fl_iteration_stride_mul(src, lw_first[cur])
+        if k == 0 {
+            return false
+        }
+        let off = fl_iteration_const_u32(src, fl_iteration_unwrap_parens(lw_last[cur]))
+        if off >= k {
+            return false
+        }
+        fl_eff_last_key = (k << 8) | off
+        return true
+    }
+    return false
 }
 
 func fl_parallel_loop(src: []u8, n: u32, di: u32) {
@@ -7160,6 +7315,10 @@ func fl_parallel_loop(src: []u8, n: u32, di: u32) {
     // disjoint from a[i] in the other. Calls can see the same package data.
     for i in 0..fl_eff_count {
         let mode = fl_eff_mode[i] & ~SAFETY_ELEMENT_READ
+        if (fl_eff_mode[i] & SAFETY_ELEMENT) != 0 && fl_eff_elem_key[i] == 0xfffffffeu32 {
+            sema_push_diag(3007, SEMA_SEV_ERROR, lw_start[fl_eff_name[i]], di)
+            return
+        }
         if mode == SAFETY_ELEMENT {
             let root = fl_iteration_root(src, fl_eff_name[i])
             for j in 0..fl_eff_count {
@@ -7334,9 +7493,19 @@ func fl_eff_same(src: []u8, i: usize, name: u32, scratch: u32) -> bool {
 }
 
 func fl_eff_add(src: []u8, name: u32, mode: u32, branch: u32, site: u32, scratch: u32) {
+    let elem_key = fl_eff_last_key
+    fl_eff_last_key = 0xffffffffu32
+    let is_elem = (mode & (SAFETY_ELEMENT | SAFETY_ELEMENT_READ)) != 0
     for i in 0..fl_eff_count {
         if fl_eff_branch[i] == branch && (fl_eff_index != 0 || (fl_eff_site[i] != 0) == (site != 0)) && fl_eff_same(src, i, name, scratch) {
             fl_eff_mode[i] |= mode
+            if is_elem {
+                if fl_eff_elem_key[i] == 0xffffffffu32 {
+                    fl_eff_elem_key[i] = elem_key
+                } else if fl_eff_elem_key[i] != elem_key {
+                    fl_eff_elem_key[i] = 0xfffffffeu32
+                }
+            }
             return
         }
     }
@@ -7347,6 +7516,11 @@ func fl_eff_add(src: []u8, name: u32, mode: u32, branch: u32, site: u32, scratch
     fl_eff_name[fl_eff_count] = name
     fl_eff_scratch[fl_eff_count] = scratch
     fl_eff_mode[fl_eff_count] = mode
+    if is_elem {
+        fl_eff_elem_key[fl_eff_count] = elem_key
+    } else {
+        fl_eff_elem_key[fl_eff_count] = 0xffffffffu32
+    }
     fl_eff_branch[fl_eff_count] = branch
     fl_eff_site[fl_eff_count] = site
     fl_eff_count += 1
