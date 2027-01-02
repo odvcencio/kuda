@@ -16,7 +16,69 @@ const (
     VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS: usize = 372
     VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X: usize = 516
     VK_LOCAL_MAX_UNIFORM_BYTES: usize = 65536
+    VK_LOCAL_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 2u32
+    VK_PIPE_CACHE_CAP: usize = 8
+    VK_LOCAL_MAX_STORAGE_BINDINGS: usize = 8
+    VK_LOCAL_MAX_TOTAL_BINDINGS: usize = 9
 )
+
+// Process-lifetime compute cache (compute-only; present==true keeps vkWindow session path).
+var (
+    g_vk_ready: bool
+    g_vk_mode_hash: u64
+    g_vk_mode_len: usize
+    g_vk_procs: VkProcs
+    g_vk_reset_cmd_buf: usize
+    g_vk_instance: usize
+    g_vk_phys: usize
+    g_vk_device: usize
+    g_vk_queue: usize
+    g_vk_queue_family: i32
+    g_vk_max_groups_x: u32
+    g_vk_max_bound_desc_sets: u32
+    g_vk_max_uniform_bufs: u32
+    g_vk_max_uniform_range: u32
+    g_vk_max_storage_bufs: u32
+    g_vk_max_storage_range: u32
+    g_vk_mem_props: [1024]u8
+    g_vk_cmd_pool: usize
+    g_vk_cmd_buf: usize
+    g_vk_use_tick: u64
+    g_vk_buf: [8]usize
+    g_vk_mem: [8]usize
+    g_vk_map: [8]usize
+    g_vk_cap: [8]u64
+    g_vk_uni_buf: usize
+    g_vk_uni_mem: usize
+    g_vk_uni_map: usize
+    g_vk_uni_cap: u64
+    g_vk_pipe_used: [8]bool
+    g_vk_pipe_spv_hash: [8]u64
+    g_vk_pipe_spv_len: [8]usize
+    g_vk_pipe_entry_hash: [8]u64
+    g_vk_pipe_entry_len: [8]usize
+    g_vk_pipe_bindings: [8]usize
+    g_vk_pipe_has_params: [8]bool
+    g_vk_pipe_last_use: [8]u64
+    g_vk_pipe_shader: [8]usize
+    g_vk_pipe_set_layout: [8]usize
+    g_vk_pipe_layout: [8]usize
+    g_vk_pipe_handle: [8]usize
+    g_vk_pipe_desc_pool: [8]usize
+    g_vk_pipe_desc_set: [8]usize
+    g_vk_pipe_bound_buf: [72]usize
+    g_vk_pipe_bound_size: [72]u64
+)
+
+func vkFnv64(data: []u8) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    var i: usize = 0
+    while i < data.len {
+        h = (h ^ (data[i] as u64)) * 1099511628211u64
+        i += 1
+    }
+    return h
+}
 
 func vkEntryMatches(spv: []u8, startByte: usize, endByte: usize, entry: str) -> bool {
     let eb = entry.bytes()
@@ -620,6 +682,737 @@ func vkCreateUniformBuffer(procs: &VkProcs, device: usize, memProps: []u8, src: 
     return vkCreateBufferWithUsage(procs, device, memProps, src, src.len, VK_LOCAL_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, false, outBuf, outMem, outMap)
 }
 
+func vkPipeDestroySlot(slot: usize) {
+    if !g_vk_pipe_used[slot] {
+        return
+    }
+    if g_vk_device != 0 {
+        if g_vk_pipe_desc_pool[slot] != 0 {
+            vkCall3(g_vk_procs.destroyDescriptorPool, g_vk_device, g_vk_pipe_desc_pool[slot], 0)
+        }
+        if g_vk_pipe_handle[slot] != 0 {
+            vkCall3(g_vk_procs.destroyPipeline, g_vk_device, g_vk_pipe_handle[slot], 0)
+        }
+        if g_vk_pipe_layout[slot] != 0 {
+            vkCall3(g_vk_procs.destroyPipelineLayout, g_vk_device, g_vk_pipe_layout[slot], 0)
+        }
+        if g_vk_pipe_set_layout[slot] != 0 {
+            vkCall3(g_vk_procs.destroyDescriptorSetLayout, g_vk_device, g_vk_pipe_set_layout[slot], 0)
+        }
+        if g_vk_pipe_shader[slot] != 0 {
+            vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, g_vk_pipe_shader[slot], 0)
+        }
+    }
+    g_vk_pipe_used[slot] = false
+    g_vk_pipe_spv_hash[slot] = 0u64
+    g_vk_pipe_spv_len[slot] = 0
+    g_vk_pipe_entry_hash[slot] = 0u64
+    g_vk_pipe_entry_len[slot] = 0
+    g_vk_pipe_bindings[slot] = 0
+    g_vk_pipe_has_params[slot] = false
+    g_vk_pipe_last_use[slot] = 0u64
+    g_vk_pipe_shader[slot] = 0
+    g_vk_pipe_set_layout[slot] = 0
+    g_vk_pipe_layout[slot] = 0
+    g_vk_pipe_handle[slot] = 0
+    g_vk_pipe_desc_pool[slot] = 0
+    g_vk_pipe_desc_set[slot] = 0
+    let base = slot * VK_LOCAL_MAX_TOTAL_BINDINGS
+    for j in 0..VK_LOCAL_MAX_TOTAL_BINDINGS {
+        g_vk_pipe_bound_buf[base + j] = 0
+        g_vk_pipe_bound_size[base + j] = 0u64
+    }
+}
+
+func vkCacheReset() {
+    if g_vk_device != 0 {
+        for s in 0..VK_PIPE_CACHE_CAP {
+            vkPipeDestroySlot(s)
+        }
+        if g_vk_cmd_pool != 0 {
+            vkCall3(g_vk_procs.destroyCommandPool, g_vk_device, g_vk_cmd_pool, 0)
+        }
+        for i in 0..VK_LOCAL_MAX_STORAGE_BINDINGS {
+            if g_vk_map[i] != 0 && g_vk_mem[i] != 0 {
+                vkCall2(g_vk_procs.unmapMemory, g_vk_device, g_vk_mem[i])
+            }
+            if g_vk_buf[i] != 0 {
+                vkCall3(g_vk_procs.destroyBuffer, g_vk_device, g_vk_buf[i], 0)
+            }
+            if g_vk_mem[i] != 0 {
+                vkCall3(g_vk_procs.freeMemory, g_vk_device, g_vk_mem[i], 0)
+            }
+            g_vk_buf[i] = 0
+            g_vk_mem[i] = 0
+            g_vk_map[i] = 0
+            g_vk_cap[i] = 0u64
+        }
+        if g_vk_uni_map != 0 && g_vk_uni_mem != 0 {
+            vkCall2(g_vk_procs.unmapMemory, g_vk_device, g_vk_uni_mem)
+        }
+        if g_vk_uni_buf != 0 {
+            vkCall3(g_vk_procs.destroyBuffer, g_vk_device, g_vk_uni_buf, 0)
+        }
+        if g_vk_uni_mem != 0 {
+            vkCall3(g_vk_procs.freeMemory, g_vk_device, g_vk_uni_mem, 0)
+        }
+        g_vk_uni_buf = 0
+        g_vk_uni_mem = 0
+        g_vk_uni_map = 0
+        g_vk_uni_cap = 0u64
+        vkCall2(g_vk_procs.destroyDevice, g_vk_device, 0)
+    }
+    if g_vk_instance != 0 {
+        vkCall2(g_vk_procs.destroyInstance, g_vk_instance, 0)
+    }
+    g_vk_ready = false
+    g_vk_mode_hash = 0u64
+    g_vk_mode_len = 0
+    g_vk_reset_cmd_buf = 0
+    g_vk_instance = 0
+    g_vk_phys = 0
+    g_vk_device = 0
+    g_vk_queue = 0
+    g_vk_queue_family = -1
+    g_vk_max_groups_x = 0
+    g_vk_max_bound_desc_sets = 0
+    g_vk_max_uniform_bufs = 0
+    g_vk_max_uniform_range = 0
+    g_vk_max_storage_bufs = 0
+    g_vk_max_storage_range = 0
+    g_vk_cmd_pool = 0
+    g_vk_cmd_buf = 0
+}
+
+func vkEnsureComputeCache(gipa: usize, mode: str) -> i32 {
+    let modeHash = vkFnv64(mode.bytes())
+    if g_vk_ready {
+        if modeHash == g_vk_mode_hash && mode.len == g_vk_mode_len {
+            return 0
+        }
+        vkCacheReset()
+    }
+    var procs: VkProcs
+    if !vkLoadGlobalProcs(gipa, &mut procs) {
+        return 2
+    }
+    var appName: [16]u8
+    let appNamePtr = copyPath("kuda", appName[..])
+    if appNamePtr.err != 0 {
+        return 3
+    }
+    var appInfo: [48]u8
+    vkZero(appInfo[..])
+    vkPutU32(appInfo[..], 0, VK_STRUCTURE_TYPE_APPLICATION_INFO)
+    vkPutU64(appInfo[..], 16, appNamePtr.val as u64)
+    vkPutU64(appInfo[..], 32, appNamePtr.val as u64)
+    vkPutU32(appInfo[..], 44, VK_API_VERSION_1_2)
+    var ici: [64]u8
+    vkZero(ici[..])
+    vkPutU32(ici[..], 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO)
+    vkPutU64(ici[..], 24, ((&appInfo[0]) as usize) as u64)
+    var handle: [8]u8
+    vkZero(handle[..])
+    let rcInst = vkCall3(procs.createInstance, (&ici[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcInst != VK_SUCCESS {
+        return 3
+    }
+    let instance = vkGetU64(handle[..], 0) as usize
+    if instance == 0 {
+        return 3
+    }
+    if !vkLoadInstanceProcs(instance, &mut procs) {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    var countBuf: [4]u8
+    vkZero(countBuf[..])
+    let rcCnt = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, 0) as i32
+    if rcCnt != VK_SUCCESS {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    var devCount = vkGetU32(countBuf[..], 0) as usize
+    if devCount == 0 {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    if devCount > 16 {
+        devCount = 16
+    }
+    vkPutU32(countBuf[..], 0, devCount as u32)
+    var devs: [128]u8
+    vkZero(devs[..])
+    let rcEnum = vkCall3(procs.enumeratePhysicalDevices, instance, (&countBuf[0]) as usize, (&devs[0]) as usize) as i32
+    if rcEnum != VK_SUCCESS {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    devCount = vkGetU32(countBuf[..], 0) as usize
+    var bestScore: i32 = -1
+    var chosenPhys: usize
+    var chosenQueue: i32 = -1
+    var chosenMaxGroupsX: u32
+    var chosenMaxBoundDescSets: u32
+    var chosenMaxUniformBufs: u32
+    var chosenMaxUniformRange: u32
+    var chosenMaxStorageBufs: u32
+    var chosenMaxStorageRange: u32
+    var props: [1024]u8
+    for i in 0..devCount {
+        let phys = vkGetU64(devs[..], i * 8) as usize
+        if phys == 0 {
+            continue
+        }
+        vkZero(props[..])
+        vkCall2(procs.getPhysicalDeviceProperties, phys, (&props[0]) as usize)
+        let score = vkDeviceScore(props[..], mode)
+        if score <= bestScore {
+            continue
+        }
+        let qf = vkFindComputeQueue(&procs, phys)
+        if qf >= 0 {
+            chosenPhys = phys
+            chosenQueue = qf
+            bestScore = score
+            chosenMaxUniformRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_UNIFORM_BUFFER_RANGE)
+            chosenMaxStorageRange = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_STORAGE_BUFFER_RANGE)
+            chosenMaxBoundDescSets = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_BOUND_DESCRIPTOR_SETS)
+            chosenMaxUniformBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_UNIFORM_BUFFERS)
+            chosenMaxStorageBufs = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_PER_STAGE_STORAGE_BUFFERS)
+            chosenMaxGroupsX = vkGetU32(props[..], VK_LOCAL_PROP_OFF_MAX_COMPUTE_WORK_GROUP_COUNT_X)
+        }
+    }
+    if chosenPhys == 0 || chosenQueue < 0 {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    vkZero(g_vk_mem_props[..])
+    vkCall2(procs.getPhysicalDeviceMemoryProperties, chosenPhys, (&g_vk_mem_props[0]) as usize)
+    var prio: [4]u8
+    vkPutU32(prio[..], 0, 0x3f800000u32)
+    var qci: [40]u8
+    vkZero(qci[..])
+    vkPutU32(qci[..], 0, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO)
+    vkPutU32(qci[..], 20, chosenQueue as u32)
+    vkPutU32(qci[..], 24, 1)
+    vkPutU64(qci[..], 32, ((&prio[0]) as usize) as u64)
+    var dci: [72]u8
+    vkZero(dci[..])
+    vkPutU32(dci[..], 0, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO)
+    vkPutU32(dci[..], 20, 1)
+    vkPutU64(dci[..], 24, ((&qci[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDev = vkCall4(procs.createDevice, chosenPhys, (&dci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDev != VK_SUCCESS {
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    let device = vkGetU64(handle[..], 0) as usize
+    if device == 0 || !vkLoadDeviceProcs(device, &mut procs) {
+        if device != 0 {
+            vkCall2(procs.destroyDevice, device, 0)
+        }
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    let resetCmdBuf = vkDevProc(procs.getDeviceProcAddr, device, "vkResetCommandBuffer")
+    vkZero(handle[..])
+    vkCall4(procs.getDeviceQueue, device, chosenQueue as usize, 0, (&handle[0]) as usize)
+    let queue = vkGetU64(handle[..], 0) as usize
+    if queue == 0 {
+        vkCall2(procs.destroyDevice, device, 0)
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 3
+    }
+    var cmdPoolInfo: [24]u8
+    vkZero(cmdPoolInfo[..])
+    vkPutU32(cmdPoolInfo[..], 0, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO)
+    vkPutU32(cmdPoolInfo[..], 16, VK_LOCAL_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)
+    vkPutU32(cmdPoolInfo[..], 20, chosenQueue as u32)
+    vkZero(handle[..])
+    let rcCp = vkCall4(procs.createCommandPool, device, (&cmdPoolInfo[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcCp != VK_SUCCESS {
+        vkCall2(procs.destroyDevice, device, 0)
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 7
+    }
+    let cmdPool = vkGetU64(handle[..], 0) as usize
+    var cbai: [32]u8
+    vkZero(cbai[..])
+    vkPutU32(cbai[..], 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO)
+    vkPutU64(cbai[..], 16, cmdPool as u64)
+    vkPutU32(cbai[..], 24, VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+    vkPutU32(cbai[..], 28, 1)
+    vkZero(handle[..])
+    let rcCb = vkCall3(procs.allocateCommandBuffers, device, (&cbai[0]) as usize, (&handle[0]) as usize) as i32
+    if rcCb != VK_SUCCESS {
+        vkCall3(procs.destroyCommandPool, device, cmdPool, 0)
+        vkCall2(procs.destroyDevice, device, 0)
+        vkCall2(procs.destroyInstance, instance, 0)
+        return 7
+    }
+    let cmdBuf = vkGetU64(handle[..], 0) as usize
+    g_vk_procs = procs
+    g_vk_reset_cmd_buf = resetCmdBuf
+    g_vk_instance = instance
+    g_vk_phys = chosenPhys
+    g_vk_device = device
+    g_vk_queue = queue
+    g_vk_queue_family = chosenQueue
+    g_vk_max_groups_x = chosenMaxGroupsX
+    g_vk_max_bound_desc_sets = chosenMaxBoundDescSets
+    g_vk_max_uniform_bufs = chosenMaxUniformBufs
+    g_vk_max_uniform_range = chosenMaxUniformRange
+    g_vk_max_storage_bufs = chosenMaxStorageBufs
+    g_vk_max_storage_range = chosenMaxStorageRange
+    g_vk_cmd_pool = cmdPool
+    g_vk_cmd_buf = cmdBuf
+    g_vk_mode_hash = modeHash
+    g_vk_mode_len = mode.len
+    g_vk_ready = true
+    return 0
+}
+
+func vkEnsureCachedBuffer(idx: usize, needBytes: usize) -> bool {
+    let need = needBytes as u64
+    if g_vk_buf[idx] != 0 && g_vk_map[idx] != 0 && need <= g_vk_cap[idx] {
+        return true
+    }
+    if g_vk_map[idx] != 0 && g_vk_mem[idx] != 0 {
+        vkCall2(g_vk_procs.unmapMemory, g_vk_device, g_vk_mem[idx])
+    }
+    if g_vk_buf[idx] != 0 {
+        vkCall3(g_vk_procs.destroyBuffer, g_vk_device, g_vk_buf[idx], 0)
+    }
+    if g_vk_mem[idx] != 0 {
+        vkCall3(g_vk_procs.freeMemory, g_vk_device, g_vk_mem[idx], 0)
+    }
+    g_vk_buf[idx] = 0
+    g_vk_mem[idx] = 0
+    g_vk_map[idx] = 0
+    g_vk_cap[idx] = 0u64
+    var b: usize
+    var m: usize
+    var p: usize
+    if !vkCreateStorageBuffer(&g_vk_procs, g_vk_device, g_vk_mem_props[..], b"", needBytes, false, true, &mut b, &mut m, &mut p) {
+        if p != 0 && m != 0 {
+            vkCall2(g_vk_procs.unmapMemory, g_vk_device, m)
+        }
+        if b != 0 {
+            vkCall3(g_vk_procs.destroyBuffer, g_vk_device, b, 0)
+        }
+        if m != 0 {
+            vkCall3(g_vk_procs.freeMemory, g_vk_device, m, 0)
+        }
+        return false
+    }
+    g_vk_buf[idx] = b
+    g_vk_mem[idx] = m
+    g_vk_map[idx] = p
+    g_vk_cap[idx] = need
+    return true
+}
+
+func vkEnsureCachedUniform(needBytes: usize) -> bool {
+    let need = needBytes as u64
+    if g_vk_uni_buf != 0 && g_vk_uni_map != 0 && need <= g_vk_uni_cap {
+        return true
+    }
+    if g_vk_uni_map != 0 && g_vk_uni_mem != 0 {
+        vkCall2(g_vk_procs.unmapMemory, g_vk_device, g_vk_uni_mem)
+    }
+    if g_vk_uni_buf != 0 {
+        vkCall3(g_vk_procs.destroyBuffer, g_vk_device, g_vk_uni_buf, 0)
+    }
+    if g_vk_uni_mem != 0 {
+        vkCall3(g_vk_procs.freeMemory, g_vk_device, g_vk_uni_mem, 0)
+    }
+    g_vk_uni_buf = 0
+    g_vk_uni_mem = 0
+    g_vk_uni_map = 0
+    g_vk_uni_cap = 0u64
+    var b: usize
+    var m: usize
+    var p: usize
+    if !vkCreateBufferWithUsage(&g_vk_procs, g_vk_device, g_vk_mem_props[..], b"", needBytes, VK_LOCAL_BUFFER_USAGE_UNIFORM_BUFFER_BIT, false, true, &mut b, &mut m, &mut p) {
+        if p != 0 && m != 0 {
+            vkCall2(g_vk_procs.unmapMemory, g_vk_device, m)
+        }
+        if b != 0 {
+            vkCall3(g_vk_procs.destroyBuffer, g_vk_device, b, 0)
+        }
+        if m != 0 {
+            vkCall3(g_vk_procs.freeMemory, g_vk_device, m, 0)
+        }
+        return false
+    }
+    g_vk_uni_buf = b
+    g_vk_uni_mem = m
+    g_vk_uni_map = p
+    g_vk_uni_cap = need
+    return true
+}
+
+func vkAcquireCachedPipe(spv: []u8, entry: str, entryPtr: usize, bindingCount: usize, hasParams: bool, outSlot: &mut usize) -> i32 {
+    let spvHash = vkFnv64(spv)
+    let entryHash = vkFnv64(entry.bytes())
+    let totalBindings = if hasParams {
+        bindingCount + 1
+    } else {
+        bindingCount
+    }
+    var freeSlot: i32 = -1
+    var oldestSlot: usize = 0
+    var oldestTick: u64 = 0xffffffffffffffffu64
+    for s in 0..VK_PIPE_CACHE_CAP {
+        if g_vk_pipe_used[s] {
+            if g_vk_pipe_spv_hash[s] == spvHash && g_vk_pipe_spv_len[s] == spv.len && g_vk_pipe_entry_hash[s] == entryHash && g_vk_pipe_entry_len[s] == entry.len && g_vk_pipe_bindings[s] == bindingCount && g_vk_pipe_has_params[s] == hasParams {
+                g_vk_use_tick += 1u64
+                g_vk_pipe_last_use[s] = g_vk_use_tick
+                * outSlot = s
+                return 0
+            }
+            if g_vk_pipe_last_use[s] < oldestTick {
+                oldestTick = g_vk_pipe_last_use[s]
+                oldestSlot = s
+            }
+        } else if freeSlot < 0 {
+            freeSlot = s as i32
+        }
+    }
+    var slot: usize = oldestSlot
+    if freeSlot >= 0 {
+        slot = freeSlot as usize
+    } else {
+        vkPipeDestroySlot(slot)
+    }
+    var codePtr = (&spv[0]) as usize
+    var alignedSpvAddr: usize
+    if (codePtr & 3) != 0 {
+        let addr = sys(9, 0, spv.len, 3, 0x22, VK_WHOLE_SIZE as usize, 0)
+        if addr < 0 {
+            return 4
+        }
+        alignedSpvAddr = addr as usize
+        let _spvCopied = tryForwardCopy(alignedSpvAddr, codePtr, spv.len)
+        codePtr = alignedSpvAddr
+    }
+    var smci: [40]u8
+    vkZero(smci[..])
+    vkPutU32(smci[..], 0, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO)
+    vkPutU64(smci[..], 24, spv.len as u64)
+    vkPutU64(smci[..], 32, codePtr as u64)
+    var handle: [8]u8
+    vkZero(handle[..])
+    let rcShader = vkCall4(g_vk_procs.createShaderModule, g_vk_device, (&smci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if alignedSpvAddr != 0 {
+        sys(11, alignedSpvAddr, spv.len, 0, 0, 0, 0)
+    }
+    if rcShader != VK_SUCCESS {
+        return 4
+    }
+    let shaderMod = vkGetU64(handle[..], 0) as usize
+    var bindings: [216]u8
+    vkZero(bindings[..])
+    for i in 0..totalBindings {
+        let off = i * 24
+        vkPutU32(bindings[..], off, i as u32)
+        vkPutU32(bindings[..], off + 4, if hasParams && i == bindingCount {
+            VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        } else {
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        })
+        vkPutU32(bindings[..], off + 8, 1)
+        vkPutU32(bindings[..], off + 12, VK_SHADER_STAGE_COMPUTE_BIT)
+    }
+    var dslci: [32]u8
+    vkZero(dslci[..])
+    vkPutU32(dslci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO)
+    vkPutU32(dslci[..], 20, totalBindings as u32)
+    vkPutU64(dslci[..], 24, ((&bindings[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDsl = vkCall4(g_vk_procs.createDescriptorSetLayout, g_vk_device, (&dslci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDsl != VK_SUCCESS {
+        vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, shaderMod, 0)
+        return 5
+    }
+    let setLayout = vkGetU64(handle[..], 0) as usize
+    var setLayoutArr: [8]u8
+    vkPutU64(setLayoutArr[..], 0, setLayout as u64)
+    var plci: [48]u8
+    vkZero(plci[..])
+    vkPutU32(plci[..], 0, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO)
+    vkPutU32(plci[..], 20, 1)
+    vkPutU64(plci[..], 24, ((&setLayoutArr[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcPl = vkCall4(g_vk_procs.createPipelineLayout, g_vk_device, (&plci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcPl != VK_SUCCESS {
+        vkCall3(g_vk_procs.destroyDescriptorSetLayout, g_vk_device, setLayout, 0)
+        vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, shaderMod, 0)
+        return 5
+    }
+    let pipeLayout = vkGetU64(handle[..], 0) as usize
+    var cpci: [96]u8
+    vkZero(cpci[..])
+    vkPutU32(cpci[..], 0, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO)
+    vkPutU32(cpci[..], 24, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO)
+    vkPutU32(cpci[..], 44, VK_SHADER_STAGE_COMPUTE_BIT)
+    vkPutU64(cpci[..], 48, shaderMod as u64)
+    vkPutU64(cpci[..], 56, entryPtr as u64)
+    vkPutU64(cpci[..], 72, pipeLayout as u64)
+    vkPutU32(cpci[..], 88, 0xffffffffu32)
+    vkZero(handle[..])
+    let rcPipe = vkCall6(g_vk_procs.createComputePipelines, g_vk_device, 0, 1, (&cpci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcPipe != VK_SUCCESS {
+        vkCall3(g_vk_procs.destroyPipelineLayout, g_vk_device, pipeLayout, 0)
+        vkCall3(g_vk_procs.destroyDescriptorSetLayout, g_vk_device, setLayout, 0)
+        vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, shaderMod, 0)
+        return 5
+    }
+    let pipeline = vkGetU64(handle[..], 0) as usize
+    var poolSizes: [16]u8
+    vkZero(poolSizes[..])
+    vkPutU32(poolSizes[..], 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    vkPutU32(poolSizes[..], 4, bindingCount as u32)
+    var poolSizeCount: usize = 1
+    if hasParams {
+        vkPutU32(poolSizes[..], 8, VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+        vkPutU32(poolSizes[..], 12, 1)
+        poolSizeCount = 2
+    }
+    var dpci: [40]u8
+    vkZero(dpci[..])
+    vkPutU32(dpci[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO)
+    vkPutU32(dpci[..], 20, 1)
+    vkPutU32(dpci[..], 24, poolSizeCount as u32)
+    vkPutU64(dpci[..], 32, ((&poolSizes[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDp = vkCall4(g_vk_procs.createDescriptorPool, g_vk_device, (&dpci[0]) as usize, 0, (&handle[0]) as usize) as i32
+    if rcDp != VK_SUCCESS {
+        vkCall3(g_vk_procs.destroyPipeline, g_vk_device, pipeline, 0)
+        vkCall3(g_vk_procs.destroyPipelineLayout, g_vk_device, pipeLayout, 0)
+        vkCall3(g_vk_procs.destroyDescriptorSetLayout, g_vk_device, setLayout, 0)
+        vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, shaderMod, 0)
+        return 7
+    }
+    let descPool = vkGetU64(handle[..], 0) as usize
+    var dsai: [40]u8
+    vkZero(dsai[..])
+    vkPutU32(dsai[..], 0, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO)
+    vkPutU64(dsai[..], 16, descPool as u64)
+    vkPutU32(dsai[..], 24, 1)
+    vkPutU64(dsai[..], 32, ((&setLayoutArr[0]) as usize) as u64)
+    vkZero(handle[..])
+    let rcDs = vkCall3(g_vk_procs.allocateDescriptorSets, g_vk_device, (&dsai[0]) as usize, (&handle[0]) as usize) as i32
+    if rcDs != VK_SUCCESS {
+        vkCall3(g_vk_procs.destroyDescriptorPool, g_vk_device, descPool, 0)
+        vkCall3(g_vk_procs.destroyPipeline, g_vk_device, pipeline, 0)
+        vkCall3(g_vk_procs.destroyPipelineLayout, g_vk_device, pipeLayout, 0)
+        vkCall3(g_vk_procs.destroyDescriptorSetLayout, g_vk_device, setLayout, 0)
+        vkCall3(g_vk_procs.destroyShaderModule, g_vk_device, shaderMod, 0)
+        return 7
+    }
+    let descSet = vkGetU64(handle[..], 0) as usize
+    g_vk_use_tick += 1u64
+    g_vk_pipe_used[slot] = true
+    g_vk_pipe_spv_hash[slot] = spvHash
+    g_vk_pipe_spv_len[slot] = spv.len
+    g_vk_pipe_entry_hash[slot] = entryHash
+    g_vk_pipe_entry_len[slot] = entry.len
+    g_vk_pipe_bindings[slot] = bindingCount
+    g_vk_pipe_has_params[slot] = hasParams
+    g_vk_pipe_last_use[slot] = g_vk_use_tick
+    g_vk_pipe_shader[slot] = shaderMod
+    g_vk_pipe_set_layout[slot] = setLayout
+    g_vk_pipe_layout[slot] = pipeLayout
+    g_vk_pipe_handle[slot] = pipeline
+    g_vk_pipe_desc_pool[slot] = descPool
+    g_vk_pipe_desc_set[slot] = descSet
+    let base = slot * VK_LOCAL_MAX_TOTAL_BINDINGS
+    for j in 0..VK_LOCAL_MAX_TOTAL_BINDINGS {
+        g_vk_pipe_bound_buf[base + j] = 0
+        g_vk_pipe_bound_size[base + j] = 0u64
+    }
+    * outSlot = slot
+    return 0
+}
+
+func vkDispatchCachedCompute(spv: []u8, entry: str, entryPtr: usize, inputs: [][]u8, params: []u8, mut out: []mut u8, groups: usize, repeats: usize) -> i32 {
+    let gipa = vkGetProcAddrSlot()
+    if gipa == 0 {
+        return 2
+    }
+    let mode = os_env("KUDA_VULKAN_DEVICE") ?? ""
+    let rcInit = vkEnsureComputeCache(gipa, mode)
+    if rcInit != 0 {
+        return rcInit
+    }
+    let hasParams = params.len > 0
+    let bindingCount = inputs.len + 1
+    let totalBindings = if hasParams {
+        bindingCount + 1
+    } else {
+        bindingCount
+    }
+    let outputSize = out.len
+    if groups > (g_vk_max_groups_x as usize) || g_vk_max_bound_desc_sets == 0 || bindingCount > (g_vk_max_storage_bufs as usize) {
+        return 1
+    }
+    if hasParams && (g_vk_max_uniform_bufs == 0 || params.len > (g_vk_max_uniform_range as usize)) {
+        return 1
+    }
+    if outputSize > (g_vk_max_storage_range as usize) {
+        return 1
+    }
+    for i in 0..inputs.len {
+        if inputs[i].len > (g_vk_max_storage_range as usize) {
+            return 1
+        }
+    }
+    var slot: usize
+    let rcPipe = vkAcquireCachedPipe(spv, entry, entryPtr, bindingCount, hasParams, &mut slot)
+    if rcPipe != 0 {
+        return rcPipe
+    }
+    let descBase = slot * VK_LOCAL_MAX_TOTAL_BINDINGS
+    var needDescUpdate = false
+    for i in 0..bindingCount {
+        let size = if i == inputs.len {
+            outputSize
+        } else {
+            inputs[i].len
+        }
+        if !vkEnsureCachedBuffer(i, size) {
+            return 6
+        }
+        if i < inputs.len && size > 0 {
+            let _copied = tryForwardCopy(g_vk_map[i], (&inputs[i][0]) as usize, size)
+        }
+        if g_vk_pipe_bound_buf[descBase + i] != g_vk_buf[i] || g_vk_pipe_bound_size[descBase + i] != (size as u64) {
+            needDescUpdate = true
+        }
+    }
+    if hasParams {
+        if !vkEnsureCachedUniform(params.len) {
+            return 6
+        }
+        let _ucopied = tryForwardCopy(g_vk_uni_map, (&params[0]) as usize, params.len)
+        if g_vk_pipe_bound_buf[descBase + bindingCount] != g_vk_uni_buf || g_vk_pipe_bound_size[descBase + bindingCount] != (params.len as u64) {
+            needDescUpdate = true
+        }
+    }
+    if needDescUpdate {
+        var bufInfos: [216]u8
+        var writes: [576]u8
+        vkZero(bufInfos[..])
+        vkZero(writes[..])
+        let descSet = g_vk_pipe_desc_set[slot]
+        for i in 0..totalBindings {
+            let isUniform = hasParams && i == bindingCount
+            let bHandle = if isUniform {
+                g_vk_uni_buf
+            } else {
+                g_vk_buf[i]
+            }
+            let size = (if isUniform {
+                params.len
+            } else if i == inputs.len {
+                outputSize
+            } else {
+                inputs[i].len
+            }
+            ) as u64
+            let biOff = i * 24
+            vkPutU64(bufInfos[..], biOff, bHandle as u64)
+            vkPutU64(bufInfos[..], biOff + 8, 0)
+            vkPutU64(bufInfos[..], biOff + 16, size)
+            let wOff = i * 64
+            vkPutU32(writes[..], wOff, VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET)
+            vkPutU64(writes[..], wOff + 16, descSet as u64)
+            vkPutU32(writes[..], wOff + 24, i as u32)
+            vkPutU32(writes[..], wOff + 32, 1)
+            vkPutU32(writes[..], wOff + 36, if isUniform {
+                VK_LOCAL_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            } else {
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+            })
+            vkPutU64(writes[..], wOff + 48, ((&bufInfos[biOff]) as usize) as u64)
+            g_vk_pipe_bound_buf[descBase + i] = bHandle
+            g_vk_pipe_bound_size[descBase + i] = size
+        }
+        vkCall5(g_vk_procs.updateDescriptorSets, g_vk_device, totalBindings, (&writes[0]) as usize, 0, 0)
+    }
+    if g_vk_reset_cmd_buf != 0 {
+        let rcRst = vkCall2(g_vk_reset_cmd_buf, g_vk_cmd_buf, 0) as i32
+        if rcRst != VK_SUCCESS {
+            if rcRst == VK_LOCAL_ERROR_DEVICE_LOST {
+                vkCacheReset()
+            }
+            return 7
+        }
+    }
+    var beginInfo: [32]u8
+    vkZero(beginInfo[..])
+    vkPutU32(beginInfo[..], 0, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO)
+    vkPutU32(beginInfo[..], 16, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
+    let rcBegin = vkCall2(g_vk_procs.beginCommandBuffer, g_vk_cmd_buf, (&beginInfo[0]) as usize) as i32
+    if rcBegin != VK_SUCCESS {
+        return 7
+    }
+    var descSetArr: [8]u8
+    vkPutU64(descSetArr[..], 0, g_vk_pipe_desc_set[slot] as u64)
+    vkCall3(g_vk_procs.cmdBindPipeline, g_vk_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE as usize, g_vk_pipe_handle[slot])
+    vkCall8(g_vk_procs.cmdBindDescriptorSets, g_vk_cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE as usize, g_vk_pipe_layout[slot], 0, 1, (&descSetArr[0]) as usize, 0, 0)
+    var barrier: [24]u8
+    vkZero(barrier[..])
+    vkPutU32(barrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(barrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(barrier[..], 20, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+    for r in 0..repeats {
+        if r > 0 {
+            vkCall10(g_vk_procs.cmdPipelineBarrier, g_vk_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, 0, 1, (&barrier[0]) as usize, 0, 0, 0, 0)
+        }
+        vkCall4(g_vk_procs.cmdDispatch, g_vk_cmd_buf, groups, 1, 1)
+    }
+    var hostBarrier: [24]u8
+    vkZero(hostBarrier[..])
+    vkPutU32(hostBarrier[..], 0, VK_STRUCTURE_TYPE_MEMORY_BARRIER)
+    vkPutU32(hostBarrier[..], 16, VK_ACCESS_SHADER_WRITE_BIT)
+    vkPutU32(hostBarrier[..], 20, VK_LOCAL_ACCESS_HOST_READ_BIT)
+    vkCall10(g_vk_procs.cmdPipelineBarrier, g_vk_cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT as usize, VK_LOCAL_PIPELINE_STAGE_HOST_BIT as usize, 0, 1, (&hostBarrier[0]) as usize, 0, 0, 0, 0)
+    let rcEnd = vkCall1(g_vk_procs.endCommandBuffer, g_vk_cmd_buf) as i32
+    if rcEnd != VK_SUCCESS {
+        return 7
+    }
+    var cmdArr: [8]u8
+    vkPutU64(cmdArr[..], 0, g_vk_cmd_buf as u64)
+    var submit: [72]u8
+    vkZero(submit[..])
+    vkPutU32(submit[..], 0, VK_STRUCTURE_TYPE_SUBMIT_INFO)
+    vkPutU32(submit[..], 40, 1)
+    vkPutU64(submit[..], 48, ((&cmdArr[0]) as usize) as u64)
+    let rcSub = vkCall4(g_vk_procs.queueSubmit, g_vk_queue, 1, (&submit[0]) as usize, 0) as i32
+    if rcSub != VK_SUCCESS {
+        if rcSub == VK_LOCAL_ERROR_DEVICE_LOST {
+            vkCacheReset()
+        }
+        return 8
+    }
+    let rcWait = vkCall1(g_vk_procs.queueWaitIdle, g_vk_queue) as i32
+    if rcWait != VK_SUCCESS {
+        if rcWait == VK_LOCAL_ERROR_DEVICE_LOST {
+            vkCacheReset()
+        }
+        return 8
+    }
+    // Bulk readback via tryForwardCopy (replaces 1-byte-at-a-time loop).
+    if outputSize > 0 {
+        let _rb = tryForwardCopy((&out[0]) as usize, g_vk_map[inputs.len], outputSize)
+    }
+    return 0
+}
+
 func gpu_dispatch_spirv(spv: []u8, entry: str, inputs: [][]u8, mut out: []mut u8, strides: []usize, groups: usize, width: usize, repeats: usize) -> i32 {
     return vkDispatch(spv, entry, inputs, out, strides, groups, width, repeats, false, 0)
 }
@@ -695,6 +1488,9 @@ func vkDispatchWithParams(spv: []u8, entry: str, inputs: [][]u8, params: []u8, m
     let descRc = vkCheckSpirvDescriptors(spv, entry, bindingCount, params.len)
     if descRc != 0 {
         return descRc
+    }
+    if !present {
+        return vkDispatchCachedCompute(spv, entry, entryPtr.val, inputs, params, out, groups, repeats)
     }
     let gipa = vkGetProcAddrSlot()
     if gipa == 0 {
@@ -1259,9 +2055,8 @@ func vkDispatchWithParams(spv: []u8, entry: str, inputs: [][]u8, params: []u8, m
     } else {
         mapped[inputs.len]
     }
-    let result = borrow(outPtr, out.len).bytes()
-    for i in 0..out.len {
-        out[i] = result[i]
+    if out.len > 0 {
+        let _rb = tryForwardCopy((&out[0]) as usize, outPtr, out.len)
     }
     return 0
 }
