@@ -53,7 +53,7 @@ kuda doctor
 `kuda doctor` shows the version, the platform, the folder for downloaded modules and whether `git` is there.
 
 :::tip
-You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program. For Debian/Ubuntu, install the `.deb` with `sudo dpkg -i kuda_0.26.0_amd64.deb`. See [Fast builds & distribution](/docs/fast-builds-and-distribution) for `Dockerfile.scratch`, Homebrew, WinGet 1.6, and current external tap/code-signing status.
+You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program. For Debian/Ubuntu, install the `.deb` with `sudo dpkg -i kuda_0.26.1_amd64.deb`. See [Fast builds & distribution](/docs/fast-builds-and-distribution) for `Dockerfile.scratch`, Homebrew, WinGet 1.6, and current external tap/code-signing status.
 :::
 
 ## Write your first program

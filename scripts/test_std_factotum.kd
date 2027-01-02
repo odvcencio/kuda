@@ -568,6 +568,120 @@ func testManifestAllowlist(kuda_bin: str) -> !void uses /fs:rw, /proc:exec, /io/
     println("PASS kuda.toml allow = [\"/factotum:ctl\", \"/clock:ro\", \"/io/stdout:wo\"] (check + build --seal)")
 }
 
+func appendHex(mut dst: []mut u8, off: usize, src: []u8) -> usize {
+    let hex = b"0123456789abcdef"
+    for i in 0..src.len {
+        dst[off + i * 2] = hex[(src[i] >> 4) as usize]
+        dst[off + i * 2 + 1] = hex[(src[i] & 15) as usize]
+    }
+    return off + src.len * 2
+}
+
+func writeExclusive(path: str, data: []u8) -> !void uses /fs:rw {
+    let fd = fs.open_excl(path, 384)?
+    defer fs.close(fd)
+    var off: usize
+    while off < data.len {
+        let n = fs.write_fd(fd, data[off..data.len])?
+        off += n
+    }
+}
+
+// Deterministic 1-thread regression test: if factotum.{dial_unix,read,write}
+// ever block the OS thread in raw poll() inside a `par` program, a client and
+// server fiber sharing @budget(threads = 1) deadlock until timeout.
+// Also checks that a parallel `--seal` client-only binary preserves
+// Factotum=true, Network=false, and KD4201 enforcement when /factotum:ctl is missing.
+func testSingleThreadParClientServer(kuda_bin: str) -> !void uses /fs:rw, /rand:ro, /proc:exec, /io/stdout:wo {
+    var rnd: [16]u8
+    os.random(rnd[..])?
+    var dir_buf: [128]u8
+    var src_buf: [160]u8
+    var bin_buf: [160]u8
+    var sock_buf: [160]u8
+    var seal_src_buf: [160]u8
+    var seal_bin_buf: [160]u8
+    var neg_src_buf: [160]u8
+    var dn = appendBytes(dir_buf, 0, b"/tmp/kuda-ft-p1-")
+    dn = appendHex(dir_buf, dn, rnd[..])
+    let dir = dir_buf[0..dn].as_str()
+    guard !fs.exists(dir) else {
+        println("FAIL exclusive temp dir already exists: {dir}")
+        assert(false)
+    }
+    fs.mkdir_all(dir)?
+    let sn = appendBytes(src_buf, 0, dir.bytes())
+    let src_path = src_buf[0..appendBytes(src_buf, sn, b"/main.kd")].as_str()
+    let bn = appendBytes(bin_buf, 0, dir.bytes())
+    let bin_path = bin_buf[0..appendBytes(bin_buf, bn, b"/ftpar1")].as_str()
+    let kn = appendBytes(sock_buf, 0, dir.bytes())
+    let sock_path = sock_buf[0..appendBytes(sock_buf, kn, b"/ft.sock")].as_str()
+    let ssn = appendBytes(seal_src_buf, 0, dir.bytes())
+    let seal_src = seal_src_buf[0..appendBytes(seal_src_buf, ssn, b"/par_seal.kd")].as_str()
+    let sbn = appendBytes(seal_bin_buf, 0, dir.bytes())
+    let seal_bin = seal_bin_buf[0..appendBytes(seal_bin_buf, sbn, b"/par_seal")].as_str()
+    let nsn = appendBytes(neg_src_buf, 0, dir.bytes())
+    let neg_src = neg_src_buf[0..appendBytes(neg_src_buf, nsn, b"/par_neg.kd")].as_str()
+    defer {
+        fs.unlink(sock_path)
+        fs.unlink(src_path)
+        fs.unlink(bin_path)
+        fs.unlink(seal_src)
+        fs.unlink(seal_bin)
+        fs.unlink(neg_src)
+        let _r = fs.rmdir(dir)
+    }
+    var prog_buf: [4096]u8
+    var pn = appendBytes(prog_buf, 0, b"pkg main\nimport std.factotum as ft\nvar g_vault: ft.Vault\nvar g_stop: i64\nfunc runSrv(ready: chan<i64>) uses /net:rw, /fs:rw, /clock:ro {\n    let sp = \"")
+    pn = appendBytes(prog_buf, pn, sock_path.bytes())
+    pn = appendBytes(prog_buf, pn, b"\"\n    let ep = \"unix:")
+    pn = appendBytes(prog_buf, pn, sock_path.bytes())
+    pn = appendBytes(prog_buf, pn, b"\"\n    fs.unlink(sp)\n    let ln = net.listen(ep)\n    assert(ln.err == 0)\n    defer {\n        net.close(ln.val)\n        fs.unlink(sp)\n    }\n    ft.VaultInit(&mut g_vault)\n    assert(ft.VaultPut(&mut g_vault, \"k1\", \"prod\", ft.KEY_HMAC, b\"secret-key-par1\").err == 0)\n    ready <- 1\n    while atomic.load_i64(&g_stop) == 0 {\n        let conn = net.accept_timeout(ln.val, 200)\n        if conn.err != 0 { continue }\n        let _ig = ft.ServeConn(&mut g_vault, conn.val, 2000)\n        net.close(conn.val)\n    }\n    ft.VaultWipe(&mut g_vault)\n}\nfunc runCli(ready: chan<i64>) uses /factotum:ctl, /clock:ro, /io/stdout:wo {\n    let _r = <-ready\n    defer atomic.store_i64(&mut g_stop, 1)\n    let sp = \"")
+    pn = appendBytes(prog_buf, pn, sock_path.bytes())
+    pn = appendBytes(prog_buf, pn, b"\"\n    var fc = ft.ClientDialUnix(sp, 2000)\n    assert(fc.err == 0)\n    var c = fc.val\n    var sig: [64]u8\n    let n = ft.ClientSignHMAC(&mut c, \"k1\", b\"msg\", sig[..], 2000)\n    ft.ClientClose(&mut c)\n    assert(n.err == 0 && n.val == 64)\n    println(\"FT_PAR1_OK\")\n}\nfunc runPair(ready: chan<i64>) uses /net:rw, /fs:rw, /factotum:ctl, /clock:ro, /io/stdout:wo {\n    par {\n        runSrv(ready)\n        runCli(ready)\n    }\n}\n@budget(threads = 1)\nfunc main() -> i32 uses /net:rw, /fs:rw, /factotum:ctl, /clock:ro, /io/stdout:wo {\n    let ready = chan<i64>(1)\n    atomic.store_i64(&mut g_stop, 0)\n    runPair(ready)\n    return 0\n}\n")
+    writeExclusive(src_path, prog_buf[0..pn])?
+    var out_buf: [65536]u8
+    var out_len: usize = 0
+    var bld_args: [4]str = ["build", "-o", bin_path, src_path]
+    let br = proc.run(kuda_bin, bld_args[..], b"", out_buf, &mut out_len, 60000)
+    if br.err != 0 || br.val != 0 {
+        println("build ftpar1 failed (err={} rc={}): {}", br.err, br.val, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+    out_len = 0
+    var run_args: [0]str
+    let rr = proc.run(bin_path, run_args[..], b"", out_buf, &mut out_len, 10000)
+    if rr.err != 0 || rr.val != 0 || !str.contains(out_buf[0..out_len].as_str(), "FT_PAR1_OK") {
+        println("run ftpar1 failed (err={} rc={}): {}", rr.err, rr.val, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+    println("PASS factotum cooperative scheduling under @budget(threads = 1)")
+    // Parallel sealed client-only capability boundary regression.
+    let seal_prog = "pkg main\nimport std.factotum as ft\nfunc dialOnly() uses /factotum:ctl, /clock:ro {\n    var c = ft.ClientDialUnix(\"/tmp/nonexistent-ft.sock\", 50)\n    if c.err == 0 {\n        var fc = c.val\n        ft.ClientClose(&mut fc)\n    }\n}\nfunc idle() {}\nfunc main() -> i32 uses /factotum:ctl, /clock:ro {\n    par {\n        dialOnly()\n        idle()\n    }\n    return 0\n}\n"
+    writeExclusive(seal_src, seal_prog.bytes())?
+    out_len = 0
+    var sbld_args: [5]str = ["build", "--seal", "-o", seal_bin, seal_src]
+    let sbr = proc.run(kuda_bin, sbld_args[..], b"", out_buf, &mut out_len, 60000)
+    if sbr.err != 0 || sbr.val != 0 {
+        println("build par_seal failed (err={} rc={}): {}", sbr.err, sbr.val, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+    var manifest: [65536]u8
+    var mlen: usize = 0
+    let info = p9.VerifyElfSeal(seal_bin, manifest, &mut mlen)?
+    assert(info.Valid && info.ShaVerified && info.Factotum && !info.Network)
+    let neg_prog = "pkg main\nimport std.factotum as ft\nfunc dialOnly() uses /clock:ro {\n    var c = ft.ClientDialUnix(\"/tmp/nonexistent-ft.sock\", 50)\n    if c.err == 0 {\n        var fc = c.val\n        ft.ClientClose(&mut fc)\n    }\n}\nfunc idle() {}\nfunc main() -> i32 uses /clock:ro {\n    par {\n        dialOnly()\n        idle()\n    }\n    return 0\n}\n"
+    writeExclusive(neg_src, neg_prog.bytes())?
+    out_len = 0
+    var chk_args: [2]str = ["check", neg_src]
+    let ncr = proc.run(kuda_bin, chk_args[..], b"", out_buf, &mut out_len, 60000)
+    if ncr.err != 0 || ncr.val == 0 || !str.contains(out_buf[0..out_len].as_str(), "KD4201") {
+        println("check par_neg failed (err={} rc={}): {}", ncr.err, ncr.val, out_buf[0..out_len].as_str())
+        assert(false)
+    }
+    println("PASS parallel sealed client-only (Factotum=true, Network=false, KD4201)")
+}
+
 func main() -> !i32 uses /io/stdout:wo, /net:rw, /factotum:ctl, /clock:ro, /rand:ro, /fs:rw, /proc:exec {
     if os.argc() == 4 && os.argv(1) == "--client" {
         if os.argv(3) == "" {
@@ -590,6 +704,7 @@ func main() -> !i32 uses /io/stdout:wo, /net:rw, /factotum:ctl, /clock:ro, /rand
     testPolicyScopedHandleFrame()?
     testLiveUnixAndSealProof(kuda_bin)?
     testManifestAllowlist(kuda_bin)?
+    testSingleThreadParClientServer(kuda_bin)?
     println("ALL std.factotum TESTS PASS")
     return 0
 }

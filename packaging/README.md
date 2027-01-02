@@ -15,7 +15,7 @@ and templates used by the pure-Kuda packager at `scripts/package_dist.kd`.
 Given a directory containing the four release tarballs, `kuda-selfhost-windows-amd64.zip`, and `SHA256SUMS`:
 
 ```sh
-kuda run scripts/package_dist.kd -- --version 0.26.0 --dist dist --out dist-packages
+kuda run scripts/package_dist.kd -- --version 0.26.1 --dist dist --out dist-packages
 ```
 
 To self-test `.deb` generation, manifest rendering, and editor configuration
@@ -37,7 +37,7 @@ using RFC 1951 stored blocks) plus rendered Homebrew and WinGet manifests.
 ### Debian / Ubuntu (`.deb`)
 
 ```sh
-sudo dpkg -i kuda_0.25.0_amd64.deb   # or kuda_0.25.0_arm64.deb
+sudo dpkg -i kuda_0.26.1_amd64.deb   # or kuda_0.26.1_arm64.deb
 kuda version
 ```
 

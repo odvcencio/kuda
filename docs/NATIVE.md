@@ -672,7 +672,7 @@ The release scripts build the compiler, rebuild it with itself, and pack archive
   sha256sum kuda-selfhost-*.tar.gz kuda-selfhost-*.zip > SHA256SUMS
   sha256sum -c SHA256SUMS
 )
-"$KUDA_BIN" run scripts/package_dist.kd -- --version 0.26.0 --dist ./output --out ./dist-packages
+"$KUDA_BIN" run scripts/package_dist.kd -- --version 0.26.1 --dist ./output --out ./dist-packages
 ```
 
 `scripts/release_native.kd -- ./output` and `"$KUDA_BIN" run build.kd -- release` produce the verified Linux archives. `--all-platforms` additionally writes `darwin/arm64` (Mach-O 64-bit ARM64 + ad-hoc signature) and `windows/amd64` (PE32+ tar + pure-Kuda `kuda-selfhost-windows-amd64.zip`, `#724`; `windows/amd64` supports MIR codegen for `97.6%` / `5,908 / 6,050` functions of `kudac/standalone`, `readlink` `sys_89` `#714`, and 32 MiB `PEImports` `#716`). `scripts/package_dist.kd` emits deterministic Debian `.deb` packages plus rendered Homebrew and WinGet 1.6 (`InstallerType: zip`) manifests alongside `packaging/docker/Dockerfile.scratch`. External Homebrew/WinGet tap submissions and OS code signing (macOS notarization / Windows Authenticode) are not yet automated.

@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector and no external toolchain. Every non-hidden function (exported or private) and callback declares minimal `uses` rows, such as `uses /fs:ro`, listing everything it may touch, and the compiler refuses any function that touches more (`KD4201`, `#715`). One self-hosted pure-Kuda binary of about 18 MB (`18,020,850` bytes on `v0.26.0` Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier (`--strict`), fact checker, warm CoW `kuda daemon`, LSP/MCP servers, Selena shader compiler, and 62 embedded `std.*` modules (59 named `std.*` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 7 `--browser=` WebGPU modules in `v0.26.0`; `std.gpu.pprof` is added on `main` post-`v0.26.0` in `#733`). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and GPUs (`ptx|wgsl|metal|spirv`) with zero external dependencies.
+Kuda is a systems language with no garbage collector and no external toolchain. Every non-hidden function (exported or private) and callback declares minimal `uses` rows, such as `uses /fs:ro`, listing everything it may touch, and the compiler refuses any function that touches more (`KD4201`, `#715`). One self-hosted pure-Kuda binary of about 18 MB (`18,020,850` bytes on `v0.26.0` Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier (`--strict`), fact checker, warm CoW `kuda daemon`, LSP/MCP servers, Selena shader compiler, and 62 embedded `std.*` modules (59 named `std.*` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 8 `--browser=` WebGPU modules including `std.gpu.pprof` in `v0.26.1+`). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and GPUs (`ptx|wgsl|metal|spirv`) with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -87,7 +87,7 @@ install -D -m 755 bin/kuda "$HOME/.local/bin/kuda"
 
 ```text
 $ kuda version
-kuda 0.26.0 (pure-Kuda native compiler, linux/amd64)
+kuda 0.26.1 (pure-Kuda native compiler, linux/amd64)
 ```
 
 **From source.** Kuda is written in Kuda, so you need a working `kuda` first. In a checkout of this repository:
@@ -145,7 +145,7 @@ Kuda stands alone out of the box: a single `kuda` executable covers systems prog
 | Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers), `std.evdev` |
 | Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, proof-carrying `--proof`/`--require-proof` 4-file receipts, `kuda verify --strict` + static `@requires`/`@ensures`, LRAT proof checking (`--stats`), `C2SP/wycheproof` (`1,977/1,977`) & OpenSSL 3.0.13 differential oracle (`168/168`) |
 | Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128` incl. explicit `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (certified outward-rounded IEEE-754 intervals & transcendentals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32`, MIR `@grad_of`/`@value_and_grad` (`KD2602`) |
-| Graphics, shaders & desktop | `std.window` (static X11 + live resize/gamepad / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--wayland-display` (pure-GPU Wayland Vulkan WSI), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`, 7 in `v0.26.0`; `std.gpu.pprof` added post-`v0.26.0` in `#733`) |
+| Graphics, shaders & desktop | `std.window` (static X11 + live resize/gamepad / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--wayland-display` (pure-GPU Wayland Vulkan WSI), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`, including `std.gpu.pprof` in `v0.26.1+`) |
 | Web & markup | `std.web` (HTTP/1.1 framing, WebSocket, SSE, signed sessions/CSRF, 24-byte `GSXM` patches), `std.mdpp` (Markdown++ with MathML), `std.json`, `std.toml`, `std.csv`, `std.cbor`, `std.xml`, `std.base64`, `std.hex`, `std.uuid`, `std.wire`, browser `std.scene` / `std.water` |
 
 ### Kuda `std.*` vs. Shimu (and DeltaDB)
