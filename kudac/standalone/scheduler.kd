@@ -1,14 +1,16 @@
 pkg main
 
-// The scheduler of a program that names `net` only through a bundled library.
+// The scheduler of a program that uses `net`, `par`, `chan`, or `alt` only
+// through a bundled library.
 //
 // The declarations of the program say whether it needs the scheduler: they
-// contain par, chan, alt or net. A program can also reach the network through a
-// bundled library, such as std.https, and contain none of these words. Then
-// compile() asks reachesNetwork() before it writes any code.
-// A bundled library that the program imports uses `net`.
+// contain par, chan, alt or net. A program can also reach the scheduler through
+// a bundled library, such as std.https or std.render, and contain none of these
+// words. Then compile() asks reachesNetwork() before it writes any code.
 var libraryNetwork: bool
 
+// Network-only predicate used on Windows to avoid linking WS2_32.dll/WSAPoll
+// for task-only programs that never call `net.*`.
 func namesNetwork(d: usize) -> bool {
     for i in decls[d].body + 1..tokens[decls[d].body].mate {
         if tokens[i].kind == 1 && tokens[i].word == "net" && tokens[i + 1].word == "." {
@@ -18,9 +20,71 @@ func namesNetwork(d: usize) -> bool {
     return false
 }
 
-// Does main reach a function that uses `net`? A call counts for every function
-// and method with its name, in every package. So the answer can be yes for a
-// program that does not need the scheduler, but never no for one that does.
+// Scheduler predicate covering `par`/`chan`/`alt` (on all platforms) and
+// `net.*` (on non-Windows platforms where network calls need the scheduler).
+func namesScheduler(d: usize) -> bool {
+    for i in decls[d].body + 1..tokens[decls[d].body].mate {
+        if tokens[i].kind != 1 {
+            continue
+        }
+        let w = tokens[i].word
+        if (w == "par" || w == "chan" || w == "alt") && tokens[i - 1].word != "." {
+            return true
+        }
+        if !windows && w == "net" && tokens[i + 1].word == "." {
+            return true
+        }
+    }
+    return false
+}
+
+func globalInitEnd(d: usize) -> usize {
+    let start = decls[d].initial
+    var p = start
+    if tokenSym[p] != SymMinus && (tokens[p].kind == 3 || tokens[p].kind == 4) {
+        return p + 1
+    }
+    var depth: usize
+    while p < tokens.len {
+        let tk = tokens[p].kind
+        let w = tokens[p].word
+        if tk == 0 && (w == "(" || w == "[" || w == "{") {
+            depth += 1
+            p += 1
+            continue
+        }
+        if tk == 0 && (w == ")" || w == "]" || w == "}") {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            p += 1
+            continue
+        }
+        if depth == 0 && tk == 0 && w == "@" && (p == start || (tokens[p - 1].kind == 0 && tokens[p - 1].word != ")" && tokens[p - 1].word != "]" && tokens[p - 1].word != "}")) {
+            p += 2
+            continue
+        }
+        if depth == 0 && (w == "" || (tk == 0 && (w == ";" || w == "," || w == "@"))) {
+            break
+        }
+        if depth == 0 && tk != 0 && p > start && tokens[p].line != tokens[p - 1].line {
+            let pw = tokens[p - 1].word
+            let pk = tokens[p - 1].kind
+            if pk != 0 || pw == ")" || pw == "]" || pw == "}" {
+                break
+            }
+        }
+        p += 1
+    }
+    return p
+}
+
+// Does main reach a function that needs the scheduler (directly called,
+// referenced as a function value, selectively imported with an alias, or
+// stored in a reachable global initializer)? A match counts for every matching
+// declaration across packages so the answer can be yes when unnecessary, never
+// no when the scheduler is required.
 func reachesNetwork() -> bool {
     let entry = lookup(root, "main")
     if wholeLibrary || testing || entry == 0 {
@@ -34,12 +98,32 @@ func reachesNetwork() -> bool {
     while n > 0 {
         n -= 1
         let d = waiting[n]
-        if namesNetwork(d) {
-            return true
+        var scanFrom: usize = 0
+        var scanTo: usize = 0
+        if decls[d].kind == Function {
+            if namesScheduler(d) {
+                return true
+            }
+            scanFrom = decls[d].body + 1
+            scanTo = tokens[decls[d].body].mate
+        } else if decls[d].kind == Global && decls[d].initial != 0 {
+            scanFrom = decls[d].initial
+            scanTo = globalInitEnd(d)
+        } else {
+            continue
         }
-        for i in decls[d].body + 1..tokens[decls[d].body].mate {
-            if tokens[i].kind != 1 || (tokens[i + 1].word != "(" && tokens[i + 1].word != "<") {
+        for i in scanFrom..scanTo {
+            if tokens[i].kind != 1 || tokens[i + 1].word == ":" {
                 continue
+            }
+            let selTarget = lookupSelect(tokens[i].unit, tokenSym[i])
+            if selTarget != 0 && !seen[selTarget] && ((decls[selTarget].kind == Function && decls[selTarget].body != 0) || (decls[selTarget].kind == Global && decls[selTarget].initial != 0)) {
+                if n == waiting.len {
+                    return true
+                }
+                seen[selTarget] = true
+                waiting[n] = selTarget
+                n += 1
             }
             for ns in 1..npkg + 1 {
                 if ns == systemNS || ns == netNS {
@@ -47,7 +131,7 @@ func reachesNetwork() -> bool {
                 }
                 var next = buckets[hashName(tokens[i].word, ns)]
                 while next != 0 {
-                    if decls[next].kind == Function && !seen[next] && decls[next].body != 0 && tokens[decls[next].name].word == tokens[i].word {
+                    if !seen[next] && tokens[decls[next].name].word == tokens[i].word && ((decls[next].kind == Function && decls[next].body != 0) || (decls[next].kind == Global && decls[next].initial != 0)) {
                         if n == waiting.len {
                             return true
                         }
