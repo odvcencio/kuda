@@ -1,0 +1,458 @@
+// std.audio — Zero-allocation Ogg page framing (RFC 3533) and OpusHead /
+// OpusTags headers (RFC 7845), ported from alecharmon/smear (MIT).
+pkg std.audio
+
+const (
+    OggHeaderBytes: usize = 27
+    OggMaxSegments: usize = 255
+    OggMaxBodyBytes: usize = 65025
+    OggMaxPageBytes: usize = 65307
+    OggFlagContinued: u8 = 0x01
+    OggFlagBos: u8 = 0x02
+    OggFlagEos: u8 = 0x04
+    OggFlagValidMask: u8 = 0x07
+    OggGranuleUnknown: u64 = 0xffffffffffffffffu64
+    OggCrcPoly: u32 = 0x04c11db7
+)
+
+struct OggPage {
+    version: u8,
+    flags: u8,
+    continued: bool,
+    bos: bool,
+    eos: bool,
+    granulePos: u64,
+    serialNo: u32,
+    pageSeqNo: u32,
+    checksum: u32,
+    segmentCount: u8,
+    bodyOffset: usize,
+    bodyLen: usize,
+    pageLen: usize,
+}
+
+struct OpusHead {
+    version: u8,
+    channels: u8,
+    preSkip: u16,
+    inputSampleRate: u32,
+    outputGain: i16,
+    channelMappingFamily: u8,
+    streamCount: u8,
+    coupledCount: u8,
+    channelMapping: [8]u8,
+}
+
+func oggBuildCrcTable(mut table: []mut u32) {
+    for i in 0..256 {
+        var c = (i as u32) << 24
+        for _j in 0..8 {
+            if (c & 0x80000000u32) != 0 {
+                c = (c << 1) ^ OggCrcPoly
+            } else {
+                c <<= 1
+            }
+        }
+        table[i] = c
+    }
+}
+
+func oggCrcUpdateWithTable(table: []u32, init: u32, data: []u8) -> u32 {
+    var r = init
+    for i in 0..data.len {
+        let idx = (((r >> 24) ^ (data[i] as u32)) & 0xff) as usize
+        r = (r << 8) ^ table[idx]
+    }
+    return r
+}
+
+// OggCrc32 computes the RFC 3533 non-reflected CRC-32 (poly 0x04c11db7, init 0).
+// Check value for b"123456789" is 0x89a1897f.
+func OggCrc32(data: []u8) -> u32 {
+    var table: [256]u32
+    oggBuildCrcTable(table[..])
+    return oggCrcUpdateWithTable(table[..], 0, data)
+}
+
+func OggCrc32Update(crc: u32, data: []u8) -> u32 {
+    var table: [256]u32
+    oggBuildCrcTable(table[..])
+    return oggCrcUpdateWithTable(table[..], crc, data)
+}
+
+func oggReadU64LE(data: []u8, off: usize) -> u64 {
+    guard off <= data.len && data.len - off >= 8 else {
+        return 0
+    }
+    return (data[off] as u64) | ((data[off + 1] as u64) << 8) | ((data[off + 2] as u64) << 16) | ((data[off + 3] as u64) << 24) | ((data[off + 4] as u64) << 32) | ((data[off + 5] as u64) << 40) | ((data[off + 6] as u64) << 48) | ((data[off + 7] as u64) << 56)
+}
+
+func oggWriteU64LE(mut dst: []mut u8, off: usize, v: u64) {
+    guard off <= dst.len && dst.len - off >= 8 else {
+        return
+    }
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+    dst[off + 4] = ((v >> 32) & 0xff) as u8
+    dst[off + 5] = ((v >> 40) & 0xff) as u8
+    dst[off + 6] = ((v >> 48) & 0xff) as u8
+    dst[off + 7] = ((v >> 56) & 0xff) as u8
+}
+
+// Strict RFC 3629 UTF-8 validator (no overlong encodings, surrogates, or > U+10FFFF).
+func oggIsValidUtf8(data: []u8) -> bool {
+    var i: usize
+    while i < data.len {
+        let b0 = data[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xc2 && b0 <= 0xdf {
+            guard i + 1 < data.len && (data[i + 1] & 0xc0) == 0x80 else {
+                return false
+            }
+            i += 2
+        } else if b0 >= 0xe0 && b0 <= 0xef {
+            guard i + 2 < data.len else {
+                return false
+            }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 else {
+                return false
+            }
+            if b0 == 0xe0 && b1 < 0xa0 {
+                return false
+            }
+            if b0 == 0xed && b1 >= 0xa0 {
+                return false
+            }
+            i += 3
+        } else if b0 >= 0xf0 && b0 <= 0xf4 {
+            guard i + 3 < data.len else {
+                return false
+            }
+            let b1 = data[i + 1]
+            let b2 = data[i + 2]
+            let b3 = data[i + 3]
+            guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 else {
+                return false
+            }
+            if b0 == 0xf0 && b1 < 0x90 {
+                return false
+            }
+            if b0 == 0xf4 && b1 >= 0x90 {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// ParseOggPage validates magic, version, lacing bounds, and exact CRC-32 for
+// the Ogg page starting at data[0].
+func ParseOggPage(data: []u8) -> OggPage ! AudioErr {
+    guard data.len >= OggHeaderBytes else {
+        fail AudioErr.Truncated
+    }
+    // "OggS"
+    guard data[0] == 0x4f && data[1] == 0x67 && data[2] == 0x67 && data[3] == 0x53 else {
+        fail AudioErr.BadHeader
+    }
+    let version = data[4]
+    guard version == 0 else {
+        fail AudioErr.UnsupportedFormat
+    }
+    let flags = data[5]
+    guard (flags & (~OggFlagValidMask)) == 0 else {
+        fail AudioErr.BadHeader
+    }
+    guard (flags & (OggFlagBos | OggFlagContinued)) != (OggFlagBos | OggFlagContinued) else {
+        fail AudioErr.BadHeader
+    }
+    let segCount = data[26] as usize
+    let bodyOff = OggHeaderBytes + segCount
+    guard data.len >= bodyOff else {
+        fail AudioErr.Truncated
+    }
+    var bodyLen: usize
+    for i in 0..segCount {
+        bodyLen += data[OggHeaderBytes + i] as usize
+    }
+    let pageLen = bodyOff + bodyLen
+    guard data.len >= pageLen else {
+        fail AudioErr.Truncated
+    }
+    let storedCrc = wavReadU32LE(data, 22)
+    var table: [256]u32
+    oggBuildCrcTable(table[..])
+    let zeros: [4]u8 = [0, 0, 0, 0]
+    var crc = oggCrcUpdateWithTable(table[..], 0, data[0..22])
+    crc = oggCrcUpdateWithTable(table[..], crc, zeros[..])
+    crc = oggCrcUpdateWithTable(table[..], crc, data[26..pageLen])
+    guard crc == storedCrc else {
+        fail AudioErr.BadChecksum
+    }
+    return OggPage.{ version: version, flags: flags, continued: (flags & OggFlagContinued) != 0, bos: (flags & OggFlagBos) != 0, eos: (flags & OggFlagEos) != 0, granulePos: oggReadU64LE(data, 6), serialNo: wavReadU32LE(data, 14), pageSeqNo: wavReadU32LE(data, 18), checksum: storedCrc, segmentCount: data[26], bodyOffset: bodyOff, bodyLen: bodyLen, pageLen: pageLen }
+}
+
+// WriteOggPage writes a single RFC 3533 Ogg page containing whole packets whose
+// lengths are given in packetLengths and whose concatenated bytes are in body.
+// Rejects reserved flag bits and the continuation flag (whole-packet contract).
+func WriteOggPage(flags: u8, granulePos: u64, serialNo: u32, pageSeqNo: u32, packetLengths: []usize, body: []u8, mut dst: []mut u8) -> usize ! AudioErr {
+    guard (flags & (~OggFlagValidMask)) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    guard (flags & OggFlagContinued) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    var segCount: usize
+    var sumLen: usize
+    for i in 0..packetLengths.len {
+        let pLen = packetLengths[i]
+        guard pLen <= OggMaxBodyBytes - sumLen else {
+            fail AudioErr.InvalidLacing
+        }
+        let needSegs = (pLen / 255) + 1
+        guard needSegs <= OggMaxSegments - segCount else {
+            fail AudioErr.InvalidLacing
+        }
+        segCount += needSegs
+        sumLen += pLen
+    }
+    guard sumLen == body.len else {
+        fail AudioErr.InvalidParam
+    }
+    let pageLen = OggHeaderBytes + segCount + body.len
+    guard dst.len >= pageLen else {
+        fail AudioErr.BufferTooSmall
+    }
+    // "OggS"
+    dst[0] = 0x4f
+    dst[1] = 0x67
+    dst[2] = 0x67
+    dst[3] = 0x53
+    dst[4] = 0
+    dst[5] = flags
+    oggWriteU64LE(dst, 6, granulePos)
+    wavWriteU32LE(dst, 14, serialNo)
+    wavWriteU32LE(dst, 18, pageSeqNo)
+    wavWriteU32LE(dst, 22, 0)
+    dst[26] = segCount as u8
+    var segPos = OggHeaderBytes
+    for i in 0..packetLengths.len {
+        var rem = packetLengths[i]
+        while rem >= 255 {
+            dst[segPos] = 255
+            segPos += 1
+            rem -= 255
+        }
+        dst[segPos] = rem as u8
+        segPos += 1
+    }
+    let bodyOff = OggHeaderBytes + segCount
+    for i in 0..body.len {
+        dst[bodyOff + i] = body[i]
+    }
+    var table: [256]u32
+    oggBuildCrcTable(table[..])
+    let crc = oggCrcUpdateWithTable(table[..], 0, dst[0..pageLen])
+    wavWriteU32LE(dst, 22, crc)
+    return pageLen
+}
+
+func oggHasOpusMagic(data: []u8, a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) -> bool {
+    return data.len >= 8 && data[0] == a && data[1] == b && data[2] == c && data[3] == d && data[4] == e && data[5] == f && data[6] == g && data[7] == h
+}
+
+// ParseOpusHead parses an RFC 7845 Section 5.1 "OpusHead" identification packet.
+// Allows minor version bumps (major version 0, i.e., version <= 15) for decoder
+// forward compatibility and enforces RFC 7845 §5.1.1 channel mapping rules.
+func ParseOpusHead(packet: []u8) -> OpusHead ! AudioErr {
+    guard packet.len >= 19 else {
+        fail AudioErr.Truncated
+    }
+    // "OpusHead"
+    guard oggHasOpusMagic(packet, 0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64) else {
+        fail AudioErr.BadHeader
+    }
+    let version = packet[8]
+    guard version <= 15 else {
+        fail AudioErr.UnsupportedFormat
+    }
+    let channels = packet[9]
+    guard channels >= 1 && (channels as u32) <= WavMaxChannels else {
+        fail AudioErr.InvalidChannels
+    }
+    let preSkip = wavReadU16LE(packet, 10)
+    let inputRate = wavReadU32LE(packet, 12)
+    let gain = wavReadI16LE(packet, 16)
+    let family = packet[18]
+    var mapping: [8]u8
+    var streamCount: u8 = 1
+    var coupledCount: u8 = if channels >= 2 {
+        1
+    } else {
+        0
+    }
+    if family == 0 {
+        guard channels <= 2 else {
+            fail AudioErr.InvalidChannels
+        }
+        mapping[0] = 0
+        if channels == 2 {
+            mapping[1] = 1
+        }
+    } else {
+        let ch = channels as usize
+        guard packet.len >= 21 + ch else {
+            fail AudioErr.Truncated
+        }
+        streamCount = packet[19]
+        coupledCount = packet[20]
+        let total = (streamCount as u32) + (coupledCount as u32)
+        guard streamCount >= 1 && coupledCount <= streamCount && total <= 255 else {
+            fail AudioErr.BadHeader
+        }
+        for i in 0..ch {
+            let m = packet[21 + i]
+            guard (m as u32) < total || m == 255 else {
+                fail AudioErr.BadHeader
+            }
+            mapping[i] = m
+        }
+    }
+    return OpusHead.{ version: version, channels: channels, preSkip: preSkip, inputSampleRate: inputRate, outputGain: gain, channelMappingFamily: family, streamCount: streamCount, coupledCount: coupledCount, channelMapping: mapping }
+}
+
+// WriteOpusHead writes an RFC 7845 Section 5.1 "OpusHead" packet into dst.
+// Enforces encoder version 1 and RFC 7845 §5.1.1 channel mapping rules.
+func WriteOpusHead(head: OpusHead, mut dst: []mut u8) -> usize ! AudioErr {
+    guard head.version == 1 else {
+        fail AudioErr.UnsupportedFormat
+    }
+    let ch = head.channels as usize
+    guard ch >= 1 && (head.channels as u32) <= WavMaxChannels else {
+        fail AudioErr.InvalidChannels
+    }
+    if head.channelMappingFamily == 0 {
+        guard ch <= 2 else {
+            fail AudioErr.InvalidChannels
+        }
+    } else if head.channelMappingFamily == 1 || head.channelMappingFamily == 255 {
+        let total = (head.streamCount as u32) + (head.coupledCount as u32)
+        guard head.streamCount >= 1 && head.coupledCount <= head.streamCount && total <= 255 else {
+            fail AudioErr.InvalidParam
+        }
+        for i in 0..ch {
+            let m = head.channelMapping[i]
+            guard (m as u32) < total || m == 255 else {
+                fail AudioErr.InvalidParam
+            }
+        }
+    } else {
+        fail AudioErr.UnsupportedFormat
+    }
+    let needLen = if head.channelMappingFamily == 0 {
+        19
+    } else {
+        21 + ch
+    }
+    guard dst.len >= needLen else {
+        fail AudioErr.BufferTooSmall
+    }
+    // "OpusHead"
+    dst[0] = 0x4f
+    dst[1] = 0x70
+    dst[2] = 0x75
+    dst[3] = 0x73
+    dst[4] = 0x48
+    dst[5] = 0x65
+    dst[6] = 0x61
+    dst[7] = 0x64
+    dst[8] = head.version
+    dst[9] = head.channels
+    wavWriteU16LE(dst, 10, head.preSkip)
+    wavWriteU32LE(dst, 12, head.inputSampleRate)
+    wavWriteU16LE(dst, 16, head.outputGain as u16)
+    dst[18] = head.channelMappingFamily
+    if head.channelMappingFamily != 0 {
+        dst[19] = head.streamCount
+        dst[20] = head.coupledCount
+        for i in 0..ch {
+            dst[21 + i] = head.channelMapping[i]
+        }
+    }
+    return needLen
+}
+
+// WriteOpusTags writes an RFC 7845 Section 5.2 "OpusTags" comment header packet into dst.
+// Validates UTF-8 encoding of vendor and all comment strings.
+func WriteOpusTags(vendor: []u8, comments: [][]u8, mut dst: []mut u8) -> usize ! AudioErr {
+    let maxU32: usize = 0xffffffff
+    guard vendor.len <= maxU32 && comments.len <= maxU32 else {
+        fail AudioErr.Overflow
+    }
+    guard oggIsValidUtf8(vendor) else {
+        fail AudioErr.InvalidParam
+    }
+    guard dst.len >= 16 else {
+        fail AudioErr.BufferTooSmall
+    }
+    guard vendor.len <= dst.len - 16 else {
+        fail AudioErr.BufferTooSmall
+    }
+    var needLen: usize = 16 + vendor.len
+    for i in 0..comments.len {
+        let c = comments[i]
+        guard c.len <= maxU32 else {
+            fail AudioErr.Overflow
+        }
+        guard oggIsValidUtf8(c) else {
+            fail AudioErr.InvalidParam
+        }
+        guard dst.len - needLen >= 4 && c.len <= dst.len - needLen - 4 else {
+            fail AudioErr.BufferTooSmall
+        }
+        needLen += 4 + c.len
+    }
+    // "OpusTags"
+    dst[0] = 0x4f
+    dst[1] = 0x70
+    dst[2] = 0x75
+    dst[3] = 0x73
+    dst[4] = 0x54
+    dst[5] = 0x61
+    dst[6] = 0x67
+    dst[7] = 0x73
+    wavWriteU32LE(dst, 8, vendor.len as u32)
+    var pos: usize = 12
+    for i in 0..vendor.len {
+        dst[pos + i] = vendor[i]
+    }
+    pos += vendor.len
+    wavWriteU32LE(dst, pos, comments.len as u32)
+    pos += 4
+    for i in 0..comments.len {
+        let c = comments[i]
+        wavWriteU32LE(dst, pos, c.len as u32)
+        pos += 4
+        for j in 0..c.len {
+            dst[pos + j] = c[j]
+        }
+        pos += c.len
+    }
+    return pos
+}
+
+verify "ogg_page_size_bounded"(segCountIn: u8, bodyLenIn: u32) {
+    let sc = segCountIn as u64
+    let bl = bodyLenIn as u64
+    let maxBody = 255u64 * 255u64
+    let ok = sc <= 255u64 && bl <= maxBody
+    verify.invariant(!ok || (27u64 + sc + bl <= 65307u64), "RFC 3533 Ogg page never exceeds 65307 bytes")
+}

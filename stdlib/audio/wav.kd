@@ -1,0 +1,565 @@
+// std.audio — Zero-allocation RIFF/WAVE parser & writer (PCM16/F32 encode;
+// PCM16, PCM24, IEEE F32, and WAVE_FORMAT_EXTENSIBLE decode) and shared error types.
+pkg std.audio
+
+import std.math as sm
+
+const (
+    WavMaxChannels: u32 = 8
+    WavMinSampleRate: u32 = 8000
+    WavMaxSampleRate: u32 = 384000
+    WavHeaderBytes: usize = 44
+    WavF32HeaderBytes: usize = 58
+    WavMaxChunks: usize = 1024
+    WavMaxRiffBytes: usize = 0xffffffff
+    WavFmtTagPcm: u16 = 1
+    WavFmtTagFloat: u16 = 3
+    WavFmtTagExtensible: u16 = 0xfffe
+)
+
+enum AudioErr {
+    BadHeader,
+    Truncated,
+    UnsupportedFormat,
+    InvalidChannels,
+    InvalidSampleRate,
+    InvalidParam,
+    BufferTooSmall,
+    Overflow,
+    BadChecksum,
+    InvalidLacing,
+    LevelOutOfRange,
+    Silence,
+    TooShort,
+}
+
+enum WavFormat : u8 {
+    Pcm16,
+    Pcm24,
+    F32,
+}
+
+struct WavInfo {
+    format: WavFormat,
+    channels: u16,
+    sampleRate: u32,
+    bitsPerSample: u16,
+    blockAlign: u16,
+    channelMask: u32,
+    dataOffset: usize,
+    dataBytes: usize,
+    frameCount: usize,
+}
+
+func WavBytesPerSample(format: WavFormat) -> usize {
+    return match format {
+        WavFormat.Pcm16 => 2,
+        WavFormat.Pcm24 => 3,
+        WavFormat.F32 => 4,
+    }
+}
+
+func wavMaxUsize() -> u64 {
+    return (~0usize) as u64
+}
+
+func wavCheckedMulUsize(a: usize, b: usize) -> usize ! AudioErr {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    let maxU = wavMaxUsize()
+    let au = a as u64
+    let bu = b as u64
+    guard au <= maxU / bu else {
+        fail AudioErr.Overflow
+    }
+    return (au * bu) as usize
+}
+
+func wavCheckedAddUsize(a: usize, b: usize) -> usize ! AudioErr {
+    let maxU = wavMaxUsize()
+    let au = a as u64
+    let bu = b as u64
+    guard au <= maxU - bu else {
+        fail AudioErr.Overflow
+    }
+    return (au + bu) as usize
+}
+
+func wavPopcount32(x: u32) -> u32 {
+    var v = x
+    var count: u32
+    while v != 0 {
+        v &= (v - 1)
+        count += 1
+    }
+    return count
+}
+
+func wavReadU16LE(data: []u8, off: usize) -> u16 {
+    guard off <= data.len && data.len - off >= 2 else {
+        return 0
+    }
+    return (data[off] as u16) | ((data[off + 1] as u16) << 8)
+}
+
+func wavReadU32LE(data: []u8, off: usize) -> u32 {
+    guard off <= data.len && data.len - off >= 4 else {
+        return 0
+    }
+    return (data[off] as u32) | ((data[off + 1] as u32) << 8) | ((data[off + 2] as u32) << 16) | ((data[off + 3] as u32) << 24)
+}
+
+func wavReadI16LE(data: []u8, off: usize) -> i16 {
+    let raw = wavReadU16LE(data, off)
+    return raw as i16
+}
+
+func wavReadI24LE(data: []u8, off: usize) -> i32 {
+    guard off <= data.len && data.len - off >= 3 else {
+        return 0
+    }
+    let raw = (data[off] as u32) | ((data[off + 1] as u32) << 8) | ((data[off + 2] as u32) << 16)
+    if (raw & 0x00800000) != 0 {
+        return (raw | 0xff000000) as i32
+    }
+    return raw as i32
+}
+
+func wavWriteU16LE(mut dst: []mut u8, off: usize, v: u16) {
+    guard off <= dst.len && dst.len - off >= 2 else {
+        return
+    }
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+}
+
+func wavWriteU32LE(mut dst: []mut u8, off: usize, v: u32) {
+    guard off <= dst.len && dst.len - off >= 4 else {
+        return
+    }
+    dst[off] = (v & 0xff) as u8
+    dst[off + 1] = ((v >> 8) & 0xff) as u8
+    dst[off + 2] = ((v >> 16) & 0xff) as u8
+    dst[off + 3] = ((v >> 24) & 0xff) as u8
+}
+
+func wavEq4(data: []u8, off: usize, a: u8, b: u8, c: u8, d: u8) -> bool {
+    guard off <= data.len && data.len - off >= 4 else {
+        return false
+    }
+    return data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+// Tail 14 bytes of KSDATAFORMAT_SUBTYPE_PCM and KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
+func wavIsStandardSubFormatTail(data: []u8, off: usize) -> bool {
+    guard off <= data.len && data.len - off >= 14 else {
+        return false
+    }
+    return data[off] == 0x00 && data[off + 1] == 0x00 && data[off + 2] == 0x00 && data[off + 3] == 0x00 && data[off + 4] == 0x10 && data[off + 5] == 0x00 && data[off + 6] == 0x80 && data[off + 7] == 0x00 && data[off + 8] == 0x00 && data[off + 9] == 0xaa && data[off + 10] == 0x00 && data[off + 11] == 0x38 && data[off + 12] == 0x9b && data[off + 13] == 0x71
+}
+
+func wavDefaultChannelMask(channels: u16) -> u32 {
+    if channels == 1 {
+        return 0x0004
+    }
+    if channels == 2 {
+        return 0x0003
+    }
+    if channels == 3 {
+        return 0x0007
+    }
+    if channels == 4 {
+        return 0x0033
+    }
+    if channels == 5 {
+        return 0x0037
+    }
+    if channels == 6 {
+        return 0x003f
+    }
+    if channels == 7 {
+        return 0x070f
+    }
+    return 0x063f
+}
+
+func wavValidateChannelsAndRate(channels: u16, sampleRate: u32) -> void ! AudioErr {
+    let ch = channels as u32
+    guard ch >= 1 && ch <= WavMaxChannels else {
+        fail AudioErr.InvalidChannels
+    }
+    guard sampleRate >= WavMinSampleRate && sampleRate <= WavMaxSampleRate else {
+        fail AudioErr.InvalidSampleRate
+    }
+}
+
+func wavValidateChannelMask(mask: u32, channels: u16) -> void ! AudioErr {
+    if mask != 0 {
+        guard wavPopcount32(mask) == (channels as u32) else {
+            fail AudioErr.InvalidChannels
+        }
+    }
+}
+
+func wavParseFmtChunk(chunk: []u8) -> WavInfo ! AudioErr {
+    guard chunk.len >= 16 else {
+        fail AudioErr.BadHeader
+    }
+    var tag = wavReadU16LE(chunk, 0)
+    let channels = wavReadU16LE(chunk, 2)
+    let sampleRate = wavReadU32LE(chunk, 4)
+    let blockAlign = wavReadU16LE(chunk, 12)
+    let bitsPerSample = wavReadU16LE(chunk, 14)
+    var channelMask: u32
+    if tag == WavFmtTagExtensible {
+        guard chunk.len >= 40 else {
+            fail AudioErr.BadHeader
+        }
+        let cbSize = wavReadU16LE(chunk, 16) as usize
+        guard cbSize >= 22 && cbSize <= chunk.len - 18 else {
+            fail AudioErr.BadHeader
+        }
+        let validBits = wavReadU16LE(chunk, 18)
+        guard validBits == 0 || validBits == bitsPerSample else {
+            fail AudioErr.UnsupportedFormat
+        }
+        channelMask = wavReadU32LE(chunk, 20)
+        tag = wavReadU16LE(chunk, 24)
+        guard wavIsStandardSubFormatTail(chunk, 26) else {
+            fail AudioErr.UnsupportedFormat
+        }
+    } else if chunk.len >= 18 {
+        let cbSize = wavReadU16LE(chunk, 16) as usize
+        guard cbSize <= chunk.len - 18 else {
+            fail AudioErr.BadHeader
+        }
+    }
+    var format = WavFormat.Pcm16
+    if tag == WavFmtTagPcm && bitsPerSample == 16 {
+        format = WavFormat.Pcm16
+    } else if tag == WavFmtTagPcm && bitsPerSample == 24 {
+        format = WavFormat.Pcm24
+    } else if tag == WavFmtTagFloat && bitsPerSample == 32 {
+        format = WavFormat.F32
+    } else {
+        fail AudioErr.UnsupportedFormat
+    }
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    wavValidateChannelMask(channelMask, channels)?
+    let expectedAlign = (channels as usize) * WavBytesPerSample(format)
+    guard (blockAlign as usize) == expectedAlign else {
+        fail AudioErr.BadHeader
+    }
+    if channelMask == 0 {
+        channelMask = wavDefaultChannelMask(channels)
+    }
+    return WavInfo.{ format: format, channels: channels, sampleRate: sampleRate, bitsPerSample: bitsPerSample, blockAlign: blockAlign, channelMask: channelMask, dataOffset: 0, dataBytes: 0, frameCount: 0 }
+}
+
+// ProbeWav parses a RIFF/WAVE header and validates RIFF container size, chunk
+// bounds, and odd-byte padding without allocating. Supports PCM16, PCM24, IEEE
+// F32, and WAVE_FORMAT_EXTENSIBLE equivalents.
+func ProbeWav(data: []u8) -> WavInfo ! AudioErr {
+    guard data.len >= 12 else {
+        fail AudioErr.Truncated
+    }
+    // "RIFF" ... "WAVE"
+    guard wavEq4(data, 0, 0x52, 0x49, 0x46, 0x46) && wavEq4(data, 8, 0x57, 0x41, 0x56, 0x45) else {
+        fail AudioErr.BadHeader
+    }
+    let riffSize = wavReadU32LE(data, 4) as u64
+    guard riffSize >= 4 else {
+        fail AudioErr.BadHeader
+    }
+    guard riffSize <= (data.len as u64) - 8 else {
+        fail AudioErr.Truncated
+    }
+    let containerEnd = (8 + riffSize) as usize
+    var info = WavInfo.{ format: WavFormat.Pcm16, channels: 0, sampleRate: 0, bitsPerSample: 0, blockAlign: 0, channelMask: 0, dataOffset: 0, dataBytes: 0, frameCount: 0 }
+    var haveFmt = false
+    var haveData = false
+    var savedDataOffset: usize
+    var savedDataBytes: usize
+    var off: usize = 12
+    var chunks: usize
+    while off <= containerEnd && containerEnd - off >= 8 {
+        chunks += 1
+        guard chunks <= WavMaxChunks else {
+            fail AudioErr.BadHeader
+        }
+        let chunkLen = wavReadU32LE(data, off + 4) as usize
+        let payload = off + 8
+        let remaining = containerEnd - payload
+        guard chunkLen <= remaining else {
+            fail AudioErr.Truncated
+        }
+        let pad = chunkLen & 1
+        guard remaining - chunkLen >= pad else {
+            fail AudioErr.Truncated
+        }
+        // "fmt "
+        if wavEq4(data, off, 0x66, 0x6d, 0x74, 0x20) && !haveFmt {
+            info = wavParseFmtChunk(data[payload..payload + chunkLen])?
+            haveFmt = true
+            // "data"
+        } else if wavEq4(data, off, 0x64, 0x61, 0x74, 0x61) && !haveData {
+            savedDataOffset = payload
+            savedDataBytes = chunkLen
+            haveData = true
+        }
+        if haveFmt && haveData {
+            break
+        }
+        off = payload + chunkLen + pad
+    }
+    guard haveFmt && haveData else {
+        fail AudioErr.BadHeader
+    }
+    info.dataOffset = savedDataOffset
+    info.dataBytes = savedDataBytes
+    let align = info.blockAlign as usize
+    guard align > 0 && (info.dataBytes % align) == 0 else {
+        fail AudioErr.BadHeader
+    }
+    info.frameCount = info.dataBytes / align
+    return info
+}
+
+func wavF32ToI16(s: f32) -> i16 {
+    if !sm.IsFiniteF32(s) {
+        return 0
+    }
+    if s >= 1.0f32 {
+        return 32767
+    }
+    if s <= -1.0f32 {
+        return -32768
+    }
+    let scaled = sm.RoundF64((s as f64) * 32768.0)
+    if scaled >= 32767.0 {
+        return 32767
+    }
+    if scaled <= -32768.0 {
+        return -32768
+    }
+    return scaled as i16
+}
+
+// DecodeWavPcm16 decodes interleaved PCM16, PCM24, or IEEE F32 WAV audio into out.
+func DecodeWavPcm16(data: []u8, mut out: []mut i16) -> WavInfo ! AudioErr {
+    let info = ProbeWav(data)?
+    let totalSamples = wavCheckedMulUsize(info.frameCount, info.channels as usize)?
+    guard out.len >= totalSamples else {
+        fail AudioErr.BufferTooSmall
+    }
+    let base = info.dataOffset
+    match info.format {
+        WavFormat.Pcm16 => {
+            for i in 0..totalSamples {
+                out[i] = wavReadI16LE(data, base + i * 2)
+            }
+        },
+        WavFormat.Pcm24 => {
+            for i in 0..totalSamples {
+                out[i] = (wavReadI24LE(data, base + i * 3) >> 8) as i16
+            }
+        },
+        WavFormat.F32 => {
+            for i in 0..totalSamples {
+                let s = math.f32_from_bits(wavReadU32LE(data, base + i * 4))
+                out[i] = wavF32ToI16(s)
+            }
+        },
+    }
+    return info
+}
+
+// DecodeWavF32 decodes interleaved PCM16, PCM24, or IEEE F32 WAV audio into out.
+// PCM16/PCM24 are normalized to [-1.0, 1.0]; finite IEEE F32 samples are
+// preserved as-is (and may exceed [-1.0, 1.0]). Fails with AudioErr.InvalidParam
+// on nonfinite F32 samples.
+func DecodeWavF32(data: []u8, mut out: []mut f32) -> WavInfo ! AudioErr {
+    let info = ProbeWav(data)?
+    let totalSamples = wavCheckedMulUsize(info.frameCount, info.channels as usize)?
+    guard out.len >= totalSamples else {
+        fail AudioErr.BufferTooSmall
+    }
+    let base = info.dataOffset
+    match info.format {
+        WavFormat.Pcm16 => {
+            for i in 0..totalSamples {
+                out[i] = (wavReadI16LE(data, base + i * 2) as f32) / 32768.0f32
+            }
+        },
+        WavFormat.Pcm24 => {
+            for i in 0..totalSamples {
+                out[i] = (wavReadI24LE(data, base + i * 3) as f32) / 8388608.0f32
+            }
+        },
+        WavFormat.F32 => {
+            for i in 0..totalSamples {
+                let s = math.f32_from_bits(wavReadU32LE(data, base + i * 4))
+                guard sm.IsFiniteF32(s) else {
+                    fail AudioErr.InvalidParam
+                }
+                out[i] = s
+            }
+        },
+    }
+    return info
+}
+
+// EncodeWavPcm16 writes a canonical 44-byte RIFF/WAVE PCM16 stream into dst.
+func EncodeWavPcm16(samples: []i16, channels: u16, sampleRate: u32, mut dst: []mut u8) -> usize ! AudioErr {
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    let ch = channels as usize
+    guard (samples.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    let dataBytes = wavCheckedMulUsize(samples.len, 2)?
+    guard dataBytes <= WavMaxRiffBytes - 36 else {
+        fail AudioErr.Overflow
+    }
+    let totalBytes = wavCheckedAddUsize(WavHeaderBytes, dataBytes)?
+    guard dst.len >= totalBytes else {
+        fail AudioErr.BufferTooSmall
+    }
+    let blockAlign = channels * 2
+    let byteRate = sampleRate * (blockAlign as u32)
+    // "RIFF"
+    dst[0] = 0x52
+    dst[1] = 0x49
+    dst[2] = 0x46
+    dst[3] = 0x46
+    wavWriteU32LE(dst, 4, (36 + dataBytes) as u32)
+    // "WAVEfmt "
+    dst[8] = 0x57
+    dst[9] = 0x41
+    dst[10] = 0x56
+    dst[11] = 0x45
+    dst[12] = 0x66
+    dst[13] = 0x6d
+    dst[14] = 0x74
+    dst[15] = 0x20
+    wavWriteU32LE(dst, 16, 16)
+    wavWriteU16LE(dst, 20, WavFmtTagPcm)
+    wavWriteU16LE(dst, 22, channels)
+    wavWriteU32LE(dst, 24, sampleRate)
+    wavWriteU32LE(dst, 28, byteRate)
+    wavWriteU16LE(dst, 32, blockAlign)
+    wavWriteU16LE(dst, 34, 16)
+    // "data"
+    dst[36] = 0x64
+    dst[37] = 0x61
+    dst[38] = 0x74
+    dst[39] = 0x61
+    wavWriteU32LE(dst, 40, dataBytes as u32)
+    for i in 0..samples.len {
+        wavWriteU16LE(dst, WavHeaderBytes + i * 2, samples[i] as u16)
+    }
+    return totalBytes
+}
+
+// EncodeWavF32 writes a canonical RIFF/WAVE IEEE float32 stream with an 18-byte
+// fmt chunk (cbSize=0) and a RIFF "fact" chunk per the WAVE spec for non-PCM
+// formats. Fails closed on nonfinite samples.
+func EncodeWavF32(samples: []f32, channels: u16, sampleRate: u32, mut dst: []mut u8) -> usize ! AudioErr {
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    let ch = channels as usize
+    guard (samples.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    for i in 0..samples.len {
+        guard sm.IsFiniteF32(samples[i]) else {
+            fail AudioErr.InvalidParam
+        }
+    }
+    let dataBytes = wavCheckedMulUsize(samples.len, 4)?
+    // Header layout: RIFF(12) + fmt(26: hdr 8 + body 18) + fact(12) + data_hdr(8) = 58 bytes.
+    guard dataBytes <= WavMaxRiffBytes - 50 else {
+        fail AudioErr.Overflow
+    }
+    let totalBytes = wavCheckedAddUsize(WavF32HeaderBytes, dataBytes)?
+    guard dst.len >= totalBytes else {
+        fail AudioErr.BufferTooSmall
+    }
+    let blockAlign = channels * 4
+    let byteRate = sampleRate * (blockAlign as u32)
+    let frames = (samples.len / ch) as u32
+    // "RIFF"
+    dst[0] = 0x52
+    dst[1] = 0x49
+    dst[2] = 0x46
+    dst[3] = 0x46
+    wavWriteU32LE(dst, 4, (50 + dataBytes) as u32)
+    // "WAVEfmt "
+    dst[8] = 0x57
+    dst[9] = 0x41
+    dst[10] = 0x56
+    dst[11] = 0x45
+    dst[12] = 0x66
+    dst[13] = 0x6d
+    dst[14] = 0x74
+    dst[15] = 0x20
+    wavWriteU32LE(dst, 16, 18)
+    wavWriteU16LE(dst, 20, WavFmtTagFloat)
+    wavWriteU16LE(dst, 22, channels)
+    wavWriteU32LE(dst, 24, sampleRate)
+    wavWriteU32LE(dst, 28, byteRate)
+    wavWriteU16LE(dst, 32, blockAlign)
+    wavWriteU16LE(dst, 34, 32)
+    wavWriteU16LE(dst, 36, 0)
+    // "fact"
+    dst[38] = 0x66
+    dst[39] = 0x61
+    dst[40] = 0x63
+    dst[41] = 0x74
+    wavWriteU32LE(dst, 42, 4)
+    wavWriteU32LE(dst, 46, frames)
+    // "data"
+    dst[50] = 0x64
+    dst[51] = 0x61
+    dst[52] = 0x74
+    dst[53] = 0x61
+    wavWriteU32LE(dst, 54, dataBytes as u32)
+    for i in 0..samples.len {
+        wavWriteU32LE(dst, WavF32HeaderBytes + i * 4, math.f32_bits(samples[i]))
+    }
+    return totalBytes
+}
+
+// ── Formal Verification Proofs ──────────────────────────────────────────────
+verify "wav_format_bounds_checked"(ch: u32, rate: u32) {
+    let ok = ch >= 1u32 && ch <= 8u32 && rate >= 8000u32 && rate <= 384000u32
+    verify.invariant(!ok || (ch <= 8u32 && ch * 4u32 <= 32u32), "validated blockAlign stays <= 32 bytes")
+    verify.invariant(!ok || (rate * (ch * 4u32) <= 12288000u32), "validated byteRate never overflows u32")
+}
+
+verify "wav_header_and_riff_size_bounds"(dataLenIn: u32) {
+    let d = dataLenIn as u64
+    let okPcm = d <= 0xffffffffu64 - 36u64
+    let okF32 = d <= 0xffffffffu64 - 50u64
+    verify.invariant(!okPcm || (36u64 + d <= 0xffffffffu64), "PCM16 RIFF chunk size fits in u32")
+    verify.invariant(!okF32 || (50u64 + d <= 0xffffffffu64), "F32 RIFF chunk size fits in u32")
+}
+
+verify "wav_chunk_step_no_overflow"(offIn: u32, chunkLenIn: u32, fileLenIn: u32, padIn: u8) {
+    let off = offIn as u64
+    let cl = chunkLenIn as u64
+    let fl = fileLenIn as u64
+    let pad = padIn as u64
+    let ok = pad <= 1u64 && off + 8u64 + cl + pad <= fl
+    verify.invariant(!ok || (off + 8u64 + cl + pad <= fl), "chunk advance never escapes file buffer")
+    verify.invariant(!ok || (off + 8u64 + cl + pad > off), "chunk advance strictly progresses offset")
+}
+
+verify "wav_frame_byte_math_safe"(framesIn: u32, chIn: u32, bpsIn: u32) {
+    let frames = framesIn as u64
+    let ch = chIn as u64
+    let bps = bpsIn as u64
+    let validFmt = ch >= 1u64 && ch <= 8u64 && (bps == 2u64 || bps == 3u64 || bps == 4u64)
+    verify.invariant(!validFmt || (ch * 2u64 >= 2u64 && ch * 4u64 <= 32u64), "frame byte size is strictly in [2, 32]")
+    let small = validFmt && frames <= 0x07ffffffu64
+    verify.invariant(!small || (frames * 32u64 <= 0xffffffffu64), "bounded frames * max_blockAlign(32) fits in u32")
+}

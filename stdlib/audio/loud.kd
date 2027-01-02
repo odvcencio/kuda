@@ -1,0 +1,846 @@
+// std.audio — Zero-allocation ITU-R BS.1770-4 / EBU R128 loudness metering,
+// rate-aware oversampled true-peak detection (4x < 88.2 kHz, 2x < 176.4 kHz,
+// 1x >= 176.4 kHz), and verified look-ahead brickwall normalization.
+// Ported from alecharmon/smear (MIT).
+pkg std.audio
+
+import std.math as sm
+
+const (
+    LoudPi: f64 = 3.14159265358979323846
+    LoudTau: f64 = 6.28318530717958647692
+    LoudSilenceLufs: f64 = -70.0
+    LoudTiny: f64 = 1.0e-30
+    LoudPeakTaps: usize = 32
+    LoudPeakBefore: usize = 15
+    LoudPeakAfter: usize = 16
+    LoudLraBins: usize = 1500
+    LoudLraMinDb: f64 = -70.0
+    LoudLraStepDb: f64 = 0.1
+    LoudMaxLimitLook: usize = 1920
+    LoudMaxLimitHold: usize = 3840
+    LoudDequeCap: usize = 8192
+)
+
+struct KWeight {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    c1: f64,
+    c2: f64,
+}
+
+struct TruePeakFilter {
+    taps: [96]f32,
+    points: usize,
+    reach: f32,
+}
+
+struct LoudnessReport {
+    hasIntegrated: bool,
+    integratedLufs: f64,
+    hasRange: bool,
+    rangeLu: f64,
+    hasMomentary: bool,
+    momentaryLufs: f64,
+    hasShortTerm: bool,
+    shortTermLufs: f64,
+    hasTruePeak: bool,
+    truePeakDbtp: f64,
+    truePeakLinear: f64,
+}
+
+func loudMeanSquareToLufs(e: f64) -> f64 {
+    return -0.691 + 10.0 * sm.Log10F64(e)
+}
+
+func loudLufsToEnergy(l: f64) -> f64 {
+    return sm.PowF64(10.0, (l + 0.691) / 10.0)
+}
+
+func loudLinearToDb(x: f64) -> f64 {
+    return 20.0 * sm.Log10F64(x)
+}
+
+func loudDbToLinear(db: f64) -> f64 {
+    return sm.PowF64(10.0, db / 20.0)
+}
+
+func loudEnsureFinite(samples: []f32) -> void ! AudioErr {
+    for i in 0..samples.len {
+        guard sm.IsFiniteF32(samples[i]) else {
+            fail AudioErr.InvalidParam
+        }
+    }
+}
+
+func loudAcosClamped(x: f64) -> f64 {
+    var v = x
+    if v > 1.0 {
+        v = 1.0
+    }
+    if v < -1.0 {
+        v = -1.0
+    }
+    let y = sm.SqrtF64(math.max(0.0, 1.0 - v * v))
+    return sm.Atan2F64(y, v)
+}
+
+// Bilinear transform polynomial turn: [p0+p1+p2, 2*(p0-p2), p0-p1+p2].
+func loudTurn(p0: f64, p1: f64, p2: f64) -> (f64, f64, f64) {
+    return (p0 + p1 + p2, 2.0 * (p0 - p2), p0 - p1 + p2)
+}
+
+func loudPolySquared(p0: f64, p1: f64, p2: f64, w: f64) -> f64 {
+    let c = sm.CosF64(w)
+    return p0 * p0 + p1 * p1 + p2 * p2 + 2.0 * p1 * (p0 + p2) * c + 2.0 * p0 * p2 * (2.0 * c * c - 1.0)
+}
+
+func loudPolyPower(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64, w: f64) -> f64 {
+    return loudPolySquared(b0, b1, b2, w) / loudPolySquared(a0, a1, a2, w)
+}
+
+// High-pass bilinear frequency-warped adaptation from 48 kHz to arbitrary rate.
+func loudHpfAtRate(rate: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let b0 = 1.0
+    let b1 = -2.0
+    let b2 = 1.0
+    let a0 = 1.0
+    let a1 = -1.99004745483398
+    let a2 = 0.99007225036621
+    if rate == 48000.0 {
+        return (b0, b1, b2, a0, a1, a2)
+    }
+    let (n0, n1, n2) = loudTurn(b0, b1, b2)
+    let (d0, d1, d2) = loudTurn(a0, a1, a2)
+    let was = sm.SqrtF64(d0 / d2)
+    let now = sm.TanF64(sm.AtanF64(was) * 48000.0 / rate)
+    let q = was / now
+    let (nb0, nb1, nb2) = loudTurn(n0, n1 * q, n2 * q * q)
+    let (na0, na1, na2) = loudTurn(d0, d1 * q, d2 * q * q)
+    let g = 1.0 / na0
+    return (nb0 * g, nb1 * g, nb2 * g, 1.0, na1 * g, na2 * g)
+}
+
+// Vicanek matched second-order shelf adaptation from 48 kHz to arbitrary rate.
+func loudShelfAtRate(rate: f64) -> (f64, f64, f64, f64, f64) {
+    let b0 = 1.53512485958697
+    let b1 = -2.69169618940638
+    let b2 = 1.19839281085285
+    let a0 = 1.0
+    let a1 = -1.69065929318241
+    let a2 = 0.73248077421585
+    if rate == 48000.0 {
+        return (b0, b1, b2, a1, a2)
+    }
+    let stretch = 48000.0 / rate
+    let r = sm.SqrtF64(a2)
+    let turnBy = loudAcosClamped(-a1 / (2.0 * r)) * stretch
+    let s = sm.PowF64(r, stretch)
+    let d0 = 1.0
+    let d1 = -2.0 * s * sm.CosF64(turnBy)
+    let d2 = s * s
+    let zero = loudPolyPower(b0, b1, b2, a0, a1, a2, 0.0) * loudPolySquared(d0, d1, d2, 0.0)
+    let top = math.min(rate, 48000.0) * 0.45
+    var m0 = 0.0
+    var m1 = 0.0
+    var m2 = 0.0
+    var m3 = 0.0
+    var m4 = 0.0
+    var m5 = 0.0
+    for k in 0..2 {
+        let hz = if k == 0 {
+            math.min(2000.0, top * 0.5)
+        } else {
+            top
+        }
+        let w = LoudTau * hz / rate
+        let ch = sm.CosF64(w * 0.5)
+        let low = ch * ch
+        let c0 = 1.0 - low
+        let c1 = 4.0 * low * (1.0 - low)
+        let c2 = loudPolyPower(b0, b1, b2, a0, a1, a2, LoudTau * hz / 48000.0) * loudPolySquared(d0, d1, d2, w) - zero * low
+        if k == 0 {
+            m0 = c0
+            m1 = c1
+            m2 = c2
+        } else {
+            m3 = c0
+            m4 = c1
+            m5 = c2
+        }
+    }
+    let det = m0 * m4 - m1 * m3
+    let one = (m2 * m4 - m1 * m5) / det
+    let two = (m0 * m5 - m2 * m3) / det
+    let sqZero = sm.SqrtF64(math.max(0.0, zero))
+    let sqOne = sm.SqrtF64(math.max(0.0, one))
+    let sum = (sqZero + sqOne) * 0.5
+    let first = (sum + sm.SqrtF64(math.max(0.0, sum * sum + two))) * 0.5
+    let second = (sqZero - sqOne) * 0.5
+    let third = -two / (4.0 * first)
+    return (first, second, third, d1, d2)
+}
+
+// MakeKWeight computes ITU-R BS.1770-4 K-weighting biquad coefficients for
+// sampleRate in [8000, 384000] Hz.
+func MakeKWeight(sampleRate: u32) -> KWeight ! AudioErr {
+    guard sampleRate >= WavMinSampleRate && sampleRate <= WavMaxSampleRate else {
+        fail AudioErr.InvalidSampleRate
+    }
+    let r = sampleRate as f64
+    let (sb0, sb1, sb2, sa1, sa2) = loudShelfAtRate(r)
+    let (hb0, _hb1, _hb2, _ha0, ha1, ha2) = loudHpfAtRate(r)
+    // Fold high-pass numerator scale hb0 into the shelf filter so HPF stays (1, -2, 1).
+    return KWeight.{ b0: sb0 * hb0, b1: sb1 * hb0, b2: sb2 * hb0, a1: sa1, a2: sa2, c1: ha1, c2: ha2 }
+}
+
+func loudChannelWeights(channels: u16, maskIn: u32, mut weights: []mut f64) {
+    let mask = if maskIn != 0 {
+        maskIn
+    } else {
+        wavDefaultChannelMask(channels)
+    }
+    let surroundMask = if (mask & (ChSL | ChSR)) != 0 {
+        ChSL | ChSR
+    } else {
+        ChBL | ChBR
+    }
+    var count: usize
+    for bit in 0..32 {
+        let flag = 1u32 << (bit as u32)
+        if (mask & flag) == 0 || count >= (channels as usize) {
+            continue
+        }
+        if flag == ChLFE {
+            weights[count] = 0.0
+        } else if (flag & surroundMask) != 0 {
+            weights[count] = 1.41
+        } else {
+            weights[count] = 1.0
+        }
+        count += 1
+    }
+    while count < (channels as usize) {
+        weights[count] = 1.0
+        count += 1
+    }
+}
+
+func loudBesselI0(x: f64) -> f64 {
+    var sum = 1.0
+    var term = 1.0
+    for k in 1..60 {
+        let h = x / (2.0 * (k as f64))
+        term = term * h * h
+        sum += term
+    }
+    return sum
+}
+
+func loudMakeTruePeakFilter(sampleRate: u32) -> TruePeakFilter {
+    let points: usize = if sampleRate < 88200 {
+        3
+    } else if sampleRate < 176400 {
+        1
+    } else {
+        0
+    }
+    var zeroTaps: [96]f32
+    var tf = TruePeakFilter.{ taps: zeroTaps, points: points, reach: 1.0f32 }
+    let beta = 8.0
+    let i0Beta = loudBesselI0(beta)
+    for p in 0..points {
+        let t = ((p + 1) as f64) / ((points + 1) as f64)
+        var h: [32]f64
+        var sum = 0.0
+        for j in 0..LoudPeakTaps {
+            let u = (j as f64) - (LoudPeakBefore as f64) - t
+            let v = u / 16.0
+            let a = LoudPi * u
+            let w = if math.abs(v) < 1.0 {
+                loudBesselI0(beta * sm.SqrtF64(1.0 - v * v)) / i0Beta
+            } else {
+                0.0
+            }
+            let c = (sm.SinF64(a) / a) * w
+            h[j] = c
+            sum += c
+        }
+        var most = 0.0
+        for j in 0..LoudPeakTaps {
+            let c = (h[j] / sum) as f32
+            tf.taps[p * LoudPeakTaps + j] = c
+            most += math.abs(c as f64)
+        }
+        let r = (most * 1.0001) as f32
+        if r > tf.reach {
+            tf.reach = r
+        }
+    }
+    return tf
+}
+
+func loudSampleOrZero(samples: []f32, ch: usize, frameCount: usize, channel: usize, idx: i64) -> f32 {
+    if idx < 0 || idx >= (frameCount as i64) {
+        return 0.0f32
+    }
+    return samples[(idx as usize) * ch + channel]
+}
+
+// Compute the maximum oversampled true-peak amplitude between frame `frameIdx`
+// and `frameIdx + 1` across all channels.
+func loudFrameTruePeak(tf: &TruePeakFilter, samples: []f32, ch: usize, frameCount: usize, frameIdx: usize) -> f32 {
+    var best: f32
+    let baseI = (frameIdx as i64) - (LoudPeakBefore as i64)
+    for c in 0..ch {
+        let s0 = math.abs(samples[frameIdx * ch + c])
+        if s0 > best {
+            best = s0
+        }
+        if tf.points == 3 {
+            var u0 = 0.0f32
+            var u1 = 0.0f32
+            var u2 = 0.0f32
+            for j in 0..LoudPeakTaps {
+                let s = loudSampleOrZero(samples, ch, frameCount, c, baseI + (j as i64))
+                u0 += s * tf.taps[j]
+                u1 += s * tf.taps[32 + j]
+                u2 += s * tf.taps[64 + j]
+            }
+            let a0 = math.abs(u0)
+            let a1 = math.abs(u1)
+            let a2 = math.abs(u2)
+            if a0 > best {
+                best = a0
+            }
+            if a1 > best {
+                best = a1
+            }
+            if a2 > best {
+                best = a2
+            }
+        } else if tf.points == 1 {
+            var u0 = 0.0f32
+            for j in 0..LoudPeakTaps {
+                let s = loudSampleOrZero(samples, ch, frameCount, c, baseI + (j as i64))
+                u0 += s * tf.taps[j]
+            }
+            let a0 = math.abs(u0)
+            if a0 > best {
+                best = a0
+            }
+        }
+    }
+    return best
+}
+
+func loudMeasurePeakLinear(samples: []f32, ch: usize, frameCount: usize, sampleRate: u32) -> f64 {
+    if frameCount == 0 {
+        return 0.0
+    }
+    let tf = loudMakeTruePeakFilter(sampleRate)
+    var best: f32
+    var frameIdx: usize
+    while frameIdx < frameCount {
+        let end = math.min(frameCount, frameIdx + 64)
+        let lo = if frameIdx > LoudPeakBefore {
+            frameIdx - LoudPeakBefore
+        } else {
+            0
+        }
+        let hi = math.min(frameCount, end + LoudPeakAfter)
+        var localMax: f32
+        let sStart = lo * ch
+        let sEnd = hi * ch
+        for i in sStart..sEnd {
+            let a = math.abs(samples[i])
+            if a > localMax {
+                localMax = a
+            }
+        }
+        if localMax * tf.reach > best {
+            for f in frameIdx..end {
+                let p = loudFrameTruePeak(&tf, samples, ch, frameCount, f)
+                if p > best {
+                    best = p
+                }
+            }
+        }
+        frameIdx = end
+    }
+    return best as f64
+}
+
+// MeasureTruePeak returns the ITU-R BS.1770-4 oversampled true peak in dBTP
+// (4x < 88.2 kHz, 2x < 176.4 kHz, 1x >= 176.4 kHz). Fails with AudioErr.Silence
+// when the signal peak is zero and AudioErr.InvalidParam on nonfinite samples.
+func MeasureTruePeak(samples: []f32, channels: u16, sampleRate: u32) -> f64 ! AudioErr {
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    let ch = channels as usize
+    guard (samples.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    let frameCount = samples.len / ch
+    guard frameCount > 0 else {
+        fail AudioErr.TooShort
+    }
+    loudEnsureFinite(samples)?
+    let peak = loudMeasurePeakLinear(samples, ch, frameCount, sampleRate)
+    guard peak > 0.0 && sm.IsFiniteF64(peak) else {
+        fail AudioErr.Silence
+    }
+    return loudLinearToDb(peak)
+}
+
+func loudStepBiquad(kw: &KWeight, x: f64, mut z: []mut f64, off: usize) -> f64 {
+    guard off <= z.len && z.len - off >= 4 else {
+        return 0.0
+    }
+    let p0 = z[off]
+    let p1 = z[off + 1]
+    let p2 = z[off + 2]
+    let p3 = z[off + 3]
+    let u = kw.b0 * x + p0
+    z[off] = kw.b1 * x + p1 - kw.a1 * u
+    z[off + 1] = kw.b2 * x - kw.a2 * u
+    let v = u + p2
+    z[off + 2] = -2.0 * u + p3 - kw.c1 * v
+    z[off + 3] = u - kw.c2 * v
+    return v
+}
+
+// MeasureLoudnessWithMask computes ITU-R BS.1770-4 / EBU R128 loudness metrics
+// using explicit WAVE_FORMAT_EXTENSIBLE speaker bitmask (0 selects default).
+// Uses exact cumulative 10 ms / 100 ms boundaries (no drift at 11025 Hz etc.)
+// and evaluates momentary/short-term maxima across all complete 10 ms ticks.
+func MeasureLoudnessWithMask(samples: []f32, channels: u16, channelMask: u32, sampleRate: u32) -> LoudnessReport ! AudioErr {
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    wavValidateChannelMask(channelMask, channels)?
+    let ch = channels as usize
+    guard (samples.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    loudEnsureFinite(samples)?
+    let frameCount = samples.len / ch
+    var report = LoudnessReport.{ hasIntegrated: false, integratedLufs: 0.0, hasRange: false, rangeLu: 0.0, hasMomentary: false, momentaryLufs: 0.0, hasShortTerm: false, shortTermLufs: 0.0, hasTruePeak: false, truePeakDbtp: 0.0, truePeakLinear: 0.0 }
+    if frameCount == 0 {
+        return report
+    }
+    let kw = MakeKWeight(sampleRate)?
+    var weights: [8]f64
+    loudChannelWeights(channels, channelMask, weights[..])
+    let sr = sampleRate as u64
+    let framesU = frameCount as u64
+    let numHops = ((framesU * 10) / sr) as usize
+    let numTicks = ((framesU * 100) / sr) as usize
+    let silentEnergy = loudLufsToEnergy(LoudSilenceLufs)
+    // Pass 1: momentary (40 ticks) & short-term (300 ticks) over ALL complete ticks,
+    // plus integrated (4 hops) and LRA (30 hops) absolute gates over exact 100 ms hops.
+    var z: [32]f64
+    var hopRing4: [4]f64
+    var hopRing30: [30]f64
+    var tickRing40: [40]f64
+    var tickRing300: [300]f64
+    var tickSum40 = 0.0
+    var tickSum300 = 0.0
+    var maxMom = 0.0
+    var maxShort = 0.0
+    var hopSum4 = 0.0
+    var hopSum30 = 0.0
+    var absSum = 0.0
+    var absCount: usize
+    var lraAbsSum = 0.0
+    var lraAbsCount: usize
+    var nextHop: usize
+    var hopStartFrame: usize
+    var hopEndFrame = if numHops > 0 {
+        (sr / 10) as usize
+    } else {
+        frameCount + 1
+    }
+    var hopWeightedSum = 0.0
+    for t in 0..numTicks {
+        let tStart = (((t as u64) * sr) / 100) as usize
+        let tEnd = ((((t + 1) as u64) * sr) / 100) as usize
+        let tLen = tEnd - tStart
+        var tickSumSq = 0.0
+        for f in tStart..tEnd {
+            let frameBase = f * ch
+            var frameWeighted = 0.0
+            for c in 0..ch {
+                if weights[c] == 0.0 {
+                    continue
+                }
+                let x = (samples[frameBase + c] as f64) + LoudTiny
+                let y = loudStepBiquad(&kw, x, z[..], c * 4)
+                frameWeighted += (y * y) * weights[c]
+            }
+            tickSumSq += frameWeighted
+            hopWeightedSum += frameWeighted
+            if f + 1 == hopEndFrame && nextHop < numHops {
+                let hopLen = (hopEndFrame - hopStartFrame) as f64
+                let hopEnergy = hopWeightedSum / hopLen
+                hopWeightedSum = 0.0
+                if nextHop >= 4 {
+                    hopSum4 -= hopRing4[nextHop % 4]
+                }
+                hopRing4[nextHop % 4] = hopEnergy
+                hopSum4 += hopEnergy
+                if nextHop + 1 >= 4 {
+                    let zBlock = hopSum4 * 0.25
+                    if zBlock > silentEnergy {
+                        absSum += zBlock
+                        absCount += 1
+                    }
+                }
+                if nextHop >= 30 {
+                    hopSum30 -= hopRing30[nextHop % 30]
+                }
+                hopRing30[nextHop % 30] = hopEnergy
+                hopSum30 += hopEnergy
+                if nextHop + 1 >= 30 {
+                    let lraBlock = hopSum30 / 30.0
+                    if lraBlock > silentEnergy {
+                        lraAbsSum += lraBlock
+                        lraAbsCount += 1
+                    }
+                }
+                nextHop += 1
+                hopStartFrame = hopEndFrame
+                if nextHop < numHops {
+                    hopEndFrame = ((((nextHop + 1) as u64) * sr) / 10) as usize
+                } else {
+                    hopEndFrame = frameCount + 1
+                }
+            }
+        }
+        let tickEnergy = if tLen > 0 {
+            tickSumSq / (tLen as f64)
+        } else {
+            0.0
+        }
+        if t >= 40 {
+            tickSum40 -= tickRing40[t % 40]
+        }
+        tickRing40[t % 40] = tickEnergy
+        tickSum40 += tickEnergy
+        if t + 1 >= 40 {
+            let m = tickSum40 / 40.0
+            if m > maxMom {
+                maxMom = m
+            }
+        }
+        if t >= 300 {
+            tickSum300 -= tickRing300[t % 300]
+        }
+        tickRing300[t % 300] = tickEnergy
+        tickSum300 += tickEnergy
+        if t + 1 >= 300 {
+            let st = tickSum300 / 300.0
+            if st > maxShort {
+                maxShort = st
+            }
+        }
+    }
+    if maxMom > 1.0e-20 {
+        report.hasMomentary = true
+        report.momentaryLufs = loudMeanSquareToLufs(maxMom)
+    }
+    if maxShort > 1.0e-20 {
+        report.hasShortTerm = true
+        report.shortTermLufs = loudMeanSquareToLufs(maxShort)
+    }
+    // Pass 2: relative gating for integrated LUFS and LRA histogram.
+    if absCount > 0 || lraAbsCount > 0 {
+        let relGate = if absCount > 0 {
+            math.max(silentEnergy, (absSum / (absCount as f64)) * 0.1)
+        } else {
+            silentEnergy
+        }
+        let lraGate = if lraAbsCount > 0 {
+            math.max(silentEnergy, (lraAbsSum / (lraAbsCount as f64)) * 0.01)
+        } else {
+            silentEnergy
+        }
+        var z2: [32]f64
+        var ring4: [4]f64
+        var ring30: [30]f64
+        var s4 = 0.0
+        var s30 = 0.0
+        var relSum = 0.0
+        var relCount: usize
+        var lraHist: [LoudLraBins]u32
+        var lraTotal: usize
+        for h in 0..numHops {
+            let hStart = (((h as u64) * sr) / 10) as usize
+            let hEnd = ((((h + 1) as u64) * sr) / 10) as usize
+            let hLen = (hEnd - hStart) as f64
+            var hSumSq = 0.0
+            for f in hStart..hEnd {
+                let frameBase = f * ch
+                for c in 0..ch {
+                    if weights[c] == 0.0 {
+                        continue
+                    }
+                    let x = (samples[frameBase + c] as f64) + LoudTiny
+                    let y = loudStepBiquad(&kw, x, z2[..], c * 4)
+                    hSumSq += (y * y) * weights[c]
+                }
+            }
+            let hopEnergy = hSumSq / hLen
+            if h >= 4 {
+                s4 -= ring4[h % 4]
+            }
+            ring4[h % 4] = hopEnergy
+            s4 += hopEnergy
+            if h + 1 >= 4 && absCount > 0 {
+                let zBlock = s4 * 0.25
+                if zBlock > relGate {
+                    relSum += zBlock
+                    relCount += 1
+                }
+            }
+            if h >= 30 {
+                s30 -= ring30[h % 30]
+            }
+            ring30[h % 30] = hopEnergy
+            s30 += hopEnergy
+            if h + 1 >= 30 && lraAbsCount > 0 {
+                let lraBlock = s30 / 30.0
+                if lraBlock > lraGate {
+                    let ldb = loudMeanSquareToLufs(lraBlock)
+                    var bin = sm.RoundF64((ldb - LoudLraMinDb) / LoudLraStepDb) as i64
+                    if bin < 0 {
+                        bin = 0
+                    }
+                    if bin >= (LoudLraBins as i64) {
+                        bin = (LoudLraBins as i64) - 1
+                    }
+                    lraHist[bin as usize] += 1
+                    lraTotal += 1
+                }
+            }
+        }
+        if relCount > 0 {
+            report.hasIntegrated = true
+            report.integratedLufs = loudMeanSquareToLufs(relSum / (relCount as f64))
+        }
+        if lraTotal > 0 {
+            let lowRank = sm.RoundF64(((lraTotal - 1) as f64) * 0.10) as usize
+            let highRank = sm.RoundF64(((lraTotal - 1) as f64) * 0.95) as usize
+            var acc: usize
+            var lowBin: usize
+            var highBin: usize
+            var gotLow = false
+            var gotHigh = false
+            for b in 0..LoudLraBins {
+                acc += lraHist[b] as usize
+                if !gotLow && acc > lowRank {
+                    lowBin = b
+                    gotLow = true
+                }
+                if !gotHigh && acc > highRank {
+                    highBin = b
+                    gotHigh = true
+                }
+            }
+            report.hasRange = true
+            report.rangeLu = ((highBin as f64) - (lowBin as f64)) * LoudLraStepDb
+        }
+    }
+    let peakLin = loudMeasurePeakLinear(samples, ch, frameCount, sampleRate)
+    if peakLin > 0.0 && sm.IsFiniteF64(peakLin) {
+        report.hasTruePeak = true
+        report.truePeakLinear = peakLin
+        report.truePeakDbtp = loudLinearToDb(peakLin)
+    }
+    return report
+}
+
+// MeasureLoudness computes ITU-R BS.1770-4 / EBU R128 loudness metrics using
+// the default loudspeaker layout for `channels`.
+func MeasureLoudness(samples: []f32, channels: u16, sampleRate: u32) -> LoudnessReport ! AudioErr {
+    return MeasureLoudnessWithMask(samples, channels, 0, sampleRate)
+}
+
+// O(1)-amortized monotonic minimum deque look-ahead brickwall limiter followed
+// by a verified post-limit true-peak enforcement pass.
+func loudApplyGainAndLimit(src: []f32, ch: usize, frameCount: usize, sampleRate: u32, gain: f64, ceiling: f64, mut dst: []mut f32) {
+    let tf = loudMakeTruePeakFilter(sampleRate)
+    let gainF = gain as f32
+    let ceilF = ceiling as f32
+    let rawFloor = (ceiling / gain) as f32
+    let rawFloorSafe = rawFloor * 0.998f32
+    let peakLin = loudMeasurePeakLinear(src, ch, frameCount, sampleRate)
+    let totalSamples = frameCount * ch
+    if peakLin * gain <= ceiling {
+        for i in 0..totalSamples {
+            dst[i] = src[i] * gainF
+        }
+        // Guard against f32 rounding nudging a peak just above ceiling.
+        for _pass in 0..4 {
+            let outPeak = loudMeasurePeakLinear(dst[0..totalSamples], ch, frameCount, sampleRate)
+            if outPeak <= ceiling || outPeak <= 0.0 || !sm.IsFiniteF64(outPeak) {
+                break
+            }
+            let trim = ((ceiling / outPeak) * 0.999) as f32
+            for i in 0..totalSamples {
+                dst[i] *= trim
+            }
+        }
+        return
+    }
+    var look = (sampleRate / 200) as usize
+    if look < 1 {
+        look = 1
+    }
+    if look > LoudMaxLimitLook {
+        look = LoudMaxLimitLook
+    }
+    var hold = (sampleRate / 100) as usize
+    if hold < 1 {
+        hold = 1
+    }
+    if hold > LoudMaxLimitHold {
+        hold = LoudMaxLimitHold
+    }
+    let releaseCoeff = sm.ExpF64(-1000.0 / (100.0 * (sampleRate as f64)))
+    var smoothLen = look / 2
+    if smoothLen < 1 {
+        smoothLen = 1
+    }
+    // Sliding monotonic minimum deque over required gain g[f] in [i - hold, i + look].
+    var dqIdx: [LoudDequeCap]usize
+    var dqVal: [LoudDequeCap]f64
+    var dqHead: usize
+    var dqTail: usize
+    var nextPush: usize
+    // Short boxcar smoothing ring to prevent discontinuous gain steps.
+    var smRing: [LoudMaxLimitLook]f64
+    var smSum = 0.0
+    var smPos: usize
+    var smInit = false
+    var env = 1.0
+    for i in 0..frameCount {
+        let winEnd = math.min(frameCount, i + look + 1)
+        while nextPush < winEnd {
+            let p = loudFrameTruePeak(&tf, src, ch, frameCount, nextPush)
+            var g = 1.0
+            if p > rawFloorSafe {
+                g = (rawFloorSafe / p) as f64
+            }
+            while dqTail != dqHead {
+                let backPos = (dqTail + LoudDequeCap - 1) % LoudDequeCap
+                if dqVal[backPos] >= g {
+                    dqTail = backPos
+                } else {
+                    break
+                }
+            }
+            dqIdx[dqTail] = nextPush
+            dqVal[dqTail] = g
+            dqTail = (dqTail + 1) % LoudDequeCap
+            nextPush += 1
+        }
+        let minIdx = if i > hold {
+            i - hold
+        } else {
+            0
+        }
+        while dqHead != dqTail && dqIdx[dqHead] < minIdx {
+            dqHead = (dqHead + 1) % LoudDequeCap
+        }
+        let target = if dqHead != dqTail {
+            dqVal[dqHead]
+        } else {
+            1.0
+        }
+        if !smInit {
+            env = target
+            for k in 0..smoothLen {
+                smRing[k] = env
+            }
+            smSum = env * (smoothLen as f64)
+            smInit = true
+        } else if target <= env {
+            env = target
+        } else {
+            env = target + releaseCoeff * (env - target)
+        }
+        smSum = smSum + env - smRing[smPos]
+        smRing[smPos] = env
+        smPos += 1
+        if smPos == smoothLen {
+            smPos = 0
+        }
+        let smoothEnv = smSum / (smoothLen as f64)
+        let effGain = (gain * smoothEnv) as f32
+        let base = i * ch
+        for c in 0..ch {
+            var s = src[base + c] * effGain
+            if s > ceilF {
+                s = ceilF
+            }
+            if s < -ceilF {
+                s = -ceilF
+            }
+            dst[base + c] = s
+        }
+    }
+    // Verified post-limit enforcement: gain transitions or sample clamps can
+    // create new intersample peaks; uniformly trim down if any output peak > ceiling.
+    for _pass in 0..4 {
+        let outPeak = loudMeasurePeakLinear(dst[0..totalSamples], ch, frameCount, sampleRate)
+        if outPeak <= ceiling || outPeak <= 0.0 || !sm.IsFiniteF64(outPeak) {
+            break
+        }
+        let trim = ((ceiling / outPeak) * 0.999) as f32
+        for i in 0..totalSamples {
+            dst[i] *= trim
+        }
+    }
+}
+
+// NormalizeLoudness scales and true-peak limits src into dst so that integrated
+// loudness approaches targetLufs (LUFS) and oversampled true peak stays <= maxTruePeakDbtp.
+// Fails closed on nonfinite samples, silence, short clips, or out-of-range targets.
+func NormalizeLoudness(src: []f32, channels: u16, sampleRate: u32, targetLufs: f64, maxTruePeakDbtp: f64, mut dst: []mut f32) -> LoudnessReport ! AudioErr {
+    wavValidateChannelsAndRate(channels, sampleRate)?
+    guard sm.IsFiniteF64(targetLufs) && targetLufs >= -70.0 && targetLufs <= 0.0 else {
+        fail AudioErr.LevelOutOfRange
+    }
+    guard sm.IsFiniteF64(maxTruePeakDbtp) && maxTruePeakDbtp >= -60.0 && maxTruePeakDbtp <= 0.0 else {
+        fail AudioErr.LevelOutOfRange
+    }
+    let ch = channels as usize
+    guard (src.len % ch) == 0 else {
+        fail AudioErr.InvalidParam
+    }
+    guard dst.len >= src.len else {
+        fail AudioErr.BufferTooSmall
+    }
+    let frameCount = src.len / ch
+    let numHops = ((frameCount as u64) * 10) / (sampleRate as u64)
+    guard numHops >= 4 else {
+        fail AudioErr.TooShort
+    }
+    let inReport = MeasureLoudness(src, channels, sampleRate)?
+    guard inReport.hasIntegrated else {
+        fail AudioErr.Silence
+    }
+    let ceiling = loudDbToLinear(maxTruePeakDbtp)
+    var gain = loudDbToLinear(targetLufs - inReport.integratedLufs)
+    loudApplyGainAndLimit(src, ch, frameCount, sampleRate, gain, ceiling, dst)
+    var outReport = MeasureLoudness(dst[0..src.len], channels, sampleRate)?
+    // One optional makeup iteration if the limiter attenuated integrated loudness.
+    if outReport.hasIntegrated && targetLufs - outReport.integratedLufs > 0.15 {
+        let deltaDb = math.min(12.0, targetLufs - outReport.integratedLufs)
+        gain *= loudDbToLinear(deltaDb)
+        loudApplyGainAndLimit(src, ch, frameCount, sampleRate, gain, ceiling, dst)
+        outReport = MeasureLoudness(dst[0..src.len], channels, sampleRate)?
+    }
+    return outReport
+}

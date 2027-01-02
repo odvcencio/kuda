@@ -1,0 +1,504 @@
+#!/usr/bin/env -S kuda run
+
+// End-to-end suite for embedded std.audio.
+// Verifies exhaustive AudioErr matching, zero-alloc WAV/resample/remix/loudness/
+// Ogg+Opus functionality via the compiled standalone compiler, and (when host
+// /usr/bin/ffmpeg and /usr/bin/ffprobe are present) runs differential oracle
+// checks against ffmpeg -af ebur128=peak=true and ffprobe container probing.
+var pool: [262144]u8
+
+var used: usize
+
+var output: [65536]u8
+
+var outputSize: usize
+
+var compiler: str
+
+var folder: str
+
+func cat(a: str, b: str) -> str {
+    let start = used
+    assert(a.len + b.len <= pool.len - used)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    used = start + a.len + b.len
+    return pool[start..used].as_str()
+}
+
+func path(name: str) -> str {
+    return cat(folder, cat("/", name))
+}
+
+func run(bin: str, args: []str) -> i32 uses /proc:exec {
+    outputSize = 0
+    let r = proc.run(bin, args, b"", output, &mut outputSize, 120000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func text() -> str {
+    return output[0..outputSize].as_str()
+}
+
+func save(file: str, data: str) -> bool uses /fs:rw {
+    let res = fs.write_file(file, data.bytes())
+    return res.err == 0 && res.val == data.len
+}
+
+func findFrom(s: str, part: str, start: usize) -> usize {
+    var i = start
+    while i + part.len <= s.len {
+        if s[i..i + part.len] == part {
+            return i
+        }
+        i += 1
+    }
+    return s.len
+}
+
+func contains(s: str, part: str) -> bool {
+    return findFrom(s, part, 0) < s.len
+}
+
+func fileExists(p: str) -> bool uses /proc:exec {
+    let args: [2]str = ["-x", p]
+    return run("/usr/bin/test", args) == 0
+}
+
+func buildAndRun(name: str, source: str, extraArg: str) -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let src = path("audio_prog.kd")
+    let out = path("audio_prog")
+    if !save(src, source) {
+        eprintln("FAIL saving {}", src)
+        return false
+    }
+    fs.unlink(out)
+    let checkArgs: [5]str = ["-i", "PATH=", compiler, "check", src]
+    if run("/usr/bin/env", checkArgs) != 0 {
+        eprintln("FAIL checking {}\n{}", name, text())
+        return false
+    }
+    let buildArgs: [7]str = ["-i", "PATH=", compiler, "build", "-o", out, src]
+    if run("/usr/bin/env", buildArgs) != 0 {
+        eprintln("FAIL building {}\n{}", name, text())
+        return false
+    }
+    if extraArg.len > 0 {
+        let runArgs: [1]str = [extraArg]
+        let rc = run(out, runArgs)
+        if rc != 0 {
+            eprintln("FAIL running {} (rc={}):\n{}", name, rc, text())
+            return false
+        }
+    } else {
+        let empty: [0]str = []
+        let rc = run(out, empty[..])
+        if rc != 0 {
+            eprintln("FAIL running {} (rc={}):\n{}", name, rc, text())
+            return false
+        }
+    }
+    return true
+}
+
+func audioProgram() -> str {
+    return """
+        pkg app
+
+        import std.audio
+        import std.math as sm
+
+        var bufSine: [192000]f32
+        var bufMulti: [192000]f32
+        var bufNorm: [192000]f32
+        var bufLimited: [192000]f32
+        var buf44: [88200]f32
+        var buf48: [96000]f32
+        var pcm16: [192000]i16
+        var wavBytes: [800000]u8
+        var oggBytes: [4096]u8
+
+        func join(dst: []mut u8, dir: str, file: str) -> str {
+            var n: usize
+            for i in 0..dir.len {
+                dst[n] = dir[i]
+                n += 1
+            }
+            dst[n] = 47
+            n += 1
+            for i in 0..file.len {
+                dst[n] = file[i]
+                n += 1
+            }
+            return str.from_bytes(dst[0..n])
+        }
+
+        func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+            let dir = os.argv(1)
+            let tau = 6.28318530717958647692
+            // 2 seconds at 48 kHz stereo = 96000 frames = 192000 samples.
+            let frames: usize = 96000
+            for i in 0..frames {
+                let t = (i as f64) / 48000.0
+                let s = (0.1 * sm.SinF64(tau * 1000.0 * t)) as f32
+                bufSine[i * 2] = s
+                bufSine[i * 2 + 1] = s
+                let l = 0.18 * sm.SinF64(tau * 440.0 * t) + 0.11 * sm.SinF64(tau * 1000.0 * t) + 0.06 * sm.SinF64(tau * 3300.0 * t)
+                let r = 0.18 * sm.SinF64(tau * 554.37 * t) + 0.11 * sm.SinF64(tau * 1500.0 * t) + 0.06 * sm.SinF64(tau * 4100.0 * t)
+                bufMulti[i * 2] = l as f32
+                bufMulti[i * 2 + 1] = r as f32
+            }
+            // Also 1 second at 44100 Hz stereo -> resampled to 48000 Hz stereo.
+            for i in 0..44100 {
+                let t = (i as f64) / 44100.0
+                let s = (0.25 * sm.SinF64(tau * 1000.0 * t)) as f32
+                buf44[i * 2] = s
+                buf44[i * 2 + 1] = s
+            }
+            let rSine = match audio.MeasureLoudness(bufSine[..], 2, 48000) {
+                Result.Ok(v) => v,
+                _ => {
+                    eprintln("sine loudness failed")
+                    return 1
+                },
+            }
+            let rMulti = match audio.MeasureLoudness(bufMulti[..], 2, 48000) {
+                Result.Ok(v) => v,
+                _ => {
+                    eprintln("multi loudness failed")
+                    return 1
+                },
+            }
+            let rNorm = match audio.NormalizeLoudness(bufMulti[..], 2, 48000, -14.0, -1.0, bufNorm[..]) {
+                Result.Ok(v) => v,
+                _ => {
+                    eprintln("norm failed")
+                    return 1
+                },
+            }
+            // Exercise the look-ahead true-peak brickwall limiter on a hot crest-factor signal.
+            let rLim = match audio.NormalizeLoudness(bufMulti[..], 2, 48000, -5.0, -3.0, bufLimited[..]) {
+                Result.Ok(v) => v,
+                _ => {
+                    eprintln("limiter failed")
+                    return 1
+                },
+            }
+            guard rSine.hasIntegrated && rSine.hasTruePeak && rMulti.hasIntegrated && rMulti.hasTruePeak && rNorm.hasIntegrated && rNorm.hasTruePeak && rLim.hasTruePeak else {
+                eprintln("missing loudness fields")
+                return 1
+            }
+            guard rLim.truePeakDbtp <= -3.0 else {
+                eprintln("limiter exceeded ceiling: {}", rLim.truePeakDbtp)
+                return 1
+            }
+            // Exhaustive error check (no wildcard).
+            let bad = match audio.ProbeWav(b"NOPE") {
+                Result.Ok(_v) => "Ok",
+                audio.AudioErr.BadHeader => "BadHeader",
+                audio.AudioErr.Truncated => "Truncated",
+                audio.AudioErr.UnsupportedFormat => "UnsupportedFormat",
+                audio.AudioErr.InvalidChannels => "InvalidChannels",
+                audio.AudioErr.InvalidSampleRate => "InvalidSampleRate",
+                audio.AudioErr.InvalidParam => "InvalidParam",
+                audio.AudioErr.BufferTooSmall => "BufferTooSmall",
+                audio.AudioErr.Overflow => "Overflow",
+                audio.AudioErr.BadChecksum => "BadChecksum",
+                audio.AudioErr.InvalidLacing => "InvalidLacing",
+                audio.AudioErr.LevelOutOfRange => "LevelOutOfRange",
+                audio.AudioErr.Silence => "Silence",
+                audio.AudioErr.TooShort => "TooShort",
+            }
+            guard bad == "Truncated" else {
+                eprintln("bad err={}", bad)
+                return 1
+            }
+            println("SINE_LUFS={}", rSine.integratedLufs)
+            println("SINE_TP={}", rSine.truePeakDbtp)
+            println("MULTI_LUFS={}", rMulti.integratedLufs)
+            println("MULTI_TP={}", rMulti.truePeakDbtp)
+            println("NORM_LUFS={}", rNorm.integratedLufs)
+            println("NORM_TP={}", rNorm.truePeakDbtp)
+            println("LIM_LUFS={}", rLim.integratedLufs)
+            println("LIM_TP={}", rLim.truePeakDbtp)
+
+            var pbuf: [256]u8
+            let wSineF32 = audio.EncodeWavF32(bufSine[..], 2, 48000, wavBytes[..]) ?? 0
+            guard wSineF32 > 58 else {
+                return 2
+            }
+            let wf1 = fs.write_file(join(pbuf[..], dir, "sine_f32.wav"), wavBytes[0..wSineF32])
+            guard wf1.err == 0 else {
+                return 2
+            }
+
+            let wMultiF32 = audio.EncodeWavF32(bufMulti[..], 2, 48000, wavBytes[..]) ?? 0
+            guard wMultiF32 > 58 else {
+                return 2
+            }
+            let wf2 = fs.write_file(join(pbuf[..], dir, "multi_f32.wav"), wavBytes[0..wMultiF32])
+            guard wf2.err == 0 else {
+                return 2
+            }
+
+            let wNormF32 = audio.EncodeWavF32(bufNorm[..], 2, 48000, wavBytes[..]) ?? 0
+            guard wNormF32 > 58 else {
+                return 2
+            }
+            let wf3 = fs.write_file(join(pbuf[..], dir, "norm_f32.wav"), wavBytes[0..wNormF32])
+            guard wf3.err == 0 else {
+                return 2
+            }
+
+            let wLimF32 = audio.EncodeWavF32(bufLimited[..], 2, 48000, wavBytes[..]) ?? 0
+            guard wLimF32 > 58 else {
+                return 2
+            }
+            let wfLim = fs.write_file(join(pbuf[..], dir, "limited_f32.wav"), wavBytes[0..wLimF32])
+            guard wfLim.err == 0 else {
+                return 2
+            }
+
+            let cp = audio.F32ToPcm16(bufMulti[..], pcm16[..]) ?? 0
+            guard cp == 192000 else {
+                return 2
+            }
+            let wPcm16 = audio.EncodeWavPcm16(pcm16[..], 2, 48000, wavBytes[..]) ?? 0
+            guard wPcm16 == 384044 else {
+                return 2
+            }
+            let wf4 = fs.write_file(join(pbuf[..], dir, "multi_pcm16.wav"), wavBytes[0..wPcm16])
+            guard wf4.err == 0 else {
+                return 2
+            }
+
+            let rSamples = audio.ResampleF32(buf44[..], 2, 44100, 48000, buf48[..]) ?? 0
+            guard rSamples == 96000 else {
+                eprintln("resample len={}", rSamples)
+                return 3
+            }
+            let wRes = audio.EncodeWavF32(buf48[0..rSamples], 2, 48000, wavBytes[..]) ?? 0
+            guard wRes > 58 else {
+                return 3
+            }
+            let wf5 = fs.write_file(join(pbuf[..], dir, "resampled_48k.wav"), wavBytes[0..wRes])
+            guard wf5.err == 0 else {
+                return 3
+            }
+
+            // Write valid Ogg/Opus header + tags + one EOS silence packet.
+            var zeroMap: [8]u8
+            let head = audio.OpusHead.{
+                version: 1,
+                channels: 2,
+                preSkip: 312,
+                inputSampleRate: 48000,
+                outputGain: 0,
+                channelMappingFamily: 0,
+                streamCount: 1,
+                coupledCount: 1,
+                channelMapping: zeroMap,
+            }
+            var headPkt: [64]u8
+            let headLen = audio.WriteOpusHead(head, headPkt[..]) ?? 0
+            guard headLen == 19 else {
+                return 4
+            }
+            let pLens0: [1]usize = [headLen]
+            let off0 = audio.WriteOggPage(audio.OggFlagBos, 0, 0x0a0b0c0d, 0, pLens0[..], headPkt[0..headLen], oggBytes[..]) ?? 0
+            guard off0 > 27 else {
+                return 4
+            }
+
+            var tagPkt: [128]u8
+            let c0: []u8 = b"ENCODER=kuda-std-audio"
+            let comments: [1][]u8 = [c0]
+            let tagLen = audio.WriteOpusTags(b"kuda-std-audio", comments[..], tagPkt[..]) ?? 0
+            guard tagLen > 16 else {
+                return 4
+            }
+            let pLens1: [1]usize = [tagLen]
+            let off1 = audio.WriteOggPage(0, 0, 0x0a0b0c0d, 1, pLens1[..], tagPkt[0..tagLen], oggBytes[off0..]) ?? 0
+            guard off1 > 27 else {
+                return 4
+            }
+
+            // Minimal valid 3-byte Opus silence frame (TOC=0xF8 CELT FB 20ms stereo).
+            let opusFrame: [3]u8 = [0xf8, 0xff, 0xfe]
+            let pLens2: [1]usize = [3]
+            let off2 = audio.WriteOggPage(audio.OggFlagEos, 960, 0x0a0b0c0d, 2, pLens2[..], opusFrame[..], oggBytes[off0 + off1..]) ?? 0
+            guard off2 > 27 else {
+                return 4
+            }
+            let totalOgg = off0 + off1 + off2
+            guard audio.OggCrc32(b"123456789") == 0x89a1897f else {
+                return 4
+            }
+            let wf6 = fs.write_file(join(pbuf[..], dir, "probe.opus"), oggBytes[0..totalOgg])
+            guard wf6.err == 0 else {
+                return 4
+            }
+            println("OK wav_pcm16={} wav_f32={} resampled={} ogg_bytes={}", wPcm16, wSineF32, rSamples, totalOgg)
+            return 0
+        }
+        """
+}
+
+func parseAfter(s: str, key: str) -> ?f64 {
+    var i: usize
+    while i + key.len <= s.len {
+        if s[i..i + key.len] == key {
+            var p = i + key.len
+            while p < s.len && (s[p] == 32 || s[p] == 9) {
+                p += 1
+            }
+            var neg = false
+            if p < s.len && s[p] == 45 {
+                neg = true
+                p += 1
+            } else if p < s.len && s[p] == 43 {
+                p += 1
+            }
+            var intPart = 0.0
+            var sawDigit = false
+            while p < s.len && s[p] >= 48 && s[p] <= 57 {
+                intPart = intPart * 10.0 + ((s[p] - 48) as f64)
+                sawDigit = true
+                p += 1
+            }
+            var fracPart = 0.0
+            var scale = 0.1
+            if p < s.len && s[p] == 46 {
+                p += 1
+                while p < s.len && s[p] >= 48 && s[p] <= 57 {
+                    fracPart += ((s[p] - 48) as f64) * scale
+                    scale *= 0.1
+                    sawDigit = true
+                    p += 1
+                }
+            }
+            guard sawDigit else {
+                return none
+            }
+            let val = intPart + fracPart
+            if neg {
+                return some(-val)
+            }
+            return some(val)
+        }
+        i += 1
+    }
+    return none
+}
+
+func probeWithFfprobe(file: str, expectCodec: str, expectRate: str) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let args: [9]str = ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,sample_rate,channels", "-of", "default=noprint_wrappers=1", file]
+    if run("/usr/bin/ffprobe", args) != 0 {
+        eprintln("FAIL ffprobe {}:\n{}", file, text())
+        return false
+    }
+    let out = text()
+    if !contains(out, expectCodec) || !contains(out, expectRate) {
+        eprintln("FAIL ffprobe {} mismatch: [{}] (want {} and {})", file, out, expectCodec, expectRate)
+        return false
+    }
+    println("PASS ffprobe {} -> {} / {}", file, expectCodec, expectRate)
+    return true
+}
+
+func ebur128Check(label: str, file: str, kudaLufs: f64, kudaTp: f64, checkTarget: bool) -> bool uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let args: [8]str = ["-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"]
+    if run("/usr/bin/ffmpeg", args) != 0 {
+        eprintln("FAIL ffmpeg ebur128 {}:\n{}", file, text())
+        return false
+    }
+    let out = text()
+    let sumStart = findFrom(out, "Summary:", 0)
+    let summary = if sumStart < out.len {
+        str.slice(out, sumStart, out.len)
+    } else {
+        out
+    }
+    let ffLufs = parseAfter(summary, "I:") ?? -999.0
+    let ffTp = parseAfter(summary, "Peak:") ?? 999.0
+    let dLufs = math.abs(kudaLufs - ffLufs)
+    let dTp = math.abs(kudaTp - ffTp)
+    println("ORACLE {}: kuda=({} LUFS, {} dBTP) ffmpeg=({} LUFS, {} dBTP) delta=({} LU, {} dB)", label, kudaLufs, kudaTp, ffLufs, ffTp, dLufs, dTp)
+    guard ffLufs > -100.0 && ffTp < 100.0 else {
+        eprintln("FAIL parsing ffmpeg ebur128 summary for {}\n{}", file, out)
+        return false
+    }
+    guard dLufs <= 0.3 && dTp <= 0.3 else {
+        eprintln("FAIL {} delta exceeds +/-0.3 tolerance: dLufs={} dTp={}", label, dLufs, dTp)
+        return false
+    }
+    if checkTarget {
+        let targetDelta = math.abs(ffLufs - (-14.0))
+        guard targetDelta <= 0.3 && ffTp <= -1.0 else {
+            eprintln("FAIL normalized target check: ffmpeg={} LUFS (delta={}), Peak={} dBTP", ffLufs, targetDelta, ffTp)
+            return false
+        }
+        println("PASS normalized target: ffmpeg={} LUFS (within 0.3 of -14.0) Peak={} dBTP (<= -1.0)", ffLufs, ffTp)
+    }
+    return true
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if os.argc() == 2 {
+        compiler = os.argv(1)
+    } else if os.argc() == 1 {
+        compiler = "dist/kuda"
+    } else {
+        eprintln("usage: test_kudac_audio [path-to-compiler]")
+        return 2
+    }
+    let mk: [3]str = ["-d", "-t", "kudac-audio.XXXXXXXX"]
+    if run("/usr/bin/mktemp", mk) != 0 || outputSize < 2 || output[outputSize - 1] != 10u8 {
+        eprintln("FAIL creating temp dir")
+        return 1
+    }
+    folder = cat(output[0..outputSize - 1].as_str(), "")
+    var ok = buildAndRun("std.audio embedded", audioProgram(), folder)
+    if ok {
+        let progOut = text()
+        let sineLufs = parseAfter(progOut, "SINE_LUFS=") ?? -999.0
+        let sineTp = parseAfter(progOut, "SINE_TP=") ?? 999.0
+        let multiLufs = parseAfter(progOut, "MULTI_LUFS=") ?? -999.0
+        let multiTp = parseAfter(progOut, "MULTI_TP=") ?? 999.0
+        let normLufs = parseAfter(progOut, "NORM_LUFS=") ?? -999.0
+        let normTp = parseAfter(progOut, "NORM_TP=") ?? 999.0
+        let limLufs = parseAfter(progOut, "LIM_LUFS=") ?? -999.0
+        let limTp = parseAfter(progOut, "LIM_TP=") ?? 999.0
+        println("KUDA std.audio metrics:\n{}", progOut)
+        if limTp > -3.0 || sineLufs < -100.0 || multiLufs < -100.0 || normLufs < -100.0 || limLufs < -100.0 || sineTp >= 100.0 || multiTp >= 100.0 || normTp >= 100.0 || limTp >= 100.0 {
+            eprintln("FAIL unconditional metrics/ceiling check: sineTp={} multiTp={} normTp={} limTp={}", sineTp, multiTp, normTp, limTp)
+            ok = false
+        }
+        if fileExists("/usr/bin/ffprobe") {
+            ok = ok && probeWithFfprobe(path("sine_f32.wav"), "pcm_f32le", "48000")
+            ok = ok && probeWithFfprobe(path("multi_pcm16.wav"), "pcm_s16le", "48000")
+            ok = ok && probeWithFfprobe(path("resampled_48k.wav"), "pcm_f32le", "48000")
+            ok = ok && probeWithFfprobe(path("probe.opus"), "opus", "48000")
+        }
+        if fileExists("/usr/bin/ffmpeg") {
+            ok = ok && ebur128Check("sine_48k", path("sine_f32.wav"), sineLufs, sineTp, false)
+            ok = ok && ebur128Check("multi_48k", path("multi_f32.wav"), multiLufs, multiTp, false)
+            ok = ok && ebur128Check("norm_48k", path("norm_f32.wav"), normLufs, normTp, true)
+            ok = ok && ebur128Check("limited_48k", path("limited_f32.wav"), limLufs, limTp, false)
+        }
+    }
+    let cleanup: [3]str = ["-rf", "--", folder]
+    let _rc = run("/bin/rm", cleanup)
+    if !ok {
+        return 1
+    }
+    println("PASS test_kudac_audio")
+    return 0
+}
