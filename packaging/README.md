@@ -12,10 +12,10 @@ and templates used by the pure-Kuda packager at `scripts/package_dist.kd`.
 
 ## Generating Release Artifacts (Pure Kuda)
 
-Given a directory containing the four `v0.25.0` release tarballs and `SHA256SUMS`:
+Given a directory containing the four release tarballs, `kuda-selfhost-windows-amd64.zip`, and `SHA256SUMS`:
 
 ```sh
-kuda run scripts/package_dist.kd -- --version 0.25.0 --dist dist --out dist-packages
+kuda run scripts/package_dist.kd -- --version 0.26.0 --dist dist --out dist-packages
 ```
 
 To self-test `.deb` generation, manifest rendering, and editor configuration
@@ -25,11 +25,12 @@ checks against a local `kuda` binary (requires `dpkg-deb` on `PATH`):
 kuda run scripts/package_dist.kd -- --verify /path/to/kuda /tmp/kuda-dist-verify
 ```
 
-The packager verifies every tarball's SHA-256 against `SHA256SUMS` before
-unpacking, extracts only `kuda-selfhost-linux-<arch>/bin/kuda` via `std.flate`
-and `std.tar`, and writes deterministic Debian `.deb` archives (`ar` + POSIX
-`ustar` + RFC 1952 gzip using RFC 1951 stored blocks) plus rendered Homebrew and
-WinGet manifests.
+The packager verifies every tarball's and the Windows `.zip`'s SHA-256 against
+`SHA256SUMS` (falling back to `kuda-selfhost-windows-amd64.zip.sha256` if not
+listed in `SHA256SUMS`) before unpacking, extracts only
+`kuda-selfhost-linux-<arch>/bin/kuda` via `std.flate` and `std.tar`, and writes
+deterministic Debian `.deb` archives (`ar` + POSIX `ustar` + RFC 1952 gzip
+using RFC 1951 stored blocks) plus rendered Homebrew and WinGet manifests.
 
 ## Install Guides
 
@@ -53,15 +54,18 @@ brew install odvcencio/kuda/kuda
 kuda version
 ```
 
-### WinGet (Draft)
+### WinGet
 
-The manifests in `packaging/winget/` follow WinGet schema `1.6.0` and record the
-exact `v0.25.0` Windows release URL and SHA-256. Because WinGet `1.6.0` only
-extracts `.zip` archives natively (not `.tar.gz`), these checked-in manifests
-are **not directly installable** via `winget install --manifest packaging/winget`.
-Before submitting to `microsoft/winget-pkgs`, publish a `.zip` repackaging
-containing `kuda-selfhost-windows-amd64\bin\kuda.exe` and update `InstallerUrl`
-and `InstallerSha256` to that `.zip` asset.
+The manifests in `packaging/winget/` follow WinGet schema `1.6.0` with
+`InstallerType: zip` and `NestedInstallerType: portable`, pointing at
+`kuda-selfhost-windows-amd64.zip` and nested executable
+`kuda-selfhost-windows-amd64\bin\kuda.exe`.
+
+> **Note:** `v0.25.0` does not publish `kuda-selfhost-windows-amd64.zip`; WinGet
+> `.zip` installation begins with **`v0.26.0`**. The checked-in `v0.25.0`
+> installer manifest holds a zero placeholder `InstallerSha256` and is replaced
+> with the real `.zip` digest when `scripts/package_dist.kd` runs against a
+> release directory containing `kuda-selfhost-windows-amd64.zip`.
 
 ### Docker (`FROM scratch`)
 
