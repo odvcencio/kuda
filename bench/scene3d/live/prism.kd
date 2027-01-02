@@ -1,0 +1,722 @@
+// Cut Glass traces a moving light through three cuts of optical glass.
+// Screen rays and light paths share the planes used to machine each solid.
+pkg prism
+
+import x.browser
+
+const (
+    Tau = 6.283185307179586
+    Period = 120
+    SamplesPerArea = 8120
+    Bands = 7
+    Receiver = 960
+    Coverage = 4
+    Span = 9.6
+    Encounters = 5
+)
+
+func cross(a: browser.Value, b: browser.Value) -> browser.Value {
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+func diff(a: browser.Value, b: browser.Value) -> browser.Value {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+func offset(a: browser.Value, b: browser.Value, t: f64) -> browser.Value {
+    return [a[0] + b[0] * t, a[1] + b[1] * t, a[2] + b[2] * t]
+}
+
+func norm(a: browser.Value) -> f64 {
+    return browser.Global().Math.hypot(a[0], a[1], a[2])
+}
+
+func separation(p: browser.Value, plane: browser.Value) -> f64 {
+    return plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] - plane[3]
+}
+
+// Start in the cutting plane. Each other half-space trims this polygon,
+// leaving a counterclockwise boundary with no internal diagonals.
+func facet(planes: browser.Value, face: browser.Value) -> browser.Value {
+    var a = [1, 0, 0]
+    let r = browser.Global().Math.hypot(face[0], face[1])
+    if r > 0 {
+        a = [-face[1] / r, face[0] / r, 0]
+    }
+    let b = cross(face, a)
+    let center = offset([0, 0, 0], face, face[3])
+    let lo = offset(center, b, -4)
+    let hi = offset(center, b, 4)
+    var poly = [offset(lo, a, -4), offset(lo, a, 4), offset(hi, a, 4), offset(hi, a, -4)]
+    for other in planes {
+        if other == face || poly.length == 0 {
+            continue
+        }
+        let result = []
+        var last = poly[poly.length - 1]
+        var from = separation(last, other)
+        for p in poly {
+            let to = separation(p, other)
+            if (from > 0) != (to > 0) {
+                result.push(offset(last, diff(p, last), from / (from - to)))
+            }
+            if to <= 0 {
+                result.push(p)
+            }
+            last = p
+            from = to
+        }
+        poly = result
+    }
+    return poly
+}
+
+// Keep one quadrature point per equal area of polished glass. A fixed
+// low-discrepancy sequence avoids random noise when replaying a frame.
+func triangle(mesh: browser.Value, face: browser.Value, side: browser.Value, a: browser.Value, b: browser.Value, c: browser.Value) {
+    let m = browser.Global().Math
+    let ab = diff(b, a)
+    let ac = diff(c, a)
+    let area = 0.5 * norm(cross(ab, ac))
+    if area < 0.0000001 {
+        return
+    }
+    let height = 2 * area / norm(diff(b, c))
+    for p in [a, b, c] {
+        let d = if p == a {
+            height
+        } else {
+            0
+        }
+        mesh.vertices.push(p[0], p[1], p[2], mesh.id, face[0], face[1], face[2], d, side[0], side[1], side[2], 0)
+    }
+    if face[2] <= -0.999 {
+        return
+    }
+    let count = m.ceil(area * SamplesPerArea)
+    for i in 0..count {
+        let u = m.sqrt((i + 0.5) / count)
+        let w = u * ((0.618033988749895 * i + 0.371) % 1)
+        let v = u - w
+        mesh.points.push(a[0] + v * ab[0] + w * ac[0], a[1] + v * ab[1] + w * ac[1], a[2] + v * ab[2] + w * ac[2], area / count, face[0], face[1], face[2], mesh.id)
+    }
+}
+
+func polish(mesh: browser.Value, planes: browser.Value, face: browser.Value, xy: browser.Value) {
+    let m = browser.Global().Math
+    let poly = facet(planes, face)
+    if poly.length < 3 {
+        return
+    }
+    mesh.faces += 1
+    var center = [0, 0, 0]
+    for p in poly {
+        center = offset(center, p, 1 / poly.length)
+        mesh.bounds.push(p[0] + xy[0], p[1] + xy[1], p[2])
+    }
+    for k in 0..poly.length {
+        let a = poly[k]
+        let b = poly[(k + 1) % poly.length]
+        let mid = offset(a, diff(b, a), 0.5)
+        var side = face
+        var gap = 10
+        for plane in planes {
+            let d = m.abs(separation(mid, plane))
+            if plane != face && d < gap {
+                gap = d
+                side = plane
+            }
+        }
+        triangle(mesh, face, side, center, a, b)
+    }
+}
+
+// Tiers give start height, end height, apothems and angular offset in
+// turns of one facet. Normalize the plane after stretching the outline.
+func cut(mesh: browser.Value, xy: browser.Value, size: browser.Value, angle: f64, tint: browser.Value, sides: f64, tiers: browser.Value) {
+    let m = browser.Global().Math
+    let planes = [[0, 0, -1, 0], [0, 0, 1, size[2]]]
+    for belt in tiers {
+        let grade = (belt[3] - belt[2]) / (belt[1] - belt[0])
+        let count = belt[5] ?? sides
+        for j in 0..count {
+            let a = Tau * (j + belt[4]) / count
+            let x = m.cos(a) / size[0]
+            let y = m.sin(a) / size[1]
+            let z = -grade / size[2]
+            let d = m.hypot(x, y, z)
+            planes.push([(x * m.cos(angle) - y * m.sin(angle)) / d, (y * m.cos(angle) + x * m.sin(angle)) / d, z / d, (belt[2] - grade * belt[0]) / d])
+        }
+    }
+    for face in planes {
+        polish(mesh, planes, face, xy)
+    }
+    mesh.cuts.push(xy[0], xy[1], size[2], tint[4], tint[0], tint[1], tint[2], tint[3])
+    mesh.cuts.push(m.cos(angle), m.sin(angle), size[0], size[1])
+    for pack in 0..8 {
+        for k in 0..4 {
+            for j in 0..4 {
+                mesh.cuts.push(planes[m.min(4 * pack + j, planes.length - 1)][k])
+            }
+        }
+    }
+    mesh.id += 1
+}
+
+func gallery() -> browser.Value {
+    let mesh = browser.Object.{ cuts: [], vertices: [], points: [], bounds: [], id: 0, faces: 0 }
+    let step = [[0, 0.201, 0.754, 0.95, 0], [0.201, 0.646, 0.95, 0.92, 0.185], [0.646, 0.886, 0.92, 0.737, 0], [0.886, 1, 0.737, 0.491, 0.232, 6]]
+    let shield = [[0, 0.166, 0.708, 0.9, 0], [0.166, 0.345, 0.9, 0.96, 0.5], [0.345, 0.616, 0.96, 0.932, 0], [0.616, 0.87, 0.932, 0.73, 0.5], [0.87, 1, 0.73, 0.4, 0]]
+    let star = [[0, 0.242, 0.687, 0.97, 0.5], [0.242, 0.64, 0.97, 0.88, 0], [0.64, 1, 0.88, 0.31, 0.5]]
+    cut(mesh, [-0.59, 0.06], [1.264, 0.888, 1.156], -0.276, [0.858, 0.182, 0.131, 1.631, 0.029], 8, step)
+    cut(mesh, [1.397, -0.516], [0.714, 0.468, 0.646], 0.323, [0.117, 0.952, 2.46, 1.584, 0.031], 6, shield)
+    cut(mesh, [1.057, 1.073], [0.741, 0.696, 0.966], -0.525, [0.472, 1.412, 0.167, 1.706, 0.037], 10, star)
+    return mesh
+}
+
+func optics() -> str {
+    let env = browser.Global()
+    var code = "struct Frame \x7b eye:vec4f, aim:vec4f, right:vec4f, up:vec4f, key:vec4f, strip:vec4f, rim:vec4f, soft:vec4f, field:vec4f, size:vec4f, spare:array<vec4f,6>, clock:vec4f }\n"
+    code += "struct Planes \x7b x:vec4f, y:vec4f, z:vec4f, h:vec4f }\n"
+    code += "struct Stone \x7b place:vec4f, glass:vec4f, axes:vec4f, limits:array<Planes,8> }\n"
+    code += "@group(0) @binding(0) var<uniform> f:Frame;\n"
+    code += "@group(0) @binding(1) var<uniform> stones:array<Stone,3>;\n"
+    code += "const depthLimit=" + env.String(Encounters) + "u;\n"
+    code += "fn indexAt(id:u32,um:f32)->f32 \x7b\n"
+    code += "  return stones[id].glass.w+stones[id].place.w*(.3025/(um*um)-1.);\n"
+    code += "}\n"
+    // A ray starts inside the convex solid. Compare four candidate
+    // distances at a time, then take the closest positive crossing.
+    code += "fn escapePlane(id:u32,p:vec3f,d:vec3f)->vec4f \x7b\n"
+    code += "  var hit=vec4f(0.,0.,-1.,8.);\n"
+    code += "  for(var j=0u;j<8u;j++) \x7b\n"
+    code += "    let g=stones[id].limits[j];\n"
+    code += "    let speed=d.x*g.x+d.y*g.y+d.z*g.z;\n"
+    code += "    let gap=max(vec4f(.000012),g.h-(p.x*g.x+p.y*g.y+p.z*g.z));\n"
+    code += "    if(any(speed*hit.w>gap)) \x7b\n"
+    code += "      let r=gap/max(vec4f(.000001),speed);\n"
+    code += "      let a=select(1u,0u,r.x<r.y); let b=select(3u,2u,r.z<r.w);\n"
+    code += "      let k=select(b,a,r[a]<r[b]); hit=vec4f(g.x[k],g.y[k],g.z[k],r[k]);\n"
+    code += "    }\n"
+    code += "  }\n"
+    code += "  return hit;\n"
+    code += "}\n"
+    // Average both polarizations. The same expression applies in
+    // either direction when the two cosines stay in medium order.
+    code += "fn loss(eta:f32,airCos:f32,glassCos:f32)->f32 \x7b\n"
+    code += "  let x=vec2f(airCos,eta*airCos); let y=vec2f(eta*glassCos,glassCos);\n"
+    code += "  let h=(x-y)/(x+y); return .5*dot(h,h);\n"
+    code += "}\n"
+    return code
+}
+
+func caustics() -> str {
+    let env = browser.Global()
+    var code = optics()
+    code += "struct Seed \x7b point:vec4f, face:vec4f }\n"
+    code += "@group(0) @binding(2) var<storage,read> seeds:array<Seed>;\n"
+    code += "@group(0) @binding(3) var<storage,read_write> flux:array<atomic<u32>>;\n"
+    code += "const side=" + env.String(Receiver) + "u;\n"
+    // The red, green and blue response weights each sum to one.
+    code += "const spectrum=array<vec4f,7>(vec4f(.042,0.,.34,.43),vec4f(0.,.055,.506,.465),vec4f(0.,.254,.143,.50),vec4f(.036,.394,.011,.538),vec4f(.242,.235,0.,.572),vec4f(.387,.062,0.,.61),vec4f(.293,0.,0.,.657));\n"
+    code += "fn deposit(index:u32,amount:vec4f) \x7b\n"
+    code += "  let q=vec4u(amount+.5);\n"
+    code += "  if(q.x>0u) \x7b atomicAdd(&flux[index],q.x); }\n"
+    code += "  if(q.y>0u) \x7b atomicAdd(&flux[index+1u],q.y); }\n"
+    code += "  if(q.z>0u) \x7b atomicAdd(&flux[index+2u],q.z); }\n"
+    code += "  if(q.w>0u) \x7b atomicAdd(&flux[index+3u],q.w); }\n"
+    code += "}\n"
+    code += "fn receive(xy:vec2f,power:vec4f) \x7b\n"
+    code += "  let q=(xy*f.field.x+.5)*f.field.y-.5;\n"
+    code += "  if(any(q<vec2f(0.)) || any(q>=vec2f(f.field.y-1.))) \x7b return; }\n"
+    code += "  let a=fract(q); let r=vec2u(q); let i=4u*(r.x+side*r.y);\n"
+    code += "  deposit(i,power*((1.-a.x)*(1.-a.y))); deposit(i+4u,power*(a.x*(1.-a.y)));\n"
+    code += "  deposit(i+4u*side,power*((1.-a.x)*a.y)); deposit(i+4u*side+4u,power*(a.x*a.y));\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(64) fn emit(@builtin(global_invocation_id) tid:vec3u) \x7b\n"
+    code += "  if(tid.x>=u32(f.size.z)) \x7b return; }\n"
+    code += "  let s=seeds[tid.x]; let id=u32(s.face.w); let n=s.face.xyz;\n"
+    // Stratify the finite source over the surface samples. Keep all
+    // wavelengths together so its penumbra stays neutral.
+    code += "  let uv=fract(vec2f(.32471795,.56984029)*f32(tid.x))-.5;\n"
+    code += "  let l=normalize(f.key.xyz+.032*vec3f(uv,0.));\n"
+    code += "  let cosA=dot(n,l); if(cosA<=0.) \x7b return; }\n"
+    code += "  var p=s.point.xyz; let origin=stones[id].place.xy;\n"
+    code += "  let projected=s.point.w*f.field.z*cosA/l.z;\n"
+    code += "  if(tid.y==3u) \x7b receive(origin+p.xy-p.z*l.xy/l.z,vec4f(0.,0.,0.,projected)); }\n"
+    code += "  let line=spectrum[tid.y]; let eta=indexAt(id,line.w);\n"
+    code += "  let absorb=dot(line.rgb,stones[id].glass.xyz)/dot(line.rgb,vec3f(1.));\n"
+    code += "  var d=refract(-l,n,1./eta); var energy=1.-loss(eta,cosA,-dot(d,n));\n"
+    code += "  for(var b=0u;b<depthLimit;b++) \x7b\n"
+    code += "    let hit=escapePlane(id,p,d); p+=hit.w*d; energy*=exp(-hit.w*absorb);\n"
+    code += "    let air=refract(d,-hit.xyz,eta);\n"
+    code += "    if(dot(air,air)>.5) \x7b\n"
+    code += "      let reflected=loss(eta,dot(air,hit.xyz),dot(d,hit.xyz));\n"
+    code += "      if(air.z < -.001) \x7b\n"
+    code += "        let point=origin+p.xy-p.z*air.xy/air.z;\n"
+    code += "        receive(point,vec4f(line.rgb*(energy*(1.-reflected)*projected),0.));\n"
+    code += "      }\n"
+    code += "      energy*=reflected;\n"
+    code += "    }\n"
+    code += "    if(energy<.031) \x7b break; }\n"
+    code += "    d=reflect(d,hit.xyz);\n"
+    code += "  }\n"
+    code += "}\n"
+    return code
+}
+
+// Reconstruct irradiance and the direct shadow together. Each workgroup
+// loads its two-texel border once for both directions of the tent filter.
+func reconstruct() -> str {
+    let env = browser.Global()
+    var code = "const side=" + env.String(Receiver) + "u;\n"
+    code += "@group(0) @binding(0) var<storage,read> inputField:array<vec4u>;\n"
+    code += "@group(0) @binding(1) var field:texture_storage_2d<rgba16float,write>;\n"
+    code += "var<workgroup> tile:array<vec4f,256>;\n"
+    code += "var<workgroup> rows:array<vec4f,192>;\n"
+    code += "@compute @workgroup_size(16,16) fn resolve(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_id) lane:vec3u) \x7b\n"
+    code += "  let p=12u*group.xy+lane.xy;\n"
+    code += "  let q=vec2u(clamp(vec2i(p)-2,vec2i(0),vec2i(i32(side)-1)));\n"
+    code += "  let i=lane.y*16u+lane.x; let j=lane.y*12u+lane.x;\n"
+    code += "  tile[i]=vec4f(inputField[q.y*side+q.x]); workgroupBarrier();\n"
+    code += "  if(lane.x<12u) \x7b rows[j]=tile[i]+tile[i+4u]+4.*(tile[i+1u]+tile[i+3u])+6.*tile[i+2u]; }\n"
+    code += "  workgroupBarrier();\n"
+    code += "  if(lane.x<12u && lane.y<12u) \x7b\n"
+    code += "    let h=rows[j]+rows[j+48u]+4.*(rows[j+12u]+rows[j+36u])+6.*rows[j+24u];\n"
+    code += "    textureStore(field,p,h/(256.*8192.));\n"
+    code += "  }\n"
+    code += "}\n"
+    return code
+}
+
+func fullscreen() -> str {
+    var code = "@vertex fn screen(@builtin(vertex_index) i:u32)->@builtin(position) vec4f \x7b\n"
+    code += "  let p=vec2f(f32((i<<1u)&2u),f32(i&2u));\n"
+    code += "  return vec4f(p*2.-1.,0.,1.);\n"
+    code += "}\n"
+    return code
+}
+
+func studio() -> str {
+    var code = optics() + fullscreen()
+    code += "@group(0) @binding(2) var pool:texture_2d<f32>;\n"
+    code += "@group(0) @binding(3) var linearLight:sampler;\n"
+    code += "fn mapLight(p:vec2f)->vec4f \x7b\n"
+    code += "  let xy=p*f.field.x; let fade=1.-smoothstep(.425,.493,max(abs(xy.x),abs(xy.y)));\n"
+    code += "  return textureSampleLevel(pool,linearLight,xy+.5,0.)*fade;\n"
+    code += "}\n"
+    code += "fn panel(ray:vec3f,axis:vec3f,span:vec2f,blur:f32)->f32 \x7b\n"
+    code += "  let x=normalize(vec3f(-axis.y,axis.x,0.)); let y=cross(axis,x);\n"
+    code += "  let side=vec2f(dot(ray,x),dot(ray,y));\n"
+    code += "  let w=dot(ray,axis); let edge=abs(side)-span*w;\n"
+    code += "  let core=1.-smoothstep(-blur,blur,max(edge.x,edge.y));\n"
+    code += "  let longAxis=select(side.x,side.y,span.y>span.x);\n"
+    code += "  let border=1.-smoothstep(-blur,blur,max(edge.x,edge.y)+.027);\n"
+    code += "  let hotspot=exp(-5.7*longAxis*longAxis);\n"
+    code += "  let strip=1.-smoothstep(.009,.009+blur,abs(longAxis+.312*w));\n"
+    code += "  return (.53*core+.47*border)*(.48+.52*hotspot)* (1.-.61*strip);\n"
+    code += "}\n"
+    code += "fn rig(p:vec3f,d:vec3f,blur:f32)->vec3f \x7b\n"
+    code += "  let r=normalize(d+p*.113); let a=dot(r.xy,f.strip.xy);\n"
+    code += "  let sky=mix(vec3f(.007,.012,.024),vec3f(.758,.824,.902),smoothstep(.07,.98,r.z));\n"
+    code += "  let flag=1.-.94*smoothstep(.20,.36,a+.18*r.z);\n"
+    code += "  let narrow=panel(r,f.strip.xyz,vec2f(.052,.95),blur);\n"
+    code += "  let rim=panel(r,f.rim.xyz,vec2f(.84,.056),blur);\n"
+    code += "  let silk=panel(r,f.soft.xyz,vec2f(.293,.60),blur*2.4);\n"
+    code += "  let rail=exp(-abs(a-.395+.12*r.z)/(.009+blur)) * smoothstep(.05,.34,r.z);\n"
+    code += "  let returnLight=exp(-abs(r.z+.13*a-.28)/(.091+blur))*(1.-smoothstep(-.28,.03,a));\n"
+    code += "  let key=exp(-max(0.,1.-dot(d,f.key.xyz))/(.0013+blur*blur));\n"
+    code += "  return sky*flag+vec3f(.9,.96,1.)*(narrow*f.strip.w+rail*1.55)+vec3f(1.,.677,.394)*(rim*f.rim.w+returnLight*.36)+vec3f(.642,.818,1.)*(silk*f.soft.w)+vec3f(1.,.954,.843)*(key*17.);\n"
+    code += "}\n"
+    code += "fn fleck(p:vec2f)->f32 \x7b\n"
+    code += "  var q=fract(vec3f(p.xyx)*vec3f(.11531,.09779,.08521));\n"
+    code += "  q+=dot(q,q.zxy+31.61); return fract(q.x*q.y+q.z);\n"
+    code += "}\n"
+    code += "fn band(x:f32,w:f32,aa:f32)->f32 \x7b return 1.-smoothstep(w-aa,w+aa,abs(x)); }\n"
+    // A lapped blue-black table with fine gauge marks outside the optical
+    // footprint. Suppress both the marks and the grain below pixel size.
+    // Distance to each cut's bearing polygon in local coordinates.
+    code += "fn contact(p:vec2f)->f32 \x7b\n"
+    code += "  var shade=1.;\n"
+    code += "  for(var j=0u;j<3u;j++) \x7b\n"
+    code += "    let u=p-stones[j].place.xy; let q=stones[j].axes;\n"
+    code += "    let a=abs(vec2f(dot(u,q.xy),dot(u,vec2f(-q.y,q.x)))/q.zw);\n"
+    code += "    let step8=max(max(a.x,a.y),.7071068*(a.x+a.y))-.754;\n"
+    code += "    let shield6=max(a.x,dot(a,vec2f(.5,.8660254)))-.708;\n"
+    code += "    let star10=max(a.y,max(dot(a,vec2f(.9510565,.309017)),dot(a,vec2f(.5877853,.809017))))-.687;\n"
+    code += "    let delta=select(select(step8,shield6,j==1u),star10,j==2u);\n"
+    code += "    shade*=.025+.224*smoothstep(0.,.105,delta)+.751*smoothstep(.032,.638,delta);\n"
+    code += "  }\n"
+    code += "  return shade;\n"
+    code += "}\n"
+    code += "fn enamel(p:vec2f,v:vec3f,dist:f32,openSky:f32)->vec3f \x7b\n"
+    code += "  let field=mapLight(p); let r=length(p); let aa=dist*f.size.w/max(.14,v.z);\n"
+    code += "  let arc=atan2(p.y,p.x+.00001)*.15915494;\n"
+    code += "  let tick=band(fract(arc*216.+.5)-.5,.041,aa*15.);\n"
+    code += "  let major=band(fract(arc*36.+.5)-.5,.011,aa*2.5);\n"
+    code += "  let ticks=max(tick*band(r-2.579,.031,aa),major*band(r-2.615,.066,aa));\n"
+    code += "  let rim=band(r-2.519,.006,aa)+band(r-2.478,.0023,aa)+band(r-2.724,.015,aa);\n"
+    code += "  let engrave=saturate(rim+ticks)*(1.-smoothstep(.006,.019,aa));\n"
+    code += "  let tooth=sin(1006.*r+sin(184.*r))*(1.-smoothstep(.0013,.0051,aa));\n"
+    code += "  let dust=fleck(floor(p*316.))-.5; let nap=fleck(floor(p*207.))-.5;\n"
+    code += "  let surface=1.+.068*tooth+(.147*dust+.116*nap)*(1.-smoothstep(.002,.009,aa));\n"
+    code += "  let ambient=contact(p);\n"
+    code += "  let direct=1.-smoothstep(.16,.86,field.w);\n"
+    code += "  let cone=p-.57*f.key.xy; let lit=exp(-.15*dot(cone,cone));\n"
+    code += "  let floorColor=mix(vec3f(.033,.046,.065),vec3f(.602,.342,.139),engrave);\n"
+    code += "  let back=rig(vec3f(p,0.),vec3f(-v.xy,v.z),.195);\n"
+    code += "  let across=dot(p,vec2f(-f.key.y,f.key.x));\n"
+    code += "  let fill=.18+.82*exp(-across*across*.75);\n"
+    code += "  let base=floorColor*(.38+direct*lit*fill)*surface;\n"
+    code += "  let glint=back*(.016+.049*pow(saturate(1.-v.z),3.)+engrave*.28)*surface*openSky;\n"
+    code += "  let glow=field.rgb*f.key.w*vec3f(1.,.975,.944)*surface;\n"
+    code += "  return (base+glint+glow)*ambient;\n"
+    code += "}\n"
+    code += "fn coc(range:f32)->f32 \x7b return clamp(f.up.w*(range-f.aim.w)/range,-18.,18.); }\n"
+    code += "@fragment fn ground(@builtin(position) pixel:vec4f)->@location(0) vec4f \x7b\n"
+    code += "  let xy=pixel.xy/f.size.xy*2.-1.;\n"
+    code += "  let d=normalize(f.aim.xyz+f.eye.w*(xy.x*f.right.w*f.right.xyz-xy.y*f.up.xyz));\n"
+    code += "  let t=f.eye.z/max(.004,-d.z); let xyHit=f.eye.xy+d.xy*t;\n"
+    code += "  let haze=smoothstep(5.,14.,length(xyHit));\n"
+    code += "  let floorColor=enamel(xyHit,-d,t,1.); let dusk=vec3f(.007,.013,.032)+.092*rig(vec3f(0.),d,.17);\n"
+    code += "  return vec4f(mix(floorColor,dusk,haze),coc(t*dot(d,f.aim.xyz)));\n"
+    code += "}\n"
+    return code
+}
+
+func viewShader() -> str {
+    var code = studio()
+    code += "struct RayHit \x7b @builtin(position) clip:vec4f, @location(0) @interpolate(perspective,centroid) p:vec3f, @location(1) @interpolate(perspective,centroid) face:vec4f, @location(2) bevel:vec3f, @location(3) @interpolate(flat) tag:vec2u }\n"
+    code += "@vertex fn solid(@location(0) p:vec4f,@location(1) n:vec4f,@location(2) bevel:vec4f,@builtin(instance_index) instance:u32)->RayHit \x7b\n"
+    code += "  let id=u32(p.w); let pos=vec3f(p.xy+stones[id].place.xy,select(p.z,-p.z,instance==1u));\n"
+    code += "  let delta=pos-f.eye.xyz; let distance=dot(delta,f.aim.xyz);\n"
+    code += "  let screenXY=vec2f(dot(delta,f.right.xyz)/f.right.w,dot(delta,f.up.xyz))/f.eye.w;\n"
+    code += "  return RayHit(vec4f(screenXY,distance-.02,distance),p.xyz,n,bevel.xyz,vec2u(id,instance));\n"
+    code += "}\n"
+    code += "fn outside(p:vec3f,d:vec3f,blur:f32)->vec3f \x7b\n"
+    code += "  if(d.z>=0.) \x7b return rig(p,d,blur); }\n"
+    code += "  let xy=p.xy+p.z*d.xy/max(.004,-d.z); let direct=mapLight(xy);\n"
+    code += "  let indirect=rig(vec3f(clamp(xy,vec2f(-3.),vec2f(3.)),0.),vec3f(d.xy,-d.z),blur+.062);\n"
+    code += "  let mirror=.065+.58*pow(saturate(1.+d.z),5.);\n"
+    code += "  let body=vec3f(.041,.055,.078)*(.47+.53*(1.-saturate(direct.w)));\n"
+    code += "  return indirect*mirror+body+direct.rgb*(f.key.w*(.22+.78*contact(xy)));\n"
+    code += "}\n"
+    code += "fn trace(id:u32,origin:vec3f,v:vec3f,n:vec3f,eta:f32,absorb:f32,sensor:vec3f,blur:f32)->f32 \x7b\n"
+    code += "  var p=origin; var d=refract(-v,n,1./eta); var total=0.;\n"
+    code += "  var weight=1.-loss(eta,saturate(dot(v,n)),-dot(d,n));\n"
+    code += "  for(var b=0u;b<depthLimit;b++) \x7b\n"
+    code += "    let hit=escapePlane(id,p,d); p+=d*hit.w; weight*=exp(-hit.w*absorb);\n"
+    code += "    let outRay=refract(d,-hit.xyz,eta);\n"
+    code += "    if(dot(outRay,outRay)>.5) \x7b\n"
+    code += "      let f0=loss(eta,dot(hit.xyz,outRay),dot(hit.xyz,d));\n"
+    code += "      let lamp=outside(p+vec3f(stones[id].place.xy,0.),outRay,blur+.005*f32(b));\n"
+    code += "      total+=dot(sensor,lamp)*weight*(1.-f0); weight*=f0;\n"
+    code += "    }\n"
+    code += "    if(weight<.035) \x7b break; }\n"
+    code += "    d=reflect(d,hit.xyz);\n"
+    code += "  }\n"
+    code += "  return total;\n"
+    code += "}\n"
+    code += "@fragment fn crystal(i:RayHit)->@location(0) vec4f \x7b\n"
+    code += "  let id=i.tag.x; let mirror=i.tag.y==1u; let p=i.p+vec3f(stones[id].place.xy,0.);\n"
+    code += "  let eye=vec3f(f.eye.xy,select(f.eye.z,-f.eye.z,mirror)); let v=normalize(eye-p);\n"
+    code += "  let width=clamp(fwidth(i.face.w),.0013,.009);\n"
+    code += "  let face=normalize(i.face.xyz); if(dot(face,v)<=0.) \x7b discard; }\n"
+    code += "  let chamfer=.5*(1.-smoothstep(-.25*width,.006+.78*width,i.face.w));\n"
+    code += "  let n=normalize(mix(face,i.bevel,chamfer)); let nv=saturate(dot(n,v));\n"
+    code += "  let eta=stones[id].glass.w; let depth=stones[id].glass.xyz;\n"
+    code += "  let f0=loss(eta,nv,sqrt(1.-(1.-nv*nv)/(eta*eta)));\n"
+    code += "  let blur=select(.019,.146,mirror); let ray=reflect(-v,n);\n"
+    code += "  var col=outside(p,ray,blur)*f0;\n"
+    code += "  let entry=normalize(mix(face,n,.66*saturate(3.*nv)));\n"
+    code += "  let r=trace(id,i.p,v,entry,indexAt(id,.631),depth.x,vec3f(1.,0.,0.),blur);\n"
+    code += "  let g=trace(id,i.p,v,entry,indexAt(id,.543),depth.y,vec3f(0.,1.,0.),blur);\n"
+    code += "  let b=trace(id,i.p,v,entry,indexAt(id,.457),depth.z,vec3f(0.,0.,1.),blur);\n"
+    code += "  let transmitted=vec3f(r,g,b);\n"
+    code += "  col+=mix(transmitted,vec3f(dot(transmitted,vec3f(.25,.668,.082))),.059);\n"
+    code += "  if(mirror) \x7b\n"
+    code += "    let floorPoint=p.xy-p.z*v.xy/v.z; let dist=length(floorPoint-f.eye.xy);\n"
+    code += "    let back=vec3f(v.xy,-v.z); let reflected=(.061+.19*pow(saturate(1.+v.z),3.))*exp(-2.27*p.z);\n"
+    code += "    let base=enamel(floorPoint,back,length(vec2f(dist,f.eye.z)),.18+.72*smoothstep(.27,1.49,p.z));\n"
+    code += "    let image=col*(reflected*smoothstep(0.,.19,p.z));\n"
+    code += "    return vec4f(base+image,min(17.,max(2.+p.z*16.,abs(coc(1./i.clip.w)))));\n"
+    code += "  }\n"
+    code += "  return vec4f(col,coc(1./i.clip.w));\n"
+    code += "}\n"
+    return code
+}
+
+func lensShader() -> str {
+    var code = fullscreen()
+    code += "@group(0) @binding(0) var scene:texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var smoothImage:sampler;\n"
+    code += "@group(0) @binding(2) var spread:texture_2d<f32>;\n"
+    code += "@fragment fn halfSize(@builtin(position) coord:vec4f)->@location(0) vec4f \x7b\n"
+    code += "  let texel=1./vec2f(textureDimensions(scene)); let uv=coord.xy*texel*2.;\n"
+    code += "  let a=vec2f(.61,.61)*texel; let b=vec2f(a.x,-a.y);\n"
+    code += "  let c=textureSampleLevel(scene,smoothImage,uv-a,0.)+textureSampleLevel(scene,smoothImage,uv+a,0.);\n"
+    code += "  let d=textureSampleLevel(scene,smoothImage,uv-b,0.)+textureSampleLevel(scene,smoothImage,uv+b,0.);\n"
+    code += "  return .25*(c+d);\n"
+    code += "}\n"
+    code += "@fragment fn printImage(@builtin(position) coord:vec4f)->@location(0) vec4f \x7b\n"
+    code += "  let texel=1./vec2f(textureDimensions(scene)); let uv=coord.xy*texel;\n"
+    code += "  let p=textureLoad(scene,vec2i(coord.xy),0); let radius=abs(p.w);\n"
+    code += "  var image=p.rgb;\n"
+    code += "  if(radius>.67) \x7b\n"
+    code += "    let level=max(0.,log2(radius)-2.62); let reach=radius*texel*.68;\n"
+    code += "    var rgb=textureSampleLevel(spread,smoothImage,uv,level).rgb; var sum=1.;\n"
+    code += "    var d=vec2f(.878,.479);\n"
+    code += "    for(var k=0u;k<7u;k++) \x7b\n"
+    code += "      let point=textureSampleLevel(spread,smoothImage,uv+reach*d,level);\n"
+    code += "      let weight=smoothstep(.03,1.,(1.+abs(point.w))/radius);\n"
+    code += "      rgb+=point.rgb*weight; sum+=weight;\n"
+    code += "      d=vec2f(.62349*d.x-.781831*d.y,.781831*d.x+.62349*d.y);\n"
+    code += "    }\n"
+    code += "    image=mix(image,rgb/sum,smoothstep(.67,2.63,radius));\n"
+    code += "  }\n"
+    code += "  let flare=textureSampleLevel(spread,smoothImage,uv,2.).rgb;\n"
+    code += "  let bloom=textureSampleLevel(spread,smoothImage,uv,4.).rgb;\n"
+    code += "  image+=max(vec3f(0.),flare-.46)*.098+max(vec3f(0.),bloom-.21)*.082;\n"
+    code += "  let uvLens=uv*2.-1.; let edge=dot(uvLens,uvLens);\n"
+    code += "  let x=image*(1.14/(1.+.24*edge+.16*edge*edge));\n"
+    code += "  let y=x*(2.36*x+.067)/(x*(2.31*x+.61)+.157);\n"
+    code += "  let grain=fract(52.982*fract(dot(coord.xy,vec2f(.06711056,.00583715))))-.5;\n"
+    code += "  return vec4f(pow(saturate(y),vec3f(.45455))+grain/255.,1.);\n"
+    code += "}\n"
+    return code
+}
+
+func bind(device: browser.Value, pipe: browser.Value, resources: browser.Value) -> browser.Value {
+    let entries = []
+    for r in resources {
+        entries.push(browser.Object.{ binding: entries.length, resource: r })
+    }
+    return device.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: entries })
+}
+
+func buffer(d: browser.Value, values: browser.Value, usage: f64) -> browser.Value {
+    let env = browser.Global()
+    let gpu = d.createBuffer(browser.Object.{ size: 4 * values.length, usage: usage, mappedAtCreation: true })
+    browser.New(env.Float32Array, gpu.getMappedRange()).set(values)
+    gpu.unmap()
+    return gpu
+}
+
+func compute(d: browser.Value, name: str, source: str, entry: str) -> browser.Value {
+    let module = d.createShaderModule(browser.Object.{ label: name, code: source })
+    return d.createComputePipeline(browser.Object.{ label: name, layout: "auto", compute: browser.Object.{ module: module, entryPoint: entry } })
+}
+
+func screen(d: browser.Value, module: browser.Value, entry: str, format: str) -> browser.Value {
+    let vertex = browser.Object.{ module: module, entryPoint: "screen" }
+    let fragment = browser.Object.{ module: module, entryPoint: entry, targets: [browser.Object.{ format: format }] }
+    return d.createRenderPipeline(browser.Object.{ label: entry, layout: "auto", vertex: vertex, fragment: fragment })
+}
+
+func scenePipeline(d: browser.Value, module: browser.Value, glass: bool) -> browser.Value {
+    let v = browser.Object.{ module: module, entryPoint: "screen" }
+    let f = browser.Object.{ module: module, entryPoint: "ground", targets: [browser.Object.{ format: "rgba16float" }] }
+    let depth = browser.Object.{ format: "depth24plus", depthWriteEnabled: false, depthCompare: "always" }
+    if glass {
+        let attributes = []
+        for j in 0..3 {
+            attributes.push(browser.Object.{ shaderLocation: j, offset: j * 16, format: "float32x4" })
+        }
+        v.entryPoint = "solid"
+        v.buffers = [browser.Object.{ arrayStride: 48, attributes: attributes }]
+        f.entryPoint = "crystal"
+        depth.depthWriteEnabled = true
+        depth.depthCompare = "less"
+    }
+    return d.createRenderPipeline(browser.Object.{ label: f.entryPoint, layout: "auto", vertex: v, fragment: f, depthStencil: depth, multisample: browser.Object.{ count: Coverage } })
+}
+
+func target(view: browser.Value) -> browser.Value {
+    return browser.Object.{ colorAttachments: [browser.Object.{ view: view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] }
+}
+
+func setup(device: browser.Value, context: browser.Value, canvas: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let u = env.GPUBufferUsage
+    let tex = env.GPUTextureUsage
+    let mesh = gallery()
+    let w = canvas.width
+    let h = canvas.height
+    let s = browser.Object.{ device: device, context: context, frame: browser.New(env.Float32Array, 68) }
+    s.bounds = browser.New(env.Float32Array, mesh.bounds)
+    s.vertices = buffer(device, mesh.vertices, u.VERTEX)
+    s.count = mesh.vertices.length / 12
+    let samples = mesh.points.length / 8
+    s.dispatch = env.Math.ceil(samples / 64)
+    s.uniforms = device.createBuffer(browser.Object.{ size: s.frame.byteLength, usage: u.UNIFORM + u.COPY_DST })
+    let uniform = browser.Object.{ buffer: s.uniforms }
+    let cuts = browser.Object.{ buffer: buffer(device, mesh.cuts, u.UNIFORM) }
+    let seeds = browser.Object.{ buffer: buffer(device, mesh.points, u.STORAGE) }
+    s.flux = device.createBuffer(browser.Object.{ size: 16 * Receiver * Receiver, usage: u.STORAGE + u.COPY_DST })
+    let flux = browser.Object.{ buffer: s.flux }
+    let map = device.createTexture(browser.Object.{ size: [Receiver, Receiver], format: "rgba16float", usage: tex.TEXTURE_BINDING + tex.STORAGE_BINDING }).createView()
+    s.emit = compute(device, "Cut Glass · light paths", caustics(), "emit")
+    s.light = bind(device, s.emit, [uniform, cuts, seeds, flux])
+    s.resolve = compute(device, "Cut Glass · receiver", reconstruct(), "resolve")
+    s.filterGroup = bind(device, s.resolve, [flux, map])
+    let sampler = device.createSampler(browser.Object.{ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" })
+    let opticsModule = device.createShaderModule(browser.Object.{ label: "Cut Glass · studio", code: viewShader() })
+    s.glass = scenePipeline(device, opticsModule, true)
+    s.ground = scenePipeline(device, opticsModule, false)
+    s.glassGroup = bind(device, s.glass, [uniform, cuts, map, sampler])
+    s.floorGroup = bind(device, s.ground, [uniform, cuts, map, sampler])
+    let hdr = tex.TEXTURE_BINDING + tex.RENDER_ATTACHMENT
+    let scene = device.createTexture(browser.Object.{ size: [w, h], format: "rgba16float", usage: hdr }).createView()
+    let coverage = device.createTexture(browser.Object.{ size: [w, h], format: "rgba16float", usage: tex.RENDER_ATTACHMENT, sampleCount: Coverage }).createView()
+    let depth = device.createTexture(browser.Object.{ size: [w, h], format: "depth24plus", usage: tex.RENDER_ATTACHMENT, sampleCount: Coverage }).createView()
+    s.stage = target(coverage)
+    s.stage.colorAttachments[0].resolveTarget = scene
+    s.stage.colorAttachments[0].storeOp = "discard"
+    s.stage.depthStencilAttachment = browser.Object.{ view: depth, depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "discard" }
+    let film = device.createShaderModule(browser.Object.{ label: "Cut Glass · lens", code: lensShader() })
+    s.half = screen(device, film, "halfSize", "rgba16float")
+    s.print = screen(device, film, "printImage", "bgra8unorm")
+    let chain = device.createTexture(browser.Object.{ size: [w / 2, h / 2], mipLevelCount: 5, format: "rgba16float", usage: hdr })
+    s.mips = []
+    var input = scene
+    for k in 0..5 {
+        let view = chain.createView(browser.Object.{ baseMipLevel: k, mipLevelCount: 1 })
+        s.mips.push(browser.Object.{ target: target(view), group: bind(device, s.half, [input, sampler]) })
+        input = view
+    }
+    s.image = bind(device, s.print, [scene, sampler, chain.createView()])
+    s.output = target(null)
+    s.frame[11] = w / h
+    s.frame[32] = 1 / Span
+    s.frame[33] = Receiver
+    s.frame[34] = 8192 * (Receiver / Span) * (Receiver / Span)
+    s.frame[36] = w
+    s.frame[37] = h
+    s.frame[38] = samples
+    s.info = browser.Object.{ solids: mesh.id, facets: mesh.faces, triangles: s.count / 3, trianglesDrawn: 2 * s.count / 3, lightSamples: samples, wavelengths: Bands, lightPathCandidates: samples * Bands, cameraWavelengths: 3, maxInternalEncounters: Encounters, receiverSide: Receiver, receiverSpan: Span, coverageSamples: Coverage, computePasses: 2, renderPasses: 7, nativePixels: w * h, staticBytes: 4 * (mesh.points.length + mesh.cuts.length + mesh.vertices.length), uniformBytes: s.frame.byteLength, loopSeconds: Period }
+    return s
+}
+
+func lamp(f: browser.Value, start: f64, azimuth: f64, elevation: f64, strength: f64) {
+    let m = browser.Global().Math
+    f[start] = m.cos(azimuth) * m.cos(elevation)
+    f[start + 1] = m.sin(azimuth) * m.cos(elevation)
+    f[start + 2] = m.sin(elevation)
+    f[start + 3] = strength
+}
+
+// Periodic focus pulls and an orbit share a time base. Seeking the
+// benchmark needs no simulation history, including on the first frame.
+func compose(f: browser.Value, bounds: browser.Value, step: f64, t: f64) {
+    let m = browser.Global().Math
+    let u = Tau * (t % Period) / Period
+    let gold = m.pow(0.5 + 0.5 * m.cos(u - 1.33), 10)
+    let violet = m.pow(0.5 + 0.5 * m.cos(u - 3.56), 11)
+    let macro = m.pow(0.5 + 0.5 * m.cos(u - 5.37), 15)
+    let x = -0.111 + 1.173 * gold + 0.906 * violet - 0.427 * macro
+    let y = 0.103 - 0.437 * gold + 0.832 * violet
+    let z = 0.526 - 0.223 * gold - 0.047 * violet + 0.117 * macro
+    let swing = -0.214 + u + 0.178 * m.sin(4 * u) + 0.051 * m.sin(7 * u)
+    let tilt = 0.625 + 0.211 * m.sin(3 * u + 0.36) + 0.114 * m.sin(5 * u)
+    let roll = 0.049 * m.sin(2 * u - 0.455)
+    let lens = 0.197 + 0.022 * m.cos(2 * u)
+    let height = 2.881 + 0.229 * m.sin(4 * u) - 0.36 * gold - 0.317 * violet - 0.29 * macro
+    let a = m.sin(swing)
+    let b = m.cos(swing)
+    let c = m.cos(tilt)
+    let d = m.sin(tilt)
+    let sr = m.sin(roll)
+    let cr = m.cos(roll)
+    f[3] = lens
+    f[4] = -a * c
+    f[5] = b * c
+    f[6] = -d
+    f[8] = b * cr - a * d * sr
+    f[9] = a * cr + b * d * sr
+    f[10] = c * sr
+    f[12] = -a * d * cr - b * sr
+    f[13] = b * d * cr - a * sr
+    f[14] = c * cr
+    f[15] = 27 + 9 * macro
+    // Project every corner onto the four inset frustum planes. Solve
+    // for the nearest camera and clamp the pan inside the safe area.
+    let tx = 0.906 * lens * f[11]
+    let ty = 0.858 * lens
+    var left = 20
+    var right = -20
+    var lower = 20
+    var upper = -20
+    for k in 0..(bounds.length / 3) {
+        let dx = bounds[3 * k] - x
+        let dy = bounds[3 * k + 1] - y
+        let dz = bounds[3 * k + 2] - z
+        let rz = f[4] * dx + f[5] * dy + f[6] * dz
+        let rx = f[8] * dx + f[9] * dy + f[10] * dz
+        let ry = f[12] * dx + f[13] * dy + f[14] * dz
+        left = m.min(left, rx + tx * rz)
+        right = m.max(right, rx - tx * rz)
+        lower = m.min(lower, ry + ty * rz)
+        upper = m.max(upper, ry - ty * rz)
+    }
+    let distance = m.max(height / (2 * lens), (right - left) / (2 * tx), (upper - lower) / (2 * ty))
+    let horizontal = m.max(right - tx * distance, m.min(left + tx * distance, (left + right) * 0.351))
+    let vertical = m.max(upper - ty * distance, m.min(lower + ty * distance, (upper + lower) * 0.388))
+    f[0] = x - distance * f[4] + horizontal * f[8] + vertical * f[12]
+    f[1] = y - distance * f[5] + horizontal * f[9] + vertical * f[13]
+    f[2] = z - distance * f[6] + horizontal * f[10] + vertical * f[14]
+    f[7] = distance - 0.184 + 0.138 * m.sin(6 * u)
+    lamp(f, 16, 2.152 - 3 * u + 0.37 * m.sin(5 * u), 0.673 + 0.199 * m.sin(4 * u), 0.522)
+    lamp(f, 20, 0.166 - 2 * u + 0.594 * m.sin(3 * u), 0.34 + 0.228 * m.cos(5 * u), 7.59)
+    lamp(f, 24, 2.862 + 2 * u, 0.337 + 0.162 * m.cos(4 * u), 7.12)
+    lamp(f, 28, 1.674 + 0.784 * m.sin(3 * u), 0.974 + 0.268 * m.cos(2 * u), 2.34)
+    f[39] = 2 * lens / f[37]
+    f[65] = step
+    f[66] = t
+}
+
+func draw(s: browser.Value, step: f64, t: f64) -> f64 {
+    compose(s.frame, s.bounds, step, t)
+    let d = s.device
+    d.queue.writeBuffer(s.uniforms, 0, s.frame)
+    let enc = d.createCommandEncoder()
+    enc.clearBuffer(s.flux)
+    let light = enc.beginComputePass()
+    light.setPipeline(s.emit)
+    light.setBindGroup(0, s.light)
+    light.dispatchWorkgroups(s.dispatch, Bands)
+    light.end()
+    let receiver = enc.beginComputePass()
+    receiver.setPipeline(s.resolve)
+    receiver.setBindGroup(0, s.filterGroup)
+    receiver.dispatchWorkgroups(Receiver / 12, Receiver / 12)
+    receiver.end()
+    let view = enc.beginRenderPass(s.stage)
+    view.setPipeline(s.ground)
+    view.setBindGroup(0, s.floorGroup)
+    view.draw(3)
+    view.setPipeline(s.glass)
+    view.setBindGroup(0, s.glassGroup)
+    view.setVertexBuffer(0, s.vertices)
+    view.draw(s.count, 2)
+    view.end()
+    for mip in s.mips {
+        let layer = enc.beginRenderPass(mip.target)
+        layer.setPipeline(s.half)
+        layer.setBindGroup(0, mip.group)
+        layer.draw(3)
+        layer.end()
+    }
+    s.output.colorAttachments[0].view = s.context.getCurrentTexture().createView()
+    let image = enc.beginRenderPass(s.output)
+    image.setPipeline(s.print)
+    image.setBindGroup(0, s.image)
+    image.draw(3)
+    image.end()
+    d.queue.submit([enc.finish()])
+    return s.frame.byteLength
+}
+
+func main() {
+    let env = browser.Global()
+    env.prism = browser.Object.{ setup: setup, draw: draw }
+}

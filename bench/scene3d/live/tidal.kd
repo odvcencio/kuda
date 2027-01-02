@@ -1,0 +1,736 @@
+// Tidal Lock follows a debris disk through a two-moon resonance.
+pkg tidal
+
+import x.browser
+
+const (
+    Grains = 3145728
+    Workgroup = 128
+    BloomLevels = 6
+    Tau = 6.283185307179586
+    Cycle = 120
+    Window = 0.18
+    Seed = 17827
+)
+
+func texture(device: browser.Value, width: f64, height: f64, levels: f64) -> browser.Value {
+    let usage = browser.Global().GPUTextureUsage
+    return device.createTexture(browser.Object.{ size: [width, height], format: "rgba16float", mipLevelCount: levels, usage: usage.RENDER_ATTACHMENT + usage.TEXTURE_BINDING })
+}
+
+// Adjacent noise slices occupy adjacent channels for trilinear lookup.
+func lattice(device: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let pixels = browser.New(env.Uint8Array, 512 * 512 * 4)
+    var seed = Seed
+    for i in 0..262144 {
+        seed = seed * 16807 % 2147483647
+        pixels[4 * i] = seed & 255
+        pixels[4 * i + 2] = (seed >> 13) & 255
+    }
+    for y in 0..512 {
+        for x in 0..512 {
+            let a = (512 * y + x) * 4
+            let b = (512 * ((y + 29) & 511) + ((x + 53) & 511)) * 4
+            pixels[a + 1] = pixels[b]
+            pixels[a + 3] = pixels[b + 2]
+        }
+    }
+    let usage = env.GPUTextureUsage
+    let map = device.createTexture(browser.Object.{ size: [512, 512], format: "rgba8unorm", usage: usage.COPY_DST + usage.TEXTURE_BINDING })
+    device.queue.writeTexture(browser.Object.{ texture: map }, pixels, browser.Object.{ bytesPerRow: 2048 }, [512, 512])
+    return map.createView()
+}
+
+func bindings(device: browser.Value, pipeline: browser.Value, values: browser.Value) -> browser.Value {
+    let entries = []
+    for i in 0..values.length {
+        entries.push(browser.Object.{ binding: i, resource: values[i] })
+    }
+    return device.createBindGroup(browser.Object.{ layout: pipeline.getBindGroupLayout(0), entries: entries })
+}
+
+func kernel(device: browser.Value, module: browser.Value, name: str, values: browser.Value) -> browser.Value {
+    let run = browser.Object.{ module: module, entryPoint: name }
+    let pipeline = device.createComputePipeline(browser.Object.{ label: name, layout: "auto", compute: run })
+    return browser.Object.{ pipeline: pipeline, group: bindings(device, pipeline, values) }
+}
+
+func screen(device: browser.Value, module: browser.Value, name: str, format: str) -> browser.Value {
+    let vertex = browser.Object.{ module: module, entryPoint: "screen" }
+    let fragment = browser.Object.{ module: module, entryPoint: name, targets: [browser.Object.{ format: format }] }
+    return device.createRenderPipeline(browser.Object.{ label: name, layout: "auto", vertex: vertex, fragment: fragment })
+}
+
+func setup(device: browser.Value, context: browser.Value, canvas: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let width = canvas.width
+    let height = canvas.height
+    let usage = env.GPUBufferUsage
+    let frame = browser.New(env.Float32Array, 68)
+    let uniform = device.createBuffer(browser.Object.{ label: "Orbital camera", size: frame.byteLength, usage: usage.UNIFORM + usage.COPY_DST })
+    let orbits = device.createBuffer(browser.Object.{ label: "Orbital elements", size: Grains * 32, usage: usage.STORAGE })
+    let columns = device.createBuffer(browser.Object.{ label: "Dust columns", size: width * height * 8, usage: usage.STORAGE + usage.COPY_DST })
+    let particles = browser.Object.{ buffer: orbits }
+    let field = browser.Object.{ buffer: columns }
+    let camera = browser.Object.{ buffer: uniform }
+    let dynamics = device.createShaderModule(browser.Object.{ label: "Tidal gravity", code: dynamicsShader() })
+    let sky = device.createShaderModule(browser.Object.{ label: "Dust and starlight", code: skyShader() })
+    let optics = device.createShaderModule(browser.Object.{ label: "Scattering", code: lensShader() })
+    let init = kernel(device, dynamics, "populate", [particles])
+    let evolve = kernel(device, dynamics, "integrate", [particles, field, camera])
+    let periodic = device.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", minFilter: "linear", magFilter: "linear" })
+    let linear = device.createSampler(browser.Object.{ minFilter: "linear", magFilter: "linear" })
+    let resolve = screen(device, sky, "starlight", "rgba16float")
+    let disk = browser.Object.{ pipeline: resolve, group: bindings(device, resolve, [field, camera, lattice(device), periodic]) }
+    let hdr = texture(device, width, height, 1).createView()
+    let halo = texture(device, env.Math.floor(width / 2), env.Math.floor(height / 2), BloomLevels)
+    let extract = screen(device, optics, "extract", "rgba16float")
+    let reduce = screen(device, optics, "downsample", "rgba16float")
+    let chain = []
+    var source = hdr
+    for i in 0..BloomLevels {
+        let target = halo.createView(browser.Object.{ baseMipLevel: i, mipLevelCount: 1 })
+        let pipe = if i == 0 {
+            extract
+        } else {
+            reduce
+        }
+        let pass = browser.Object.{ pipeline: pipe, group: bindings(device, pipe, [source, linear]), target: target }
+        chain.push(pass)
+        source = target
+    }
+    let finish = screen(device, optics, "expose", "bgra8unorm")
+    let film = browser.Object.{ pipeline: finish, group: bindings(device, finish, [hdr, linear, halo.createView()]) }
+    let info = browser.Object.{ name: "Tidal Lock", width: width, height: height, particles: Grains, moons: 2, seed: Seed, cycleSeconds: Cycle, shutterSeconds: 1 / 240, workgroups: Grains / Workgroup, orbitalBytes: orbits.size, columnBytes: columns.size, keplerIterations: 2, verletSteps: 4, gravityEvaluations: Grains * 15, deposition: "Bilinear optical depth and scattered flux", bloomLevels: BloomLevels }
+    return browser.Object.{ device: device, context: context, frame: frame, info: info, uniform: uniform, columns: columns, init: init, evolve: evolve, disk: disk, hdr: hdr, chain: chain, film: film }
+}
+
+func moon(frame: browser.Value, i: f64, phase: f64, radius: f64, tilt: f64, size: f64) {
+    let m = browser.Global().Math
+    let z = radius * m.sin(phase)
+    frame[i] = radius * m.cos(phase)
+    frame[i + 1] = z * m.sin(tilt)
+    frame[i + 2] = z * m.cos(tilt)
+    frame[i + 3] = size
+}
+
+// Store the two ephemerides at both ends of each integration step.
+func pose(s: browser.Value, t: f64) {
+    let m = browser.Global().Math
+    let f = s.frame
+    let p = (t % Cycle) * (Tau / Cycle)
+    let azimuth = 0.47 * m.sin(p) + 0.076 * m.sin(3 * p)
+    let elevation = 0.19 + 0.105 * m.sin(2 * p - 0.44) + 0.093 * (1 - m.cos(3 * p + 0.16))
+    let roll = -0.286 + 0.16 * m.sin(2 * p + 0.2) - 0.045 * m.cos(p)
+    let a = m.cos(azimuth)
+    let b = m.sin(azimuth)
+    let c = m.cos(elevation)
+    let d = m.sin(elevation)
+    let u = m.cos(roll)
+    let v = m.sin(roll)
+    f[0] = a * u - b * d * v
+    f[1] = c * v
+    f[2] = -b * u - a * d * v
+    f[3] = s.info.width / s.info.height
+    f[4] = -a * v - b * d * u
+    f[5] = c * u
+    f[6] = b * v - a * d * u
+    f[7] = 3.12 + 0.35 * m.cos(2 * p - 0.66)
+    f[8] = b * c
+    f[9] = d
+    f[10] = a * c
+    f[11] = 6.27 + 0.65 * m.cos(p) - 0.77 * m.sin(3 * p + 0.4)
+    f[12] = 0.139
+    f[13] = -0.065
+    f[14] = -m.sqrt(1 - f[12] * f[12] - f[13] * f[13])
+    f[15] = s.info.shutterSeconds
+    f[16] = -0.118 + 0.164 * m.sin(2 * p + 0.031)
+    f[17] = 0.036 + 0.103 * m.sin(p - 0.30)
+    f[18] = s.info.width
+    f[19] = s.info.height
+    let speed = 4 * Tau / Cycle
+    let inner = 2.75
+    let outer = inner * m.pow(2, 2 / 3)
+    f[20] = speed * speed * inner * inner * inner
+    f[21] = Window
+    f[22] = Tau * 2.98 / Grains
+    f[23] = 1024
+    for j in 0..5 {
+        let phase = 4 * p + speed * (j - 4) * Window
+        moon(f, 24 + j * 4, phase + 0.28, inner, 0.032, 0.108)
+        moon(f, 44 + j * 4, phase * 0.5 - 2.84, outer, -0.066, 0.052)
+    }
+    f[64] = m.cos(p)
+    f[65] = m.sin(p)
+    f[66] = t
+    f[67] = p / Tau
+}
+
+func dispatch(encoder: browser.Value, task: browser.Value) {
+    let pass = encoder.beginComputePass()
+    pass.setPipeline(task.pipeline)
+    pass.setBindGroup(0, task.group)
+    pass.dispatchWorkgroups(Grains / Workgroup)
+    pass.end()
+}
+
+func render(encoder: browser.Value, target: browser.Value, stage: browser.Value) {
+    let color = browser.Object.{ view: target, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }
+    let pass = encoder.beginRenderPass(browser.Object.{ colorAttachments: [color] })
+    pass.setPipeline(stage.pipeline)
+    pass.setBindGroup(0, stage.group)
+    pass.draw(3)
+    pass.end()
+}
+
+func draw(s: browser.Value, step: f64, t: f64) -> f64 {
+    pose(s, t)
+    s.device.queue.writeBuffer(s.uniform, 0, s.frame)
+    let encoder = s.device.createCommandEncoder()
+    if s.init {
+        dispatch(encoder, s.init)
+        s.init = null
+    }
+    encoder.clearBuffer(s.columns)
+    dispatch(encoder, s.evolve)
+    render(encoder, s.hdr, s.disk)
+    for pass in s.chain {
+        render(encoder, pass.target, pass)
+    }
+    render(encoder, s.context.getCurrentTexture().createView(), s.film)
+    s.device.queue.submit([encoder.finish()])
+    return s.frame.byteLength
+}
+
+func main() {
+    browser.Global().tidal = browser.Object.{ setup: setup, draw: draw }
+}
+
+// Weight the projected stellar disc and the broader scattering halo
+// separately. The gas giant has an additional diffuse limb.
+func frameShader() -> str {
+    var code = ""
+    code += "struct Frame \x7b\n"
+    code += "    right: vec4f,\n"
+    code += "    up: vec4f,\n"
+    code += "    axis: vec4f,\n"
+    code += "    sun: vec4f,\n"
+    code += "    sensor: vec4f,\n"
+    code += "    gravity: vec4f,\n"
+    code += "    inner: array<vec4f,5>,\n"
+    code += "    outer: array<vec4f,5>,\n"
+    code += "    clock: vec4f,\n"
+    code += "}\n"
+    code += "const TAU = 6.28318530718;\n"
+    code += "fn spin(p:vec2f, angle:f32)->vec2f \x7b\n"
+    code += "    let c = cos(angle);\n"
+    code += "    let s = sin(angle);\n"
+    code += "    return vec2f(c*p.x-s*p.y,s*p.x+c*p.y);\n"
+    code += "}\n"
+    code += "fn hash(k:u32)->u32 \x7b\n"
+    code += "    let a = (k^(k>>16u))*0x7feb352du;\n"
+    code += "    let b = (a^(a>>15u))*0x846ca68bu;\n"
+    code += "    return b^(b>>16u);\n"
+    code += "}\n"
+    code += "fn rand(k:u32)->f32 \x7b\n"
+    code += "    return f32(hash(k)>>8u)*(1./16777216.);\n"
+    code += "}\n"
+    code += "fn eclipse(pos:vec3f,light:vec3f,body:vec4f)->f32 \x7b\n"
+    code += "    let v = body.xyz-pos;\n"
+    code += "    let d = dot(light,v);\n"
+    code += "    if(d<=0.) \x7b return 1.; }\n"
+    code += "    let clearance = length(v-light*d)-body.w;\n"
+    code += "    let gas = select(0.,.021,body.w>.9);\n"
+    code += "    let disk = .0047*d+gas;\n"
+    code += "    let x = clamp(clearance/max(disk,.00001),-1.,1.);\n"
+    code += "    let core = .5+x*(.65625-x*x*(.0625+.09375*x*x));\n"
+    code += "    let width = .019*d+2.25*gas;\n"
+    code += "    let halo = .5+.5*clearance*inverseSqrt(clearance*clearance+width*width);\n"
+    code += "    let obscured = min(1.,body.w*body.w/max(.000001,width*width));\n"
+    code += "    let scattered = mix(1.,halo,obscured);\n"
+    code += "    return mix(core,scattered,select(.28,.67,gas>0.));\n"
+    code += "}\n"
+    return code
+}
+
+func fullscreen() -> str {
+    var code = ""
+    code += "@vertex fn screen(@builtin(vertex_index) i:u32)->@builtin(position) vec4f \x7b\n"
+    code += "    let uv = vec2f(f32((i<<1u)&2u),f32(i&2u));\n"
+    code += "    return vec4f(uv*2.-1.,0.,1.);\n"
+    code += "}\n"
+    return code
+}
+
+// Keep orbital elements fixed across frames. Vary the birth time so
+// each grain can fade independently across the 120 second loop.
+func populateShader() -> str {
+    var code = ""
+    code += "struct Orbit \x7b\n"
+    code += "    ellipse: vec4f,\n"
+    code += "    plane: vec4f,\n"
+    code += "}\n"
+    code += "struct Column \x7b\n"
+    code += "    depth: atomic<u32>,\n"
+    code += "    flux: atomic<u32>,\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<storage,read_write> grains:array<Orbit>;\n"
+    code += "@group(0) @binding(1) var<storage,read_write> field:array<Column>;\n"
+    code += "@group(0) @binding(2) var<uniform> f:Frame;\n"
+    code += "\n"
+    code += "fn interval(x:f32,a:f32,b:f32,edge:f32)->f32 \x7b\n"
+    code += "    return smoothstep(a-edge,a+edge,x)*(1.-smoothstep(b-edge,b+edge,x));\n"
+    code += "}\n"
+    code += "fn strata(x:f32)->f32 \x7b\n"
+    code += "    let i = u32(x);\n"
+    code += "    let t = fract(x);\n"
+    code += "    return mix(rand(i),rand(i+1u),t*t*(3.-2.*t));\n"
+    code += "}\n"
+    code += "fn bands(r:f32)->f32 \x7b\n"
+    code += "    let broad = 0.45*strata(r*6.)+0.27*strata(r*22.)+0.18*strata(r*139.)+0.10*strata(r*341.);\n"
+    code += "    let silk = 0.32+2.5*broad*broad;\n"
+    code += "    let inner = 1.43*interval(r,1.305,1.802,.021)+.56*interval(r,1.822,1.984,.014);\n"
+    code += "    let traces = .37*interval(r,2.010,2.083,.004)+2.3*interval(r,1.365,1.399,.006);\n"
+    code += "    let belt = 1.75*interval(r,2.138,2.54,.016)+.94*interval(r,2.566,2.612,.006);\n"
+    code += "    let wake = .82*interval(r,2.898,3.35,.039)+.36*interval(r,3.42,3.79,.05);\n"
+    code += "    let frost = .21*interval(r,3.65,4.12,.146)+.67*interval(r,3.895,3.933,.012);\n"
+    code += "    let cracks = .83*interval(r,1.622,1.663,.004)+.71*interval(r,2.407,2.429,.002);\n"
+    code += "    return (inner+traces+belt+wake+frost)*silk*(1.-cracks)+.016;\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(" + browser.Global().String(Workgroup) + ")\n"
+    code += "fn populate(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let key = id.x*19u+" + browser.Global().String(Seed) + "u;\n"
+    code += "    let r = 1.29+2.98*rand(key);\n"
+    code += "    let puff = rand(key+1u);\n"
+    code += "    let tilt = TAU*rand(key+2u);\n"
+    code += "    let spread = rand(key+3u)+rand(key+4u)+rand(key+5u)-1.5;\n"
+    code += "    let slope = (.0037+.095*puff*puff*puff*puff*puff)*spread;\n"
+    code += "    let bend = .006*sin(6.3*r)+.042*smoothstep(2.55,4.22,r);\n"
+    code += "    let shear = vec2f(slope*cos(tilt),slope*sin(tilt))+bend*vec2f(cos(2.6*r),sin(2.6*r));\n"
+    code += "    let apsis = .55*sin(r*4.14)+.71*r+1.34+(rand(key+6u)-.5)*(.32+.8*puff);\n"
+    code += "    let eccentricity = .009+.004*cos(r*5.36)+.015*puff*puff*rand(key+7u);\n"
+    code += "    let brightness = bands(r)*(.48+.98*rand(key+8u));\n"
+    code += "    let initial = vec4f(r,eccentricity,TAU*rand(key+9u),rand(key+10u));\n"
+    code += "    grains[id.x] = Orbit(initial,vec4f(apsis,shear,brightness));\n"
+    code += "}\n"
+    return code
+}
+
+// Advance each ellipse to the start of a short integration window.
+// Velocity Verlet adds the tidal forces over four equal time steps.
+// Spread each grain over the shutter with one stable velocity sample.
+// Integer deposits keep additions independent of workgroup order.
+func dynamicsShader() -> str {
+    var code = frameShader() + populateShader()
+    code += "fn incline(v:vec2f,tilt:vec2f)->vec3f \x7b\n"
+    code += "    let y = dot(v,tilt);\n"
+    code += "    let q = v-tilt*(y/(1.+sqrt(1.-dot(tilt,tilt))));\n"
+    code += "    return vec3f(q.x,y,q.y);\n"
+    code += "}\n"
+    code += "fn attraction(v:vec3f,epsilon:f32)->vec3f \x7b\n"
+    code += "    let k = inverseSqrt(dot(v,v)+epsilon);\n"
+    code += "    return v*(k*k*k);\n"
+    code += "}\n"
+    code += "fn gravity(p:vec3f,j:u32)->vec3f \x7b\n"
+    code += "    let a = f.inner[j].xyz;\n"
+    code += "    let b = f.outer[j].xyz;\n"
+    code += "    let da = attraction(a-p,.0064)-a*.04808415;\n"
+    code += "    let db = attraction(b-p,.0016)-b*.01202104;\n"
+    code += "    return f.gravity.x*(attraction(-p,0.)+.0014*da+.00027*db);\n"
+    code += "}\n"
+    code += "fn visibleGrain(p:vec3f,eye:vec3f,ray:vec3f,body:vec4f)->f32 \x7b\n"
+    code += "    let v = body.xyz-eye;\n"
+    code += "    let t = dot(v,ray);\n"
+    code += "    let delta = body.xyz-p;\n"
+    code += "    if(dot(delta,delta)<body.w*body.w) \x7b return 0.; }\n"
+    code += "    if(t<=0. || dot(delta,ray)>=0.) \x7b return 1.; }\n"
+    code += "    let gap = length(v-t*ray)-body.w;\n"
+    code += "    let edge = 1.4*t/(f.up.w*f.sensor.w);\n"
+    code += "    return smoothstep(-edge,edge,gap);\n"
+    code += "}\n"
+    code += "fn deposit(index:u32,density:vec2f,weight:f32) \x7b\n"
+    code += "    let packet = vec2u(density*weight+.5);\n"
+    code += "    atomicAdd(&field[index].depth,packet.x);\n"
+    code += "    atomicAdd(&field[index].flux,packet.y);\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(" + browser.Global().String(Workgroup) + ")\n"
+    code += "fn integrate(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let grain = grains[id.x];\n"
+    code += "    let a = grain.ellipse.x;\n"
+    code += "    let e = grain.ellipse.y;\n"
+    code += "    let duration = f.gravity.y;\n"
+    code += "    let age = fract(grain.ellipse.w+f.clock.w);\n"
+    code += "    let motion = sqrt(f.gravity.x/(a*a*a));\n"
+    code += "    let mean = grain.ellipse.z+motion*(age*" + browser.Global().String(Cycle) + ".-4.*duration);\n"
+    code += "    var phase = mean;\n"
+    code += "    for(var j=0u;j<2u;j++) \x7b\n"
+    code += "        phase -= (phase-e*sin(phase)-mean)/(1.-e*cos(phase));\n"
+    code += "    }\n"
+    code += "    let x = cos(phase);\n"
+    code += "    let y = sin(phase);\n"
+    code += "    let minor = sqrt(1.-e*e);\n"
+    code += "    let orbit = a*spin(vec2f(x-e,minor*y),grain.plane.x);\n"
+    code += "    let speed = a*motion/(1.-e*x);\n"
+    code += "    var p = incline(orbit,grain.plane.yz);\n"
+    code += "    var v = incline(speed*spin(vec2f(-y,minor*x),grain.plane.x),grain.plane.yz);\n"
+    code += "    var accel = gravity(p,0u);\n"
+    code += "    for(var i=1u;i<=4u;i++) \x7b\n"
+    code += "        p += duration*(v+accel*(.5*duration));\n"
+    code += "        let next = gravity(p,i);\n"
+    code += "        v += (.5*duration)*(accel+next);\n"
+    code += "        accel = next;\n"
+    code += "    }\n"
+    code += "    let sampleBits = hash(id.x+673401u);\n"
+    code += "    let shutter = (f32(sampleBits&65535u)/65535.-.5)*f.sun.w;\n"
+    code += "    p += v*shutter;\n"
+    code += "    let z = f.axis.w-dot(p,f.axis.xyz);\n"
+    code += "    let scale = f.up.w/max(z,.01);\n"
+    code += "    let uv = f.sensor.xy+scale*vec2f(dot(p,f.right.xyz),dot(p,f.up.xyz));\n"
+    code += "    let pixel = .5*(f.sensor.zw+uv*vec2f(f.sensor.w,-f.sensor.w))-.5;\n"
+    code += "    if(z<=0. || any(pixel<vec2f(0.)) || any(pixel>=f.sensor.zw-1.)) \x7b return; }\n"
+    code += "    let eye = f.axis.xyz*f.axis.w;\n"
+    code += "    let ray = normalize(p-eye);\n"
+    code += "    let planet = vec4f(0.,0.,0.,1.);\n"
+    code += "    let moon = f.inner[4];\n"
+    code += "    let shepherd = f.outer[4];\n"
+    code += "    let visible = visibleGrain(p,eye,ray,planet)*visibleGrain(p,eye,ray,moon)*visibleGrain(p,eye,ray,shepherd);\n"
+    code += "    if(visible<=0.) \x7b return; }\n"
+    code += "    let sun = f.sun.xyz;\n"
+    code += "    let lit = eclipse(p,sun,planet)*eclipse(p,sun,moon)*eclipse(p,sun,shepherd);\n"
+    code += "    let light = normalize(p.xz);\n"
+    code += "    let spiral = spin(moon.xz/2.75,3.*a+.5*sin(11.*a));\n"
+    code += "    let knot = dot(spiral,light);\n"
+    code += "    let bunch = .71+.57*knot*knot+.19*sin(a*36.+9.*knot);\n"
+    code += "    let life = smoothstep(0.,.019,min(age,1.-age));\n"
+    code += "    let footprint = .5*scale*f.sensor.w;\n"
+    code += "    let depth = .143*visible*life*grain.plane.w*bunch*(f.gravity.z*a*footprint*footprint);\n"
+    code += "    let seed = f32(sampleBits>>16u)/65535.;\n"
+    code += "    let sparks = 36.*smoothstep(.996,1.,seed);\n"
+    code += "    let shine = .052+.12/(a*a)+lit*(.89+sparks);\n"
+    code += "    let measure = min(vec2f(48.,192.),depth*vec2f(1.,shine))*f.gravity.w;\n"
+    code += "    let cell = vec2u(pixel);\n"
+    code += "    let pitch = u32(f.sensor.z);\n"
+    code += "    let start = cell.y*pitch+cell.x;\n"
+    code += "    let k = fract(pixel);\n"
+    code += "    deposit(start,measure,(1.-k.x)*(1.-k.y));\n"
+    code += "    deposit(start+1u,measure,k.x*(1.-k.y));\n"
+    code += "    deposit(start+pitch,measure,(1.-k.x)*k.y);\n"
+    code += "    deposit(start+pitch+1u,measure,k.x*k.y);\n"
+    code += "}\n"
+    return code
+}
+
+// Integrate projected solid angle over three annuli in parallel.
+// The horizon limits each visible arc to 1.27 radians either side.
+func surfaceShader() -> str {
+    var code = frameShader() + fullscreen()
+    code += "@group(0) @binding(0) var<storage,read> field:array<vec2u>;\n"
+    code += "@group(0) @binding(1) var<uniform> f:Frame;\n"
+    code += "@group(0) @binding(2) var lattice:texture_2d<f32>;\n"
+    code += "@group(0) @binding(3) var wrap:sampler;\n"
+    code += "\n"
+    code += "fn noisePair(p:vec3f)->vec2f \x7b\n"
+    code += "    let q = floor(p);\n"
+    code += "    let t = fract(p);\n"
+    code += "    let u = t*t*(3.-2.*t);\n"
+    code += "    let uv = (q.xy+vec2f(53.,29.)*q.z+u.xy+.5)/512.;\n"
+    code += "    let n = textureSampleLevel(lattice,wrap,uv,0.);\n"
+    code += "    return mix(n.rb,n.ga,u.z);\n"
+    code += "}\n"
+    code += "fn fbm(p:vec3f)->vec2f \x7b\n"
+    code += "    var q = p;\n"
+    code += "    var n = noisePair(q)*.52;\n"
+    code += "    q = q.zxy*2.03+vec3f(7.4,3.9,5.3);\n"
+    code += "    n += noisePair(q)*.259;\n"
+    code += "    q = q.yzx*2.14+vec3f(51.3,7.9,19.7);\n"
+    code += "    n += noisePair(q)*.128;\n"
+    code += "    q = q.zxy*2.09+vec3f(8.3,7.4,13.1);\n"
+    code += "    n += noisePair(q)*.063;\n"
+    code += "    return n+noisePair(q*2.22)*.03;\n"
+    code += "}\n"
+    code += "fn stars(p:vec2f,pitch:f32,width:f32,chance:f32)->vec3f \x7b\n"
+    code += "    let cell = bitcast<vec2u>(vec2i(floor(p)));\n"
+    code += "    let seed = hash(cell.x*67447u+cell.y*163963u);\n"
+    code += "    let brightness = f32(seed&65535u)/65535.;\n"
+    code += "    let shift = vec2f(f32((seed>>16u)&255u),f32(seed>>24u))*(.56/255.)+.22;\n"
+    code += "    let d = (fract(p)-shift)/pitch;\n"
+    code += "    let radius = dot(d,d);\n"
+    code += "    let light = smoothstep(1.-chance,1.,brightness);\n"
+    code += "    let color = mix(vec3f(.31,.56,1.),vec3f(1.,.72,.43),fract(f32(seed&127u)*.574));\n"
+    code += "    let psf = exp2(-radius/width)+width*.025*exp2(-.125*radius/width);\n"
+    code += "    return color*light*light*psf;\n"
+    code += "}\n"
+    code += "fn deepSky(ray:vec3f)->vec3f \x7b\n"
+    code += "    let p = ray.xy/(1.-ray.z);\n"
+    code += "    let px = 1./(f.sensor.w*f.up.w);\n"
+    code += "    let drift = vec3f(2.,1.,.6)+ray*5.8;\n"
+    code += "    let fold = fbm(drift)*2.-1.;\n"
+    code += "    let dust = fbm(ray*19.+vec3f(fold,fold.y)*3.3);\n"
+    code += "    let lat = dot(ray,vec3f(.48,.865,.064))+.13*fold.x+.05;\n"
+    code += "    let lane = exp2(-65.*lat*lat);\n"
+    code += "    let filament = smoothstep(.29,.82,dust.x+.28*fold.y);\n"
+    code += "    let ion = mix(vec3f(.025,.054,.098),vec3f(.096,.046,.021),smoothstep(.23,.77,dust.y));\n"
+    code += "    var sky = vec3f(.00018,.0004,.0012);\n"
+    code += "    sky += ion*(.038+.93*lane)*filament*filament;\n"
+    code += "    sky += .033*stars(890.*p,890.*px,.39,.17);\n"
+    code += "    sky += .18*stars(247.*p,247.*px,.58,.23);\n"
+    code += "    sky += 1.21*stars(69.*p,69.*px,1.25,.18);\n"
+    code += "    return sky;\n"
+    code += "}\n"
+    code += "\n"
+    code += "fn primary(ray:vec3f)->vec3f \x7b\n"
+    code += "    let d = length(ray-f.sun.xyz);\n"
+    code += "    let ivory = vec3f(1.,.845,.643);\n"
+    code += "    let amber = vec3f(1.,.419,.13);\n"
+    code += "    let disk = 1.-smoothstep(.0042,.00495,d);\n"
+    code += "    let plume = exp2(-d*158.)*1.85+exp2(-d*36.)*.157;\n"
+    code += "    return 92.*ivory*disk+amber*plume;\n"
+    code += "}\n"
+    code += "fn atmosphere(r:f32,n:vec3f,ray:vec3f)->vec3f \x7b\n"
+    code += "    let solar = dot(n,f.sun.xyz);\n"
+    code += "    let glow = smoothstep(-.24,.12,solar);\n"
+    code += "    let width = max(0.,r-1.);\n"
+    code += "    let edge = 1.-smoothstep(.011,.036,1.-r);\n"
+    code += "    let angle = smoothstep(.1,1.,dot(-f.axis.xyz,f.sun.xyz));\n"
+    code += "    let back = exp2(-16.*length(ray-f.sun.xyz));\n"
+    code += "    let gold = vec3f(1.,.39,.115)*(.14+.78*glow+1.41*back);\n"
+    code += "    let haze = vec3f(.045,.161,.25)*(.17+.83*angle);\n"
+    code += "    let lower = exp2(-width*184.);\n"
+    code += "    let upper = exp2(-width*43.);\n"
+    code += "    return edge*((haze+.25*gold)*upper+gold*lower*(.19+1.45*glow))*(.15+.85*glow);\n"
+    code += "}\n"
+    code += "fn ringlight(n:vec3f)->vec3f \x7b\n"
+    code += "    let radii = vec3f(1.57,2.35,3.36);\n"
+    code += "    let areas = radii*vec3f(.61,.45,.91)*(.132/3.14159265);\n"
+    code += "    let thickness = vec3f(.29,.37,.107);\n"
+    code += "    let elevation = sqrt(n.y*n.y+.0004);\n"
+    code += "    let azimuth = n.xz/max(.0001,length(n.xz));\n"
+    code += "    var axis = spin(azimuth,-1.254);\n"
+    code += "    var light = vec3f(0.);\n"
+    code += "    for(var j=0u;j<20u;j++) \x7b\n"
+    code += "        let view = dot(n.xz,axis)*radii;\n"
+    code += "        let inv2 = vec3f(1.)/(1.+radii*radii-2.*view);\n"
+    code += "        let inv = sqrt(inv2);\n"
+    code += "        let cosine = max(vec3f(0.),(view-1.)*inv);\n"
+    code += "        let mu = elevation*inv;\n"
+    code += "        let opacity = 1.-exp2(-thickness/mu);\n"
+    code += "        let solar = max(0.,-dot(axis,f.sun.xz));\n"
+    code += "        let impact = radii*sqrt(max(0.,1.-solar*solar));\n"
+    code += "        let lit = smoothstep(vec3f(.81),vec3f(1.19),impact);\n"
+    code += "        light += inv2*cosine*mu*opacity*(.14+.86*lit);\n"
+    code += "        axis = spin(axis,.132);\n"
+    code += "    }\n"
+    code += "    let w = light*areas;\n"
+    code += "    return w.x*vec3f(1.,.69,.44)+w.y*vec3f(.76,.75,.74)+w.z*vec3f(.41,.66,.96);\n"
+    code += "}\n"
+    code += "fn ringShade(n:vec3f)->f32 \x7b\n"
+    code += "    let d = -n.y/f.sun.y;\n"
+    code += "    let r = length(n.xz+d*f.sun.xz);\n"
+    code += "    let inner = smoothstep(1.19,1.52,r)*(1.-smoothstep(1.84,2.08,r));\n"
+    code += "    let mid = smoothstep(2.02,2.26,r)*(1.-smoothstep(2.46,2.78,r));\n"
+    code += "    let outer = smoothstep(2.71,3.03,r)*(1.-smoothstep(3.29,4.22,r));\n"
+    code += "    return 1.-smoothstep(0.,.5,d)*(.27*inner+.32*mid+.14*outer);\n"
+    code += "}\n"
+    code += "fn weather(n:vec3f,ray:vec3f)->vec3f \x7b\n"
+    code += "    let sp = f.clock.xy;\n"
+    code += "    let shear = .038*sp.y*sin(21.*n.y);\n"
+    code += "    let swirl = spin(n.xz,shear);\n"
+    code += "    let flow = vec3f(sp.x*swirl.x-sp.y*swirl.y,n.y,sp.x*swirl.y+sp.y*swirl.x);\n"
+    code += "    let bands = fbm(flow*vec3f(4.7,21.,4.7)+vec3f(2.,18.,37.));\n"
+    code += "    let eddy = fbm(7.2*flow+vec3f(bands,1.)*3.7);\n"
+    code += "    let height = flow.y+.051*(bands.y-.5)+.026*(eddy.x-.5);\n"
+    code += "    let clouds = fbm(vec3f(flow.x*11.,height*148.,flow.z*11.));\n"
+    code += "    let wisps = noisePair(vec3f(flow.x*26.,height*232.+clouds.y,flow.z*26.));\n"
+    code += "    let cirrus = smoothstep(.33,.76,.56*clouds.y+.44*wisps.x);\n"
+    code += "    let storms = mix(clouds.x,eddy.y,.32);\n"
+    code += "    let pigment = mix(vec3f(.068,.128,.165),vec3f(.57,.329,.153),smoothstep(.32,.72,bands.x));\n"
+    code += "    let color = mix(pigment,vec3f(.61,.51,.376),.17*cirrus)*(.28+1.45*storms+.14*wisps.y);\n"
+    code += "    let nDotL = dot(n,f.sun.xyz);\n"
+    code += "    let horizon = nDotL+.018*(cirrus-.5);\n"
+    code += "    let day = smoothstep(-.055,.1,horizon);\n"
+    code += "    let bounce = .0016+.006*exp(-5.*abs(height));\n"
+    code += "    let sky = vec3f(.39,.53,.77)*bounce*(.34+.9*storms);\n"
+    code += "    let shade = ringShade(n);\n"
+    code += "    let sunlight = vec3f(1.,.615,.282)*max(0.,horizon)*1.86*shade;\n"
+    code += "    let limb = pow(clamp(1.+dot(n,ray),0.,1.),4.);\n"
+    code += "    let reflected = ringlight(n)*(.57*color+vec3f(.012,.028,.051));\n"
+    code += "    let sunset = exp2(-17.*abs(horizon+.068))*(.31+.82*cirrus);\n"
+    code += "    let air = vec3f(1.,.391,.14)*(day*(.046+.48*limb)+.016*sunset)*shade;\n"
+    code += "    return color*(sky+sunlight)+reflected+vec3f(.0011,.0025,.0045)*limb+air;\n"
+    code += "}\n"
+    code += "fn basalt(n:vec3f,ray:vec3f,body:vec4f)->vec3f \x7b\n"
+    code += "    let p = vec3f(n.xz,n.y)*4.9+body.www*41.;\n"
+    code += "    let relief = fbm(p);\n"
+    code += "    let ice = fbm(p*2.67+vec3f(relief,1.));\n"
+    code += "    let fracture = abs(ice.x-.49)*3.7;\n"
+    code += "    let slope = vec3f(ice.y,ice.x,relief.y)-.5;\n"
+    code += "    let facet = normalize(n+.64*slope);\n"
+    code += "    let lit = eclipse(body.xyz+body.w*n,f.sun.xyz,vec4f(0.,0.,0.,1.));\n"
+    code += "    let sun = lit*max(0.,dot(facet,f.sun.xyz));\n"
+    code += "    let reflected = max(0.,dot(facet,-normalize(body.xyz)));\n"
+    code += "    let grain = .35+.83*relief.x+.34*fracture;\n"
+    code += "    let shell = vec3f(.24,.277,.296)*grain;\n"
+    code += "    let rim = pow(saturate(1.+dot(n,ray)),8.);\n"
+    code += "    let bounce = vec3f(.012,.018,.025)*(.31+.69*abs(facet.y));\n"
+    code += "    return shell*(bounce+.092*reflected+sun*vec3f(1.,.705,.433)*2.)+vec3f(.32,.25,.14)*rim*sun;\n"
+    code += "}\n"
+    code += "fn orbitingBody(c:vec3f,eye:vec3f,ray:vec3f,body:vec4f,planet:bool)->vec3f \x7b\n"
+    code += "    let delta = eye-body.xyz;\n"
+    code += "    let along = dot(delta,ray);\n"
+    code += "    let q = (delta-ray*along)/body.w;\n"
+    code += "    let radius = length(q);\n"
+    code += "    let aa = -1.25*along/(f.sensor.w*f.up.w*body.w);\n"
+    code += "    let outside = select(1.04,1.186,planet)+aa;\n"
+    code += "    if(radius>=outside) \x7b return c; }\n"
+    code += "    let n = normalize(q-ray*sqrt(max(0.,1.-radius*radius)));\n"
+    code += "    var light = vec3f(0.);\n"
+    code += "    if(planet) \x7b\n"
+    code += "        light = atmosphere(radius,n,ray);\n"
+    code += "    }\n"
+    code += "    if(radius>1.+aa) \x7b return c+light; }\n"
+    code += "    var color = vec3f(0.);\n"
+    code += "    if(planet) \x7b\n"
+    code += "        color = weather(n,ray);\n"
+    code += "    } else \x7b\n"
+    code += "        color = basalt(n,ray,body);\n"
+    code += "    }\n"
+    code += "    return mix(color,c,smoothstep(1.-aa,1.+aa,radius))+light;\n"
+    code += "}\n"
+    return code
+}
+
+// Resolve optical depth and flux separately before applying extinction.
+func skyShader() -> str {
+    var code = surfaceShader()
+    code += "fn row(i:u32)->vec2u \x7b\n"
+    code += "    let core = field[i]*8u+(field[i-1u]+field[i+1u])*7u;\n"
+    code += "    return core+(field[i-2u]+field[i+2u])*4u+field[i-3u]+field[i+3u];\n"
+    code += "}\n"
+    code += "fn occult(eye:vec3f,ray:vec3f)->vec3f \x7b\n"
+    code += "    let a = f.inner[4];\n"
+    code += "    let b = f.outer[4];\n"
+    code += "    let frontA = dot(a.xyz,f.axis.xyz)>0.;\n"
+    code += "    let frontB = dot(b.xyz,f.axis.xyz)>0.;\n"
+    code += "    var c = deepSky(ray)+primary(ray);\n"
+    code += "    if(!frontB) \x7b c = orbitingBody(c,eye,ray,b,false); }\n"
+    code += "    if(!frontA) \x7b c = orbitingBody(c,eye,ray,a,false); }\n"
+    code += "    c = orbitingBody(c,eye,ray,vec4f(0.,0.,0.,1.),true);\n"
+    code += "    if(frontA) \x7b c = orbitingBody(c,eye,ray,a,false); }\n"
+    code += "    if(frontB) \x7b c = orbitingBody(c,eye,ray,b,false); }\n"
+    code += "    return c;\n"
+    code += "}\n"
+    code += "fn exposure(c:vec3f,eye:vec3f,ray:vec3f,pos:vec2f)->vec3f \x7b\n"
+    code += "    let pixel = vec2u(clamp(pos,vec2f(3.),f.sensor.zw-4.));\n"
+    code += "    let w = u32(f.sensor.z);\n"
+    code += "    let i = pixel.y*w+pixel.x;\n"
+    code += "    let middle = row(i)*8u+(row(i-w)+row(i+w))*7u;\n"
+    code += "    let low = middle+(row(i-2u*w)+row(i+2u*w))*4u+row(i-3u*w)+row(i+3u*w);\n"
+    code += "    if(low.x==0u) \x7b return c; }\n"
+    code += "    let dots = vec2f(field[i])/f.gravity.w;\n"
+    code += "    let adjacent = field[i-1u]+field[i+1u]+field[i-w]+field[i+w];\n"
+    code += "    let detail = .56*dots+vec2f(adjacent)*(.11/f.gravity.w);\n"
+    code += "    let soft = vec2f(low)/(1024.*f.gravity.w);\n"
+    code += "    let dust = mix(soft,detail,.14);\n"
+    code += "    let passThrough = exp2(-1.442695*dust.x);\n"
+    code += "    let weighted = dust.y*(1.-passThrough)/max(.0001,dust.x);\n"
+    code += "    let spot = max(0.,detail.y-1.6*detail.x)*.15;\n"
+    code += "    let d = min(11.,eye.y/max(.01,-ray.y));\n"
+    code += "    let p = eye+ray*d;\n"
+    code += "    let r = length(p.xz);\n"
+    code += "    let nearSun = dot(ray,f.sun.xyz);\n"
+    code += "    let forward = .58+.039/max(.022,1.025-nearSun);\n"
+    code += "    let phase = smoothstep(.4,1.,nearSun);\n"
+    code += "    let belt = 1.-smoothstep(1.36,2.81,r);\n"
+    code += "    let pale = vec3f(.49,.591,.66);\n"
+    code += "    let rust = vec3f(1.,.416,.142);\n"
+    code += "    let tint = saturate(.12+.52*belt+.22*phase+.12*sin(6.*r));\n"
+    code += "    let mineral = mix(pale,rust,tint);\n"
+    code += "    let reflected = mineral*weighted*forward;\n"
+    code += "    let cold = vec3f(.065,.117,.159)*(.28+.72*belt)*(1.-passThrough);\n"
+    code += "    return c*passThrough+reflected+cold+vec3f(1.,.87,.67)*spot;\n"
+    code += "}\n"
+    code += "fn glare(loc:vec2f)->vec3f \x7b\n"
+    code += "    let direction = f.sun.xyz;\n"
+    code += "    let z = -dot(f.axis.xyz,direction);\n"
+    code += "    let center = f.sensor.xy+vec2f(dot(direction,f.right.xyz),dot(direction,f.up.xyz))*f.up.w/max(.01,z);\n"
+    code += "    let impact = length(cross(f.axis.xyz,direction))*f.axis.w;\n"
+    code += "    let visible = smoothstep(.96,1.04,impact)*smoothstep(.4,.6,z);\n"
+    code += "    let k = loc-center;\n"
+    code += "    let r = max(.001,length(k));\n"
+    code += "    let flare = .084*exp2(-abs(k.y)*162.)*exp(-abs(k.x)*1.5);\n"
+    code += "    let ghost = exp2(-128.*abs(length(loc+.37*center)-.095));\n"
+    code += "    let veil = .025/(1.+32.*r*r);\n"
+    code += "    return visible*(vec3f(1.,.43,.14)*(flare+veil)+vec3f(.0011,.004,.006)*ghost);\n"
+    code += "}\n"
+    code += "@fragment fn starlight(@builtin(position) frag:vec4f)->@location(0) vec4f \x7b\n"
+    code += "    let local = (2.*frag.xy-f.sensor.zw)*vec2f(1.,-1.)/f.sensor.w;\n"
+    code += "    let q = local-f.sensor.xy;\n"
+    code += "    let eye = f.axis.xyz*f.axis.w;\n"
+    code += "    let ray = normalize(q.x*f.right.xyz+q.y*f.up.xyz-f.up.w*f.axis.xyz);\n"
+    code += "    let bodies = occult(eye,ray);\n"
+    code += "    let color = exposure(bodies,eye,ray,frag.xy)+glare(local);\n"
+    code += "    return vec4f(color,1.);\n"
+    code += "}\n"
+    return code
+}
+
+func lensShader() -> str {
+    var code = fullscreen()
+    code += "@group(0) @binding(0) var radiance:texture_2d<f32>;\n"
+    code += "@group(0) @binding(1) var lens:sampler;\n"
+    code += "@group(0) @binding(2) var glow:texture_2d<f32>;\n"
+    code += "\n"
+    code += "fn colorAt(uv:vec2f)->vec3f \x7b\n"
+    code += "    return textureSampleLevel(radiance,lens,uv,0.).rgb;\n"
+    code += "}\n"
+    code += "fn low(p:vec2f)->vec3f \x7b\n"
+    code += "    let size = vec2f(textureDimensions(radiance,0));\n"
+    code += "    let uv = p/floor(.5*size);\n"
+    code += "    let a = vec2f(.96,.96)/size;\n"
+    code += "    let b = vec2f(a.x,-a.y);\n"
+    code += "    let center = colorAt(uv);\n"
+    code += "    let corners = colorAt(uv+a)+colorAt(uv-a)+colorAt(uv+b)+colorAt(uv-b);\n"
+    code += "    return .32*center+.17*corners;\n"
+    code += "}\n"
+    code += "@fragment fn extract(@builtin(position) frag:vec4f)->@location(0) vec4f \x7b\n"
+    code += "    let c = low(frag.xy);\n"
+    code += "    let level = max(c.r,max(c.g,c.b));\n"
+    code += "    return vec4f(c*smoothstep(.12,.9,level),1.);\n"
+    code += "}\n"
+    code += "@fragment fn downsample(@builtin(position) frag:vec4f)->@location(0) vec4f \x7b\n"
+    code += "    return vec4f(low(frag.xy),1.);\n"
+    code += "}\n"
+    code += "fn scatter(uv:vec2f)->vec3f \x7b\n"
+    code += "    var value = vec3f(0.);\n"
+    code += "    for(var level=0;level<6;level++) \x7b\n"
+    code += "        let r = vec2f(.46,.34)/vec2f(textureDimensions(glow,level));\n"
+    code += "        let a = textureSampleLevel(glow,lens,uv-r,f32(level)).rgb;\n"
+    code += "        let b = textureSampleLevel(glow,lens,uv+r,f32(level)).rgb;\n"
+    code += "        value += (a+b)*(.012+.0018*f32(level));\n"
+    code += "    }\n"
+    code += "    return value;\n"
+    code += "}\n"
+    code += "fn printColor(c:vec3f)->vec3f \x7b\n"
+    code += "    let x = max(c,vec3f(0.));\n"
+    code += "    let value = x*(2.45*x+.032)/(x*(2.37*x+.575)+.14);\n"
+    code += "    let highlight = smoothstep(.58,1.6,max(x.r,max(x.g,x.b)));\n"
+    code += "    let white = dot(value,vec3f(.2126,.7152,.0722));\n"
+    code += "    let pigment = mix(vec3f(white),value,1.109-.177*highlight);\n"
+    code += "    return pow(saturate(pigment),vec3f(.454545));\n"
+    code += "}\n"
+    code += "@fragment fn expose(@builtin(position) frag:vec4f)->@location(0) vec4f \x7b\n"
+    code += "    let size = vec2f(textureDimensions(radiance,0));\n"
+    code += "    let uv = frag.xy/size;\n"
+    code += "    let v = uv-.5;\n"
+    code += "    let r = dot(v,v);\n"
+    code += "    let spread = (1.5*r/size)*v;\n"
+    code += "    let image = vec3f(colorAt(uv+spread).r,colorAt(uv).g,colorAt(uv-spread).b);\n"
+    code += "    let haze = scatter(uv);\n"
+    code += "    let hdr = image+haze;\n"
+    code += "    let dither = fract(52.982*fract(dot(frag.xy,vec2f(.06711056,.00583715))))-.5;\n"
+    code += "    let film = printColor(hdr*(1.-.69*r)*.93);\n"
+    code += "    return vec4f(film+dither*(.00392+.005*film.g),1.);\n"
+    code += "}\n"
+    return code
+}
