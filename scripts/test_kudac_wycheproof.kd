@@ -1,0 +1,1161 @@
+#!/usr/bin/env -S kuda run
+
+// Pure-Kuda official Project Wycheproof (C2SP/wycheproof) verification harness.
+//
+// Parses and executes every vector (valid, invalid, acceptable) across the 6
+// official JSON test suites under testdata/wycheproof/:
+//   1. chacha20_poly1305_test.json           (std.aead Seal/Open)
+//   2. x25519_test.json                      (std.x25519 Shared)
+//   3. ecdsa_secp256r1_sha256_p1363_test.json (std.ec ValidKey + Verify)
+//   4. ecdh_secp256r1_test.json              (strict RFC 5480 SPKI + std.ec ValidKey;
+//                                             std.ec does not expose ECDH Shared)
+//   5. hkdf_sha256_test.json                 (std.tls HkdfExtract + HkdfExpand)
+//   6. hmac_sha256_test.json                 (std.crypto HmacSha256Into)
+//
+// Usage: kuda run scripts/test_kudac_wycheproof.kd
+import (
+    std.aead
+    std.crypto
+    std.ec
+    std.hex
+    std.json
+    std.tls
+    std.x25519
+)
+
+const (
+    DER_SEQ: u8 = 0x30
+    DER_OID: u8 = 0x06
+    DER_BIT_STRING: u8 = 0x03
+    DER_UNCOMPRESSED: u8 = 0x04
+    BYTE_BACKSLASH: u8 = 0x5c
+    BYTE_QUOTE: u8 = 0x22
+)
+
+const OID_EC_PUBLIC_KEY: [7]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+
+const OID_PRIME256V1: [8]u8 = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+
+var fileBuf: [524288]u8
+
+var keyBuf: [128]u8
+
+var ivBuf: [64]u8
+
+var aadBuf: [1024]u8
+
+var msgBuf: [1024]u8
+
+var ctBuf: [1024]u8
+
+var tagBuf: [64]u8
+
+var workBuf: [1040]u8
+
+var origBuf: [1040]u8
+
+var saltBuf: [128]u8
+
+var ikmBuf: [128]u8
+
+var infoBuf: [128]u8
+
+var okmWantBuf: [8200]u8
+
+var okmGotBuf: [8200]u8
+
+var prkBuf: [32]u8
+
+var privBuf: [64]u8
+
+var pubBuf: [4200]u8
+
+var sharedWantBuf: [64]u8
+
+var sharedGotBuf: [64]u8
+
+var sigBuf: [128]u8
+
+var digestBuf: [32]u8
+
+var macBuf: [32]u8
+
+var ecPubOut: [65]u8
+
+struct SuiteCounts {
+    valid: usize,
+    invalid: usize,
+    acceptable: usize,
+    failed: usize,
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func isAllZero(a: []u8) -> bool {
+    for i in 0..a.len {
+        if a[i] != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+func readAllFile(path: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    let f = fs.open_ro(path)
+    guard f.err == 0 else {
+        return 0
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    var total: usize
+    while total < dst.len {
+        let r = fs.pread(fd, total as i64, dst[total..dst.len])
+        guard r.err == 0 else {
+            return 0
+        }
+        let n = r.val as usize
+        if n == 0 {
+            return total
+        }
+        total += n
+    }
+    var probe: [1]u8
+    let extra = fs.pread(fd, total as i64, probe[..])
+    if extra.err != 0 || extra.val != 0 {
+        return 0
+    }
+    return total
+}
+
+struct OptSpan {
+    ok: bool,
+    start: usize,
+    end: usize,
+}
+
+func stripQuotesSpan(data: []u8, sp: OptSpan) -> OptSpan {
+    guard sp.ok && sp.end >= sp.start + 2 && sp.end <= data.len else {
+        return OptSpan.{  }
+    }
+    guard data[sp.start] == BYTE_QUOTE && data[sp.end - 1] == BYTE_QUOTE else {
+        return OptSpan.{  }
+    }
+    let innerStart = sp.start + 1
+    let innerEnd = sp.end - 1
+    for i in innerStart..innerEnd {
+        if data[i] == BYTE_BACKSLASH {
+            return OptSpan.{  }
+        }
+    }
+    return OptSpan.{ ok: true, start: innerStart, end: innerEnd }
+}
+
+func fieldRaw(obj: []u8, key: []u8) -> OptSpan {
+    let sp = match json.Field(obj, key) {
+        Result.Ok(v) => v,
+        _ => {
+            return OptSpan.{  }
+        },
+    }
+    return OptSpan.{ ok: true, start: sp.start, end: sp.end }
+}
+
+func fieldStr(obj: []u8, key: []u8) -> OptSpan {
+    return stripQuotesSpan(obj, fieldRaw(obj, key))
+}
+
+func fieldHex(obj: []u8, key: []u8, mut dst: []mut u8) -> i64 {
+    let sp = fieldStr(obj, key)
+    guard sp.ok else {
+        return -1
+    }
+    return match hex.Decode(obj[sp.start..sp.end], dst) {
+        Result.Ok(n) => n as i64,
+        _ => -1,
+    }
+}
+
+func fieldI64(obj: []u8, key: []u8) -> i64 {
+    let sp = fieldRaw(obj, key)
+    guard sp.ok else {
+        return -1
+    }
+    let raw = obj[sp.start..sp.end]
+    let parsed = match json.ReadI64(raw, 0) {
+        Result.Ok(v) => v,
+        _ => {
+            return -1
+        },
+    }
+    guard parsed.end == raw.len else {
+        return -1
+    }
+    return parsed.val
+}
+
+func hasFlag(obj: []u8, target: []u8) -> bool {
+    let sp = fieldRaw(obj, b"flags")
+    guard sp.ok else {
+        return false
+    }
+    var it = match json.NewArrIter(obj[sp.start..sp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            return false
+        },
+    }
+    while true {
+        let elem = match it.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                return false
+            },
+        }
+        if elem.len == 0 {
+            return false
+        }
+        let s = stripQuotesSpan(elem, OptSpan.{ ok: true, start: 0, end: elem.len })
+        guard s.ok else {
+            return false
+        }
+        if bytesEq(elem[s.start..s.end], target) {
+            return true
+        }
+    }
+    return false
+}
+
+func validateFullJson(data: []u8, suite: str) -> bool uses /io/stderr:wo {
+    let sp = match json.ReadValue(data, 0) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL {}: invalid JSON root", suite)
+            return false
+        },
+    }
+    guard json.SkipWs(data, sp.end) == data.len else {
+        eprintln("FAIL {}: trailing bytes after JSON root", suite)
+        return false
+    }
+    return true
+}
+
+func checkExpectedCount(data: []u8, name: str, c: &SuiteCounts) -> bool uses /io/stderr:wo {
+    let want = fieldI64(data, b"numberOfTests")
+    let got = (c.valid + c.invalid + c.acceptable + c.failed) as i64
+    if want <= 0 || got != want {
+        eprintln("FAIL {}: executed {} tests, numberOfTests={}", name, got, want)
+        return false
+    }
+    return true
+}
+
+func printSuite(name: str, note: str, c: &SuiteCounts) uses /io/stdout:wo, /io/stderr:wo {
+    let total = c.valid + c.invalid + c.acceptable + c.failed
+    if note.len > 0 {
+        println("WYCHEPROOF {}: valid={} invalid={} acceptable={} total={} failed={} ({})", name, c.valid, c.invalid, c.acceptable, total, c.failed, note)
+    } else {
+        println("WYCHEPROOF {}: valid={} invalid={} acceptable={} total={} failed={}", name, c.valid, c.invalid, c.acceptable, total, c.failed)
+    }
+}
+
+func failVec(suite: str, tcId: i64, reason: str) uses /io/stderr:wo {
+    eprintln("FAIL {} tcId={}: {}", suite, tcId, reason)
+}
+
+// ── Strict ASN.1 DER SPKI parser for P-256 (RFC 5480) ───────────────────────
+struct DerTlv {
+    tag: u8,
+    valStart: usize,
+    valEnd: usize,
+    next: usize,
+}
+
+func readDerTlv(data: []u8, pos: usize, out: &mut DerTlv) -> bool {
+    guard pos + 2 <= data.len else {
+        return false
+    }
+    let tag = data[pos]
+    let len0 = data[pos + 1] as usize
+    if len0 < 128 {
+        let vs = pos + 2
+        let ve = vs + len0
+        guard ve <= data.len else {
+            return false
+        }
+        * out = DerTlv.{ tag: tag, valStart: vs, valEnd: ve, next: ve }
+        return true
+    }
+    // Reject indefinite length (0x80) and non-minimal / oversized long-form lengths.
+    guard len0 > 128 && len0 <= 132 else {
+        return false
+    }
+    let nbytes = len0 - 128
+    guard pos + 2 + nbytes <= data.len else {
+        return false
+    }
+    // Minimal DER encoding: first length byte must be non-zero.
+    guard data[pos + 2] != 0 else {
+        return false
+    }
+    var length: usize
+    for i in 0..nbytes {
+        length = (length << 8) | (data[pos + 2 + i] as usize)
+    }
+    // Minimal DER encoding: long form only for lengths >= 128.
+    guard length >= 128 else {
+        return false
+    }
+    let vs = pos + 2 + nbytes
+    guard length <= data.len - vs else {
+        return false
+    }
+    let ve = vs + length
+    * out = DerTlv.{ tag: tag, valStart: vs, valEnd: ve, next: ve }
+    return true
+}
+
+func parseSpkiP256(spki: []u8) -> OptSpan {
+    var outer: DerTlv
+    guard readDerTlv(spki, 0, &mut outer) && outer.tag == DER_SEQ && outer.next == spki.len else {
+        return OptSpan.{  }
+    }
+    var alg: DerTlv
+    guard readDerTlv(spki, outer.valStart, &mut alg) && alg.tag == DER_SEQ && alg.next <= outer.valEnd else {
+        return OptSpan.{  }
+    }
+    var oid1: DerTlv
+    guard readDerTlv(spki, alg.valStart, &mut oid1) && oid1.tag == DER_OID && bytesEq(spki[oid1.valStart..oid1.valEnd], OID_EC_PUBLIC_KEY[..]) else {
+        return OptSpan.{  }
+    }
+    var oid2: DerTlv
+    guard readDerTlv(spki, oid1.next, &mut oid2) && oid2.tag == DER_OID && oid2.next == alg.valEnd && bytesEq(spki[oid2.valStart..oid2.valEnd], OID_PRIME256V1[..]) else {
+        return OptSpan.{  }
+    }
+    var bs: DerTlv
+    guard readDerTlv(spki, alg.next, &mut bs) && bs.tag == DER_BIT_STRING && bs.next == outer.valEnd else {
+        return OptSpan.{  }
+    }
+    let bsLen = bs.valEnd - bs.valStart
+    guard bsLen == 66 && spki[bs.valStart] == 0 && spki[bs.valStart + 1] == DER_UNCOMPRESSED else {
+        return OptSpan.{  }
+    }
+    return OptSpan.{ ok: true, start: bs.valStart + 1, end: bs.valEnd }
+}
+
+// ── 1. ChaCha20-Poly1305 ────────────────────────────────────────────────────
+func runChaCha20Poly1305() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/chacha20_poly1305_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL chacha20_poly1305: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "chacha20_poly1305") else {
+        return false
+    }
+    var c: SuiteCounts
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL chacha20_poly1305: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL chacha20_poly1305: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        if fieldI64(g, b"keySize") != 256 || fieldI64(g, b"tagSize") != 128 {
+            eprintln("FAIL chacha20_poly1305: unexpected group keySize/tagSize")
+            c.failed += 1
+            break
+        }
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let keyLenI = fieldHex(t, b"key", keyBuf[..])
+            let ivLenI = fieldHex(t, b"iv", ivBuf[..])
+            let aadLenI = fieldHex(t, b"aad", aadBuf[..])
+            let msgLenI = fieldHex(t, b"msg", msgBuf[..])
+            let ctLenI = fieldHex(t, b"ct", ctBuf[..])
+            let tagLenI = fieldHex(t, b"tag", tagBuf[..])
+            if !resSp.ok || keyLenI < 0 || ivLenI < 0 || aadLenI < 0 || msgLenI < 0 || ctLenI < 0 || tagLenI < 0 {
+                failVec("chacha20_poly1305", tcId, "decode failed or missing field")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            let keyLen = keyLenI as usize
+            let ivLen = ivLenI as usize
+            let aadLen = aadLenI as usize
+            let msgLen = msgLenI as usize
+            let ctLen = ctLenI as usize
+            let tagLen = tagLenI as usize
+            if ctLen + tagLen > workBuf.len || msgLen + 16 > workBuf.len {
+                failVec("chacha20_poly1305", tcId, "buffer too small")
+                c.failed += 1
+                continue
+            }
+            if bytesEq(resStr, b"valid") {
+                for i in 0..msgLen {
+                    workBuf[i] = msgBuf[i]
+                }
+                for i in 0..16 {
+                    workBuf[msgLen + i] = 0
+                }
+                let sealedOk = aead.Seal(keyBuf[0..keyLen], ivBuf[0..ivLen], aadBuf[0..aadLen], workBuf[0..msgLen + 16])
+                if !sealedOk || ctLen != msgLen || tagLen != 16 || !bytesEq(workBuf[0..ctLen], ctBuf[0..ctLen]) || !bytesEq(workBuf[ctLen..ctLen + 16], tagBuf[0..16]) {
+                    failVec("chacha20_poly1305", tcId, "valid Seal mismatch")
+                    c.failed += 1
+                    continue
+                }
+                let openedOk = aead.Open(keyBuf[0..keyLen], ivBuf[0..ivLen], aadBuf[0..aadLen], workBuf[0..ctLen + 16])
+                if !openedOk || !bytesEq(workBuf[0..msgLen], msgBuf[0..msgLen]) {
+                    failVec("chacha20_poly1305", tcId, "valid Open mismatch")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"invalid") {
+                let totalLen = ctLen + tagLen
+                for i in 0..ctLen {
+                    workBuf[i] = ctBuf[i]
+                    origBuf[i] = ctBuf[i]
+                }
+                for i in 0..tagLen {
+                    workBuf[ctLen + i] = tagBuf[i]
+                    origBuf[ctLen + i] = tagBuf[i]
+                }
+                let openedOk = aead.Open(keyBuf[0..keyLen], ivBuf[0..ivLen], aadBuf[0..aadLen], workBuf[0..totalLen])
+                if openedOk || !bytesEq(workBuf[0..totalLen], origBuf[0..totalLen]) {
+                    failVec("chacha20_poly1305", tcId, "invalid Open accepted or mutated buffer")
+                    c.failed += 1
+                    continue
+                }
+                if ivLen != 12 {
+                    let sealedOk = aead.Seal(keyBuf[0..keyLen], ivBuf[0..ivLen], aadBuf[0..aadLen], workBuf[0..totalLen])
+                    if sealedOk {
+                        failVec("chacha20_poly1305", tcId, "invalid nonce size accepted by Seal")
+                        c.failed += 1
+                        continue
+                    }
+                }
+                c.invalid += 1
+            } else {
+                failVec("chacha20_poly1305", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "chacha20_poly1305", &c)
+    printSuite("chacha20_poly1305", "", &c)
+    return countOk && c.failed == 0
+}
+
+// ── 2. X25519 ───────────────────────────────────────────────────────────────
+func runX25519() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/x25519_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL x25519: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "x25519") else {
+        return false
+    }
+    var c: SuiteCounts
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL x25519: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL x25519: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        let curveSp = fieldStr(g, b"curve")
+        if !curveSp.ok || !bytesEq(g[curveSp.start..curveSp.end], b"curve25519") {
+            eprintln("FAIL x25519: unexpected group curve")
+            c.failed += 1
+            break
+        }
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let privLen = fieldHex(t, b"private", privBuf[..])
+            let pubLen = fieldHex(t, b"public", pubBuf[..])
+            let wantLen = fieldHex(t, b"shared", sharedWantBuf[..])
+            if !resSp.ok || privLen != 32 || pubLen != 32 || wantLen != 32 {
+                failVec("x25519", tcId, "unexpected key length or missing result")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            for i in 0..32 {
+                sharedGotBuf[i] = 0xa5
+            }
+            let ok = x25519.Shared(sharedGotBuf[0..32], privBuf[0..32], pubBuf[0..32])
+            if bytesEq(resStr, b"valid") {
+                if !ok || !bytesEq(sharedGotBuf[0..32], sharedWantBuf[0..32]) {
+                    failVec("x25519", tcId, "valid Shared mismatch")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"acceptable") {
+                let isZero = hasFlag(t, b"ZeroSharedSecret")
+                let isLow = hasFlag(t, b"LowOrderPublic")
+                let isTwist = hasFlag(t, b"Twist")
+                let isNonCanon = hasFlag(t, b"NonCanonicalPublic")
+                if isZero || isLow {
+                    // RFC 8446 §7.4.2: std.x25519 rejects low-order points producing 0.
+                    if ok || !isAllZero(sharedGotBuf[0..32]) {
+                        failVec("x25519", tcId, "low-order / zero-shared-secret point was not rejected")
+                        c.failed += 1
+                        continue
+                    }
+                    c.acceptable += 1
+                } else if isTwist || isNonCanon {
+                    // RFC 7748: std.x25519 masks bit 255 and computes on twist points.
+                    if !ok || !bytesEq(sharedGotBuf[0..32], sharedWantBuf[0..32]) {
+                        failVec("x25519", tcId, "acceptable twist/non-canonical Shared mismatch")
+                        c.failed += 1
+                        continue
+                    }
+                    c.acceptable += 1
+                } else {
+                    failVec("x25519", tcId, "unclassified acceptable flag")
+                    c.failed += 1
+                }
+            } else {
+                failVec("x25519", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "x25519", &c)
+    printSuite("x25519", "low-order rejected per RFC 8446 s7.4.2; twist/non-canonical matched per RFC 7748", &c)
+    return countOk && c.failed == 0
+}
+
+// ── 3. ECDSA P-256 SHA-256 (IEEE P1363 raw r||s) ────────────────────────────
+func runEcdsaP256() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/ecdsa_secp256r1_sha256_p1363_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL ecdsa_p256_p1363: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "ecdsa_p256_p1363") else {
+        return false
+    }
+    var c: SuiteCounts
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL ecdsa_p256_p1363: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL ecdsa_p256_p1363: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        let shaSp = fieldStr(g, b"sha")
+        if !shaSp.ok || !bytesEq(g[shaSp.start..shaSp.end], b"SHA-256") {
+            eprintln("FAIL ecdsa_p256_p1363: unexpected group sha")
+            c.failed += 1
+            break
+        }
+        let pkSp = fieldRaw(g, b"publicKey")
+        guard pkSp.ok else {
+            c.failed += 1
+            break
+        }
+        let pkSlice = g[pkSp.start..pkSp.end]
+        let pkCurveSp = fieldStr(pkSlice, b"curve")
+        if !pkCurveSp.ok || !bytesEq(pkSlice[pkCurveSp.start..pkCurveSp.end], b"secp256r1") {
+            eprintln("FAIL ecdsa_p256_p1363: unexpected publicKey curve")
+            c.failed += 1
+            break
+        }
+        let pkLen = fieldHex(pkSlice, b"uncompressed", pubBuf[..])
+        if pkLen != 65 || !ec.ValidKey(ec.Curve.P256, pubBuf[0..65]) {
+            eprintln("FAIL ecdsa_p256_p1363: group publicKey invalid (len={})", pkLen)
+            c.failed += 1
+            break
+        }
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let msgLenI = fieldHex(t, b"msg", msgBuf[..])
+            let sigLenI = fieldHex(t, b"sig", sigBuf[..])
+            if !resSp.ok || msgLenI < 0 || sigLenI < 0 {
+                failVec("ecdsa_p256_p1363", tcId, "decode failed or missing field")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            let msgLen = msgLenI as usize
+            let sigLen = sigLenI as usize
+            if !crypto.Sha256Into(msgBuf[0..msgLen], digestBuf[..]) {
+                failVec("ecdsa_p256_p1363", tcId, "Sha256Into failed")
+                c.failed += 1
+                continue
+            }
+            var verified = false
+            if sigLen == 64 {
+                verified = ec.Verify(ec.Curve.P256, pubBuf[0..65], digestBuf[0..32], sigBuf[0..32], sigBuf[32..64])
+            }
+            if bytesEq(resStr, b"valid") {
+                if !verified {
+                    failVec("ecdsa_p256_p1363", tcId, "valid signature rejected")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"invalid") {
+                if verified {
+                    failVec("ecdsa_p256_p1363", tcId, "invalid signature accepted")
+                    c.failed += 1
+                    continue
+                }
+                c.invalid += 1
+            } else {
+                failVec("ecdsa_p256_p1363", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "ecdsa_p256_p1363", &c)
+    printSuite("ecdsa_p256_p1363", "", &c)
+    return countOk && c.failed == 0
+}
+
+// ── 4. ECDH P-256 (SPKI DER + ec.ValidKey; no ECDH API in std.ec) ──────────
+func runEcdhP256Keys() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/ecdh_secp256r1_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL ecdh_p256_spki: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "ecdh_p256_spki") else {
+        return false
+    }
+    var c: SuiteCounts
+    var spkiRejInvalid: usize
+    var keyRejInvalid: usize
+    var spkiRejAccept: usize
+    var keyRejAccept: usize
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL ecdh_p256_spki: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL ecdh_p256_spki: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        let curveSp = fieldStr(g, b"curve")
+        let encSp = fieldStr(g, b"encoding")
+        if !curveSp.ok || !bytesEq(g[curveSp.start..curveSp.end], b"secp256r1") || !encSp.ok || !bytesEq(g[encSp.start..encSp.end], b"asn") {
+            eprintln("FAIL ecdh_p256_spki: unexpected group curve/encoding")
+            c.failed += 1
+            break
+        }
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let pubLenI = fieldHex(t, b"public", pubBuf[..])
+            let privLenI = fieldHex(t, b"private", privBuf[..])
+            if !resSp.ok || pubLenI < 0 || privLenI < 0 {
+                failVec("ecdh_p256_spki", tcId, "decode failed or missing field")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            let pubLen = pubLenI as usize
+            let privLen = privLenI as usize
+            var spkiOk = false
+            var accepted = false
+            let ptSp = parseSpkiP256(pubBuf[0..pubLen])
+            if ptSp.ok {
+                spkiOk = true
+                accepted = ec.ValidKey(ec.Curve.P256, pubBuf[ptSp.start..ptSp.end])
+            }
+            if bytesEq(resStr, b"valid") {
+                if !accepted {
+                    failVec("ecdh_p256_spki", tcId, "valid SPKI/point rejected")
+                    c.failed += 1
+                    continue
+                }
+                // Normalize valid private scalar to 32-byte big-endian and verify PublicKey succeeds.
+                var d32: [32]u8
+                if privLen <= 32 {
+                    let off = 32 - privLen
+                    for i in 0..privLen {
+                        d32[off + i] = privBuf[i]
+                    }
+                } else if privLen == 33 && privBuf[0] == 0 {
+                    for i in 0..32 {
+                        d32[i] = privBuf[1 + i]
+                    }
+                } else {
+                    failVec("ecdh_p256_spki", tcId, "unexpected valid private scalar length")
+                    c.failed += 1
+                    continue
+                }
+                if !ec.PublicKey(ec.Curve.P256, d32[..], ecPubOut[..]) {
+                    failVec("ecdh_p256_spki", tcId, "PublicKey failed on valid private scalar")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"invalid") {
+                if accepted {
+                    failVec("ecdh_p256_spki", tcId, "invalid SPKI/point accepted")
+                    c.failed += 1
+                    continue
+                }
+                if !spkiOk {
+                    spkiRejInvalid += 1
+                } else {
+                    keyRejInvalid += 1
+                }
+                c.invalid += 1
+            } else if bytesEq(resStr, b"acceptable") {
+                let isBadAsn = hasFlag(t, b"InvalidAsn")
+                let isCompressed = hasFlag(t, b"CompressedPoint")
+                let isUnnamed = hasFlag(t, b"UnnamedCurve")
+                if !isBadAsn && !isCompressed && !isUnnamed {
+                    failVec("ecdh_p256_spki", tcId, "unclassified acceptable flag")
+                    c.failed += 1
+                    continue
+                }
+                // Strict RFC 5480 DER + uncompressed-only validator rejects non-canonical ASN.1,
+                // compressed points, and explicit unnamed curve parameters.
+                if accepted {
+                    failVec("ecdh_p256_spki", tcId, "strict SPKI validator unexpectedly accepted acceptable vector")
+                    c.failed += 1
+                    continue
+                }
+                if !spkiOk {
+                    spkiRejAccept += 1
+                } else {
+                    keyRejAccept += 1
+                }
+                c.acceptable += 1
+            } else {
+                failVec("ecdh_p256_spki", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "ecdh_p256_spki", &c)
+    printSuite("ecdh_p256_spki", "SPKI DER + ec.ValidKey/PublicKey on valid scalars; std.ec has no ECDH Shared API", &c)
+    println("  ecdh_p256_spki breakdown: invalid(spki_rejected={} validkey_rejected={}) acceptable(spki_rejected={} validkey_rejected={})", spkiRejInvalid, keyRejInvalid, spkiRejAccept, keyRejAccept)
+    return countOk && c.failed == 0
+}
+
+// ── 5. HKDF-SHA256 ──────────────────────────────────────────────────────────
+func runHkdfSha256() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/hkdf_sha256_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL hkdf_sha256: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "hkdf_sha256") else {
+        return false
+    }
+    var c: SuiteCounts
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL hkdf_sha256: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL hkdf_sha256: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let ikmLenI = fieldHex(t, b"ikm", ikmBuf[..])
+            let saltLenI = fieldHex(t, b"salt", saltBuf[..])
+            let infoLenI = fieldHex(t, b"info", infoBuf[..])
+            let okmLenI = fieldHex(t, b"okm", okmWantBuf[..])
+            let sizeI = fieldI64(t, b"size")
+            if !resSp.ok || ikmLenI < 0 || saltLenI < 0 || infoLenI < 0 || okmLenI < 0 || sizeI < 0 || (sizeI as usize) > okmGotBuf.len {
+                failVec("hkdf_sha256", tcId, "decode failed or size out of buffer")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            let ikmLen = ikmLenI as usize
+            let saltLen = saltLenI as usize
+            let infoLen = infoLenI as usize
+            let okmLen = okmLenI as usize
+            let size = sizeI as usize
+            let extOk = tls.HkdfExtract(saltBuf[0..saltLen], ikmBuf[0..ikmLen], prkBuf[..])
+            var expOk = false
+            if extOk {
+                expOk = tls.HkdfExpand(prkBuf[..], infoBuf[0..infoLen], okmGotBuf[0..size])
+            }
+            if bytesEq(resStr, b"valid") {
+                if !extOk || !expOk || okmLen != size || !bytesEq(okmGotBuf[0..size], okmWantBuf[0..size]) {
+                    failVec("hkdf_sha256", tcId, "valid HKDF mismatch")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"invalid") {
+                if !extOk || expOk {
+                    failVec("hkdf_sha256", tcId, "invalid HKDF must extract cleanly and fail HkdfExpand")
+                    c.failed += 1
+                    continue
+                }
+                c.invalid += 1
+            } else {
+                failVec("hkdf_sha256", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "hkdf_sha256", &c)
+    printSuite("hkdf_sha256", "", &c)
+    return countOk && c.failed == 0
+}
+
+// ── 6. HMAC-SHA256 ──────────────────────────────────────────────────────────
+func runHmacSha256() -> bool uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let path = "testdata/wycheproof/hmac_sha256_test.json"
+    let n = readAllFile(path, fileBuf[..])
+    guard n > 0 else {
+        eprintln("FAIL hmac_sha256: cannot read {}", path)
+        return false
+    }
+    let data = fileBuf[0..n]
+    guard validateFullJson(data, "hmac_sha256") else {
+        return false
+    }
+    var c: SuiteCounts
+    let groupsSp = fieldRaw(data, b"testGroups")
+    guard groupsSp.ok else {
+        eprintln("FAIL hmac_sha256: missing testGroups")
+        return false
+    }
+    var gIt = match json.NewArrIter(data[groupsSp.start..groupsSp.end]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL hmac_sha256: bad testGroups")
+            return false
+        },
+    }
+    while true {
+        let g = match gIt.Next() {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        if g.len == 0 {
+            break
+        }
+        let tagBits = fieldI64(g, b"tagSize")
+        let keyBits = fieldI64(g, b"keySize")
+        if tagBits <= 0 || (tagBits % 8) != 0 || (tagBits / 8) > 32 || keyBits < 0 || (keyBits % 8) != 0 {
+            eprintln("FAIL hmac_sha256: unexpected tagSize={} keySize={}", tagBits, keyBits)
+            c.failed += 1
+            break
+        }
+        let tagBytes = (tagBits / 8) as usize
+        let keyBytes = (keyBits / 8) as usize
+        let testsSp = fieldRaw(g, b"tests")
+        guard testsSp.ok else {
+            c.failed += 1
+            break
+        }
+        var tIt = match json.NewArrIter(g[testsSp.start..testsSp.end]) {
+            Result.Ok(v) => v,
+            _ => {
+                c.failed += 1
+                break
+            },
+        }
+        while true {
+            let t = match tIt.Next() {
+                Result.Ok(v) => v,
+                _ => {
+                    c.failed += 1
+                    break
+                },
+            }
+            if t.len == 0 {
+                break
+            }
+            let tcId = fieldI64(t, b"tcId")
+            let resSp = fieldStr(t, b"result")
+            let keyLenI = fieldHex(t, b"key", keyBuf[..])
+            let msgLenI = fieldHex(t, b"msg", msgBuf[..])
+            let tagLenI = fieldHex(t, b"tag", tagBuf[..])
+            if !resSp.ok || keyLenI < 0 || msgLenI < 0 || tagLenI < 0 || (keyLenI as usize) != keyBytes || (tagLenI as usize) != tagBytes {
+                failVec("hmac_sha256", tcId, "decode failed or unexpected tag len")
+                c.failed += 1
+                continue
+            }
+            let resStr = t[resSp.start..resSp.end]
+            let keyLen = keyLenI as usize
+            let msgLen = msgLenI as usize
+            if !crypto.HmacSha256Into(keyBuf[0..keyLen], msgBuf[0..msgLen], macBuf[..]) {
+                failVec("hmac_sha256", tcId, "HmacSha256Into failed")
+                c.failed += 1
+                continue
+            }
+            let eq = crypto.ConstTimeEq(macBuf[0..tagBytes], tagBuf[0..tagBytes])
+            if bytesEq(resStr, b"valid") {
+                if !eq {
+                    failVec("hmac_sha256", tcId, "valid HMAC rejected")
+                    c.failed += 1
+                    continue
+                }
+                c.valid += 1
+            } else if bytesEq(resStr, b"invalid") {
+                if eq {
+                    failVec("hmac_sha256", tcId, "invalid HMAC accepted")
+                    c.failed += 1
+                    continue
+                }
+                c.invalid += 1
+            } else {
+                failVec("hmac_sha256", tcId, "unexpected result value")
+                c.failed += 1
+            }
+        }
+    }
+    let countOk = checkExpectedCount(data, "hmac_sha256", &c)
+    printSuite("hmac_sha256", "", &c)
+    return countOk && c.failed == 0
+}
+
+func main() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    var failed: usize
+    if !runChaCha20Poly1305() {
+        failed += 1
+    }
+    if !runX25519() {
+        failed += 1
+    }
+    if !runEcdsaP256() {
+        failed += 1
+    }
+    if !runEcdhP256Keys() {
+        failed += 1
+    }
+    if !runHkdfSha256() {
+        failed += 1
+    }
+    if !runHmacSha256() {
+        failed += 1
+    }
+    if failed != 0 {
+        eprintln("FAIL test_kudac_wycheproof: {} suite(s) failed", failed)
+        return 1
+    }
+    println("PASS test_kudac_wycheproof: all 6 Wycheproof suites passed")
+    return 0
+}
