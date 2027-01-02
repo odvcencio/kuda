@@ -1,0 +1,388 @@
+pkg scenekit_test
+
+import (
+    "./scenekit.mjs" as sk
+    x.browser
+)
+
+func expect(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func expectThrows(fn: browser.Value, label: str) {
+    let failed = browser.Await(browser.Global().Promise.resolve().then(|| {
+        fn()
+        return false
+    }).catch(|| true))
+    expect(failed, "expected throw: " + label)
+}
+
+func expectRejects(promise: browser.Value, label: str) {
+    let failed = browser.Await(promise.then(|| false, || true))
+    expect(failed, "expected rejection: " + label)
+}
+
+func makeMockDevice() -> browser.Value {
+    let env = browser.Global()
+    let state = browser.Object.{ textures: [], buffers: [], copies: [], submits: 0, maps: 0, unmaps: 0, failRange: false, onMap: null }
+    let makeTexture = |desc: browser.Value| {
+        state.textures.push(desc)
+        return browser.Object.{ desc: desc }
+    }
+    let makeBuffer = |desc: browser.Value| {
+        state.buffers.push(desc)
+        let backing = browser.New(env.ArrayBuffer, desc.size)
+        let buf = browser.Object.{ size: desc.size, usage: desc.usage, mapped: false, mapState: "unmapped", destroyed: false, backing: backing }
+        buf.mapAsync = |mode: browser.Value, offset: browser.Value, size: browser.Value| {
+            state.maps += 1
+            let mapStart = offset ?? 0
+            let mapLen = size ?? (desc.size - mapStart)
+            expect(mapLen % 4 == 0 && mapStart + mapLen <= desc.size, "aligned mapAsync range")
+            buf.mapState = "pending"
+            return env.Promise.resolve().then(|| {
+                buf.mapped = true
+                buf.mapState = "mapped"
+                if state.onMap {
+                    state.onMap()
+                }
+            })
+        }
+        buf.getMappedRange = |offset: browser.Value, size: browser.Value| {
+            if state.failRange {
+                browser.Throw(browser.New(env.Error, "simulated mapped range failure"))
+            }
+            if offset == null {
+                return backing
+            }
+            let len = size ?? (backing.byteLength - offset)
+            return backing.slice(offset, offset + len)
+        }
+        buf.unmap = || {
+            state.unmaps += 1
+            buf.mapped = false
+            buf.mapState = "unmapped"
+        }
+        buf.destroy = || {
+            buf.destroyed = true
+        }
+        return buf
+    }
+    let queue = browser.Object.{ submit: |list: browser.Value| {
+        state.submits += list.length
+    } }
+    let createCommandEncoder = || {
+        return browser.Object.{ copyTextureToBuffer: |src: browser.Value, dst: browser.Value, extent: browser.Value| {
+            state.copies.push(browser.Object.{ src: src, dst: dst, extent: extent })
+            let width = extent[0]
+            let height = extent[1]
+            let stride = dst.bytesPerRow
+            let out = browser.New(env.Uint8Array, dst.buffer.backing)
+            for y in 0..height {
+                for x in 0..width {
+                    let at = y * stride + x * 4
+                    out[at] = (x * 17 + y * 5) % 256
+                    out[at + 1] = (y * 31) % 256
+                    out[at + 2] = 128
+                    out[at + 3] = 255
+                }
+            }
+        }, finish: || browser.Object.{ ok: true } }
+    }
+    return browser.Object.{ state: state, createTexture: makeTexture, createBuffer: makeBuffer, createCommandEncoder: createCommandEncoder, queue: queue }
+}
+
+func installGpuGlobals() -> browser.Value {
+    let env = browser.Global()
+    let prevTex = env.GPUTextureUsage
+    let prevBuf = env.GPUBufferUsage
+    let prevMap = env.GPUMapMode
+    env.GPUTextureUsage = browser.Object.{ COPY_SRC: 1, RENDER_ATTACHMENT: 16, TEXTURE_BINDING: 4 }
+    env.GPUBufferUsage = browser.Object.{ COPY_DST: 8, MAP_READ: 1 }
+    env.GPUMapMode = browser.Object.{ READ: 1 }
+    return browser.Object.{ restore: || {
+        env.GPUTextureUsage = prevTex
+        env.GPUBufferUsage = prevBuf
+        env.GPUMapMode = prevMap
+    } }
+}
+
+func testMathAndVec3() {
+    let m = browser.Global().Math
+    expect(sk.clamp(-2, 0, 1) == 0, "clamp low")
+    expect(sk.clamp(0.4, 0, 1) == 0.4, "clamp mid")
+    expect(sk.clamp(3, 0, 1) == 1, "clamp high")
+    browser.Await(expectThrows(|| sk.clamp(0.5, 2, 1), "inverted clamp bounds"))
+    expect(sk.mix(10, 20, 0) == 10, "mix 0")
+    expect(sk.mix(10, 20, 0.25) == 12.5, "mix 0.25")
+    expect(sk.mix(10, 20, 1) == 20, "mix 1")
+    expect(sk.smoothstep(0, 10, -5) == 0, "smoothstep below")
+    expect(sk.smoothstep(0, 10, 5) == 0.5, "smoothstep mid")
+    expect(sk.smoothstep(0, 10, 15) == 1, "smoothstep above")
+    // Descending edge matching direction.kd ease(158, 96, z).
+    expect(sk.smoothstep(158, 96, 158) == 0, "descending start")
+    expect(sk.smoothstep(158, 96, 127) == 0.5, "descending mid")
+    expect(sk.smoothstep(158, 96, 96) == 1, "descending end")
+    expect(sk.smoothstep(5, 5, 4) == 0, "degenerate below")
+    expect(sk.smoothstep(5, 5, 5) == 1, "degenerate equal")
+    expect(sk.smoothstep(5, 5, 6) == 1, "degenerate above")
+    let d = sk.vec3Diff([5, 3, 1], [2, 1, 4])
+    expect(d[0] == 3 && d[1] == 2 && d[2] == -3, "vec3Diff")
+    let s = sk.vec3AddScaled([1, 2, 3], [2, -1, 4], 0.5)
+    expect(s[0] == 2 && s[1] == 1.5 && s[2] == 5, "vec3AddScaled")
+    let c = sk.vec3Cross([1, 0, 0], [0, 1, 0])
+    expect(c[0] == 0 && c[1] == 0 && c[2] == 1, "vec3Cross")
+    expect(m.abs(sk.vec3Norm([3, 4, 12]) - 13) < 0.000001, "vec3Norm")
+    expect(sk.planeDistance([1, 2, 3], [0, 0, 1, 2]) == 1, "planeDistance positive")
+    expect(sk.planeDistance([2, 0, 0], [1, 0, 0, 5]) == -3, "planeDistance negative")
+    browser.Await(expectThrows(|| sk.vec3Diff([1, 2], [1, 2, 3]), "short vec3"))
+    browser.Await(expectThrows(|| sk.planeDistance([1, 2, 3], [0, 1, 0]), "short plane"))
+}
+
+func testPrng() {
+    let a = sk.makeRng(73939)
+    let b = sk.makeRng(73939)
+    for i in 0..8 {
+        let va = sk.nextRandom(a)
+        let vb = sk.nextRandom(b)
+        expect(va == vb && va > 0 && va < 1, "PRNG deterministic open interval")
+    }
+    let ref = sk.makeRng(73939)
+    let firstSeed = (73939 * 1664525 + 1013904223) % 4294967296
+    expect(sk.nextRandom(ref) == (firstSeed + 0.5) / 4294967296, "whitecaps LCG parity")
+    let neg = sk.makeRng(-1)
+    expect(neg.seed == 4294967295, "negative seed normalized")
+    let nv = sk.nextRandom(neg)
+    expect(nv > 0 && nv < 1, "negative seed produces (0, 1)")
+    browser.Await(expectThrows(|| sk.makeRng(browser.Global().NaN), "NaN seed rejected"))
+}
+
+func testCameraRig() {
+    let base = browser.Object.{ eye: [0, 2, 5], target: [0, 1, 0], lens: 28, stop: 2.8 }
+    let rig = sk.makeCameraRig(base)
+    expect(rig.lens == 28 && rig.stop == 2.8 && rig.exposure == -0.24 && rig.zoom == 1, "initial rig")
+    sk.frameShot(rig, "arrival", [1, 3, 7], [0.5, 1.2, -1], 50, 4)
+    expect(rig.take == "arrival" && rig.eye[0] == 1 && rig.target[2] == -1 && rig.lens == 50 && rig.stop == 4, "frameShot updates rig")
+    // Base template stays isolated from rig mutations.
+    expect(base.eye[0] == 0 && base.lens == 28, "base camera not mutated")
+    sk.applyOffsets(rig, 0.5, 5, 100, -50, 10)
+    expect(rig.panX == 0.5 && rig.panY == 1.4 && rig.truck == 16 && rig.pedestal == -9 && rig.zoom == 3.2, "upper clamps")
+    sk.applyOffsets(rig, -0.2, -10, -40, 25, 0.01)
+    expect(rig.panX == 0.3 && rig.panY == -1.4 && rig.truck == -16 && rig.pedestal == 9 && rig.zoom == 0.19, "lower clamps")
+    browser.Await(expectThrows(|| sk.applyOffsets(rig, 0, 0, 0, 0, 0), "zero zoom rejected"))
+    expect(rig.zoom == 0.19 && rig.panX == 0.3, "failed offset leaves rig unchanged")
+    let beforeToken = rig.token
+    sk.resetRig(rig)
+    expect(rig.panX == 0 && rig.panY == 0 && rig.truck == 0 && rig.pedestal == 0 && rig.zoom == 1, "reset clears offsets")
+    expect(rig.exposure == -0.24 && rig.roll == 0 && rig.shift == 0 && rig.focusM == 0 && rig.pull == null, "reset restores defaults")
+    expect(rig.token == beforeToken + 1 && rig.dirty == true, "reset bumps token")
+    // Base shot framing survives operator reset.
+    expect(rig.take == "arrival" && rig.lens == 50 && rig.eye[0] == 1, "reset preserves shot framing")
+    // Aliased eye/target swap must snapshot inputs before mutating destinations.
+    sk.frameShot(rig, "reverse", rig.target, rig.eye, 35, 4)
+    expect(rig.eye[0] == 0.5 && rig.eye[1] == 1.2 && rig.eye[2] == -1, "aliased reverse eye")
+    expect(rig.target[0] == 1 && rig.target[1] == 3 && rig.target[2] == 7, "aliased reverse target")
+    browser.Await(expectThrows(|| sk.frameShot(rig, "bad", [0, 0, 0], [0, 0, 1], 0, 4), "zero lens rejected"))
+}
+
+func testGpuHelpers() {
+    let env = browser.Global()
+    let restore = installGpuGlobals()
+    defer restore.restore()
+    let device = makeMockDevice()
+    let tex = sk.createHdrTexture(device, 256, 128, 4)
+    expect(tex.desc.format == "rgba16float" && tex.desc.mipLevelCount == 4, "hdr texture descriptor")
+    expect(tex.desc.usage == env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.TEXTURE_BINDING, "hdr texture usage")
+    browser.Await(expectThrows(|| sk.createHdrTexture(device, 8, 8, 5), "too many mip levels"))
+    browser.Await(expectThrows(|| sk.createHdrTexture(device, 0, 8, 1), "zero width"))
+    // Width 4 is not a multiple of 64, so row stride is 256 and 2 rows need 256 + 16 = 272 bytes.
+    let readAligned = sk.createReadbackBuffer(device, 4, 2)
+    expect(readAligned.size == 272, "padded readback size")
+    // Width 64 is already 256-byte aligned (exact width * height * 4).
+    let readExact = sk.createReadbackBuffer(device, 64, 2)
+    expect(readExact.size == 512, "exact readback size")
+    let state = browser.Object.{ frame: browser.New(env.Float32Array, 68) }
+    let draw = |s: browser.Value, step: f64, sec: f64| {
+        s.frame[66] = sec
+        return 68 * 4
+    }
+    let image = browser.Object.{ width: 4, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.COPY_SRC + env.GPUTextureUsage.RENDER_ATTACHMENT }
+    let context = browser.Object.{ getCurrentTexture: || image }
+    let target = browser.Object.{ device: device, context: context, state: state, draw: draw, read: readAligned }
+    let pixels = browser.Await(sk.capturePixels(target, 0.5))
+    expect(pixels.length == 4 * 2 * 4, "packed pixel length")
+    expect(pixels[0] == 0 && pixels[1] == 0 && pixels[2] == 128 && pixels[3] == 255, "row 0 pixel 0")
+    expect(pixels[16] == 5 && pixels[17] == 31 && pixels[18] == 128 && pixels[19] == 255, "row 1 pixel 0 stripped padding")
+    expect(device.state.copies[0].dst.bytesPerRow == 256, "bytesPerRow aligned to 256")
+    expect(device.state.maps == 1 && device.state.unmaps == 1 && !readAligned.mapped, "unmapped after capture")
+    // Odd-sized 513-byte buffer succeeds because mapAsync requests the 4-byte aligned 272-byte range.
+    let oddRead = device.createBuffer(browser.Object.{ size: 513, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let oddTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: oddRead }
+    let oddPixels = browser.Await(sk.capturePixels(oddTarget, 0.6))
+    expect(oddPixels.length == 4 * 2 * 4 && !oddRead.mapped, "odd-sized buffer maps explicit 272-byte range")
+    expect(device.state.maps == 2 && device.state.unmaps == 2, "odd-sized buffer map/unmap balanced")
+    // Missing COPY_SRC on texture or COPY_DST on buffer rejects before draw/mapping.
+    let noCopySrc = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.RENDER_ATTACHMENT } }, state: state, draw: draw, read: readAligned }
+    browser.Await(expectRejects(sk.capturePixels(noCopySrc, 0.6), "missing COPY_SRC usage"))
+    let noCopyDstBuf = device.createBuffer(browser.Object.{ size: 272, usage: env.GPUBufferUsage.MAP_READ })
+    let noCopyDst = browser.Object.{ device: device, context: context, state: state, draw: draw, read: noCopyDstBuf }
+    browser.Await(expectRejects(sk.capturePixels(noCopyDst, 0.6), "missing COPY_DST usage"))
+    expect(device.state.maps == 2 && device.state.unmaps == 2, "no map/unmap on missing copy usage")
+    // BGRA8 padded path swaps blue/red channels into RGBA8 order.
+    let bgraPadded = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "bgra8unorm", usage: env.GPUTextureUsage.COPY_SRC + env.GPUTextureUsage.RENDER_ATTACHMENT } }, state: state, draw: draw, read: readAligned }
+    let bgraPixels = browser.Await(sk.capturePixels(bgraPadded, 0.75))
+    expect(bgraPixels[0] == 128 && bgraPixels[1] == 0 && bgraPixels[2] == 0 && bgraPixels[3] == 255, "bgra padded R/B swapped")
+    expect(bgraPixels[16] == 128 && bgraPixels[17] == 31 && bgraPixels[18] == 5 && bgraPixels[19] == 255, "bgra padded row 1 R/B swapped")
+    expect(device.state.maps == 3 && device.state.unmaps == 3 && !readAligned.mapped, "bgra padded unmapped")
+    // Verify unmap() still runs if getMappedRange throws after mapAsync succeeds.
+    device.state.failRange = true
+    browser.Await(expectRejects(sk.capturePixels(target, 1.0), "getMappedRange failure propagates"))
+    expect(device.state.maps == 4 && device.state.unmaps == 4 && !readAligned.mapped, "unmap ran after failure")
+    device.state.failRange = false
+    // Replacing target.read during mapAsync must still read/unmap the original buffer.
+    let originalRead = sk.createReadbackBuffer(device, 4, 2)
+    let replacementRead = sk.createReadbackBuffer(device, 4, 2)
+    let swapTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: originalRead }
+    device.state.onMap = || {
+        swapTarget.read = replacementRead
+    }
+    let swappedPixels = browser.Await(sk.capturePixels(swapTarget, 1.25))
+    device.state.onMap = null
+    expect(swappedPixels.length == 4 * 2 * 4 && !originalRead.mapped && !replacementRead.mapped, "original buffer unmapped after target.read swap")
+    expect(device.state.maps == 5 && device.state.unmaps == 5, "swap readback map/unmap balanced")
+    // Verify capturePixels preserves `target` as the receiver when invoking draw.
+    var sawReceiver = false
+    let recvTarget = browser.Object.{ device: device, context: context, state: state, read: readAligned }
+    recvTarget.draw = browser.Object.{ call: |recv: browser.Value, s: browser.Value, step: f64, sec: f64| {
+        sawReceiver = recv == recvTarget
+        s.frame[66] = sec
+        return 68 * 4
+    } }
+    let recvPixels = browser.Await(sk.capturePixels(recvTarget, 1.35))
+    expect(sawReceiver && recvPixels.length == 4 * 2 * 4 && !readAligned.mapped, "draw invoked with target receiver")
+    // Unsupported format rejects before draw or mapping.
+    let badFormat = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba16float", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readAligned }
+    browser.Await(expectRejects(sk.capturePixels(badFormat, 1.0), "unsupported texture format"))
+    expect(device.state.maps == 6 && device.state.unmaps == 6, "no map/unmap on unsupported format")
+    // Undersized buffer rejects before mapping or unmapping.
+    let tiny = device.createBuffer(browser.Object.{ size: 16, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let badTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: tiny }
+    browser.Await(expectRejects(sk.capturePixels(badTarget, 1.0), "undersized readback buffer"))
+    expect(device.state.maps == 6 && device.state.unmaps == 6, "no map/unmap on undersized buffer")
+    // Concurrent capture sharing one buffer rejects the second call before submit or unmap.
+    let sharedRead = sk.createReadbackBuffer(device, 4, 2)
+    let sharedTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: sharedRead }
+    let submitsBefore = device.state.submits
+    let firstCapture = sk.capturePixels(sharedTarget, 1.4)
+    let secondCapture = sk.capturePixels(sharedTarget, 1.45)
+    let settled = browser.Await(env.Promise.allSettled([firstCapture, secondCapture]))
+    expect(settled[0].status == "fulfilled" && settled[1].status == "rejected", "second overlapping capture rejected")
+    expect(device.state.submits == submitsBefore + 1 && sharedRead.mapState == "unmapped", "second capture did not submit or corrupt first unmap")
+    expect(device.state.maps == 7 && device.state.unmaps == 7, "overlapping capture map/unmap balanced")
+    // Exact aligned path (64x2) for both rgba8unorm and bgra8unorm.
+    let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
+    let exactPixels = browser.Await(sk.capturePixels(alignedTarget, 1.5))
+    expect(exactPixels.length == 64 * 2 * 4 && exactPixels[0] == 0 && exactPixels[2] == 128, "exact aligned rgba capture")
+    let alignedBgra = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "bgra8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
+    let exactBgraPixels = browser.Await(sk.capturePixels(alignedBgra, 1.75))
+    expect(exactBgraPixels.length == 64 * 2 * 4 && exactBgraPixels[0] == 128 && exactBgraPixels[2] == 0, "exact aligned bgra R/B swapped")
+    expect(device.state.unmaps == 9 && !readExact.mapped, "exact aligned unmapped")
+}
+
+func testTimingAndCadence() {
+    let env = browser.Global()
+    let empty = sk.percentileStats([])
+    expect(empty.count == 0 && empty.mean == 0 && empty.p50 == 0 && empty.p95 == 0 && empty.p99 == 0 && empty.p999 == 0 && empty.max == 0 && empty.within == 0, "empty stats zeros")
+    let raw = [10, 2, 8, 4, 6]
+    let st = sk.percentileStats(raw)
+    // Caller input order must not be mutated.
+    expect(raw[0] == 10 && raw[1] == 2, "percentileStats does not mutate input")
+    expect(st.count == 5 && st.mean == 6 && st.p50 == 6 && st.p95 == 10 && st.p99 == 10 && st.p999 == 10 && st.max == 10 && st.within == 4, "percentileStats values")
+    let signedStats = sk.percentileStats([-0.25, 0.5, 9])
+    expect(signedStats.within == 2, "signed samples count in within matching main.kd")
+    let maxStats = sk.percentileStats([env.Number.MAX_VALUE, env.Number.MAX_VALUE])
+    expect(env.Number.isFinite(maxStats.mean) && maxStats.mean == env.Number.MAX_VALUE && maxStats.within == 0, "percentileStats avoids mean overflow")
+    let max3Stats = sk.percentileStats([env.Number.MAX_VALUE, env.Number.MAX_VALUE, env.Number.MAX_VALUE])
+    expect(env.Number.isFinite(max3Stats.mean) && max3Stats.mean == env.Number.MAX_VALUE, "three MAX_VALUE mean stays finite")
+    browser.Await(expectThrows(|| sk.percentileStats([1, env.NaN, 3]), "NaN sample rejected"))
+    let budget = 1000 / 120
+    expect(sk.onTime(budget + 0.000000005, budget), "within picosecond guard")
+    expect(!sk.onTime(budget + 0.000001, budget), "over budget")
+    expect(!sk.onTime(8, 0), "zero budget fails closed")
+    expect(sk.onTime(-1, budget), "signed delta matches main.kd onTime")
+    expect(!sk.onTime(env.NaN, budget), "NaN delta fails closed")
+    let early = budget / 2
+    expect(sk.dueSlots(-1.8, budget, early, 6) == 1, "early tick within half budget")
+    expect(sk.dueSlots(-1.8, budget, early, 1) == 0, "burst rejected")
+    expect(sk.dueSlots(-2, budget, 1, 6) == 0, "wait on faster clock")
+    expect(sk.dueSlots(2 * budget, budget, early, 25) == 3, "missed slots")
+    expect(sk.dueSlots(0, 0, early, 6) == 0, "zero budget dueSlots")
+    expect(sk.dueSlots(0, env.Number.MIN_VALUE, 0, 0) == 0, "subnormal budget overflow dueSlots")
+    expect(sk.dueSlots(-3, budget, -1, 6) == 0, "negative early dueSlots")
+    for hz in [60, 100, 120, 144, 240] {
+        var next = 0
+        var last = 0
+        var frames = 0
+        var missed = 0
+        let period = 1000 / hz
+        let limit = if period >= budget * 0.99 {
+            budget / 2
+        } else {
+            1
+        }
+        for i in 0..hz {
+            let tick = if hz == 120 && i % 10 == 1 {
+                i * period - 1.8
+            } else {
+                i * period
+            }
+            let due = sk.dueSlots(tick - next, budget, limit, tick - last)
+            if due > 0 {
+                frames += 1
+                missed += due - 1
+                next += due * budget
+                last = tick
+            }
+        }
+        expect(frames == env.Math.min(120, hz) && frames + missed <= 120, "cadence sweep " + hz)
+    }
+    let intervals = browser.New(env.Float64Array, 122).fill(8)
+    expect(sk.slowestWindow(intervals.subarray(0, 119), 120) == null, "partial window null")
+    intervals[120] = 48
+    let win = sk.slowestWindow(intervals, 120)
+    expect(win.first == 1 && win.ms == 1000 && win.fps == 120 && intervals[120] == 48, "slowestWindow boundary")
+    expect(sk.slowestWindow([0, 0, 0], 2).fps == 0, "zero span fps is 0")
+    expect(sk.slowestWindow([env.Number.MIN_VALUE], 1).fps == 0, "subnormal span fps overflow is 0")
+    let roundingSample = browser.New(env.Float64Array, 122).fill(8.58)
+    roundingSample[0] = 8
+    roundingSample[1] = 7.9
+    roundingSample[120] = 7.9
+    roundingSample[121] = 8
+    expect(sk.slowestWindow(roundingSample, 120).first == 0, "slowestWindow preserves main.kd rounding order")
+    expect(sk.slowestWindow([env.Number.MAX_VALUE, env.Number.MAX_VALUE], 1).ms == env.Number.MAX_VALUE, "single-sample MAX_VALUE window does not overflow")
+    browser.Await(expectThrows(|| sk.slowestWindow([env.Number.MAX_VALUE, env.Number.MAX_VALUE], 2), "overflowing multi-sample window rejected"))
+    expect(sk.slowestWindow([8, 8, 8], 0) == null, "zero windowSize null")
+    let timer = sk.makeFrameTimer(budget)
+    expect(sk.recordFrame(timer, 7.5), "record on-time frame")
+    expect(sk.recordFrame(timer, budget + 0.000000005), "record boundary frame")
+    expect(!sk.recordFrame(timer, 12), "record late frame")
+    expect(timer.onTimeCount == 2 && timer.lateCount == 1 && timer.samples.length == 3, "timer counters")
+    expect(sk.percentileStats(timer.samples).max == 12, "timer samples feed percentileStats")
+    browser.Await(expectThrows(|| sk.makeFrameTimer(0), "zero frame budget"))
+    browser.Await(expectThrows(|| sk.recordFrame(timer, -0.5), "negative frame delta"))
+    let hugeTimer = sk.makeFrameTimer(budget)
+    sk.recordFrame(hugeTimer, env.Number.MAX_VALUE)
+    browser.Await(expectThrows(|| sk.recordFrame(hugeTimer, env.Number.MAX_VALUE), "totalMs overflow rejected"))
+    expect(hugeTimer.samples.length == 1 && env.Number.isFinite(hugeTimer.totalMs), "overflow does not mutate timer")
+}
+
+@export("runAll")
+func runAll() {
+    browser.Await(testMathAndVec3())
+    browser.Await(testPrng())
+    browser.Await(testCameraRig())
+    browser.Await(testGpuHelpers())
+    browser.Await(testTimingAndCadence())
+    browser.Global().console.log("PASS scenekit_test")
+}

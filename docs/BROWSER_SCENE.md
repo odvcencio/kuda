@@ -1279,3 +1279,17 @@ The index of refraction `ior` ranges from 1 to 3 and defaults to 1.5. The two fa
 Use this model when the two faces are close together and locally parallel. It omits the lateral shift through a thick slab and the focusing effect of a solid lens.
 
 For explicit buffer ownership, per-instance rows or custom frame scheduling, use [the lower-level renderer](WEB_AND_GFX3D.md#draw-opaque-scene3d-meshes-with-gpu-culling) through `import std.scene3d`.
+
+## Shared live-scene helpers (`bench/scene3d/live/scenekit.kd`)
+
+`bench/scene3d/live/scenekit.kd` (`pkg scenekit`, `import x.browser`) collects the reusable browser-target primitives currently duplicated across the live Scene3D benchmarks (`controls`, `direction`, `pour`, `prism`, `whitecaps`, `tidal`, `study_check`, and `main`). Existing live scenes remain untouched until `feat/browser-geometry-streaming` lands.
+
+| Group | Exports | Notes |
+| --- | --- | --- |
+| Math & Vec3 | `clamp`, `mix`, `smoothstep`, `vec3Diff`, `vec3AddScaled`, `vec3Cross`, `vec3Norm`, `planeDistance` | Matches `controls`, `direction`, `pour`, and `prism` formulas; `smoothstep` supports descending edges (`start > end`) and guards `start == end`. |
+| Deterministic PRNG | `makeRng(seed)`, `nextRandom(rng)` | 32-bit LCG matching `whitecaps.kd`, normalizing negative/non-integer seeds and returning values strictly inside `(0, 1)`. |
+| Camera rig & framing | `makeCameraRig(base)`, `resetRig(rig)`, `frameShot(rig, take, eye, target, lens, stop)`, `applyOffsets(rig, panX, panY, truck, pedestal, zoom)` | Keeps relative operator offsets separate from shot framing using the exact clamp bounds from `controls.kd` (`panY ±1.4`, `truck ±16`, `pedestal ±9`, `zoom [0.19, 3.2]`). |
+| WebGPU texture & readback | `createHdrTexture(device, width, height, levels)`, `createReadbackBuffer(device, width, height)`, `capturePixels(target, seconds)` | Allocates `rgba16float` textures with mip-count validation, sizes readback buffers to `bytesPerRow * (height - 1) + width * 4` (256-byte row alignment), validates `COPY_SRC`/`COPY_DST`/`MAP_READ` usage flags and `rgba8unorm`/`bgra8unorm` (`-srgb`) formats, swaps B/R for BGRA8 into a packed RGBA8 `Uint8Array`, maps the exact byte range, snapshots `target` references before awaiting, and calls `unmap()` via `defer` after `mapAsync` succeeds. |
+| Dock 07 timing & cadence | `percentileStats(values)`, `onTime(deltaMs, budgetMs)`, `dueSlots(elapsed, budget, early, since)`, `slowestWindow(intervals, windowSize)`, `makeFrameTimer(budgetMs)`, `recordFrame(timer, deltaMs)` | Non-mutating `count`/`mean`/`p50`/`p95`/`p99`/`p999`/`max`/`within` stats (all zeros when empty; `within` uses the `1000 / 120` ms budget), picosecond boundary tolerance (`1e-8` ms), fail-closed handling of zero/non-finite budgets and accumulator overflow, and sliding-window FPS with zero-span and overflow guards. |
+
+Unit tests live in `bench/scene3d/live/scenekit_test.kd` (exporting `runAll()`) and cover formulas, determinism, camera clamping/reset/aliasing, mock WebGPU texture/readback/usage/footprint/unmap safety, and timing/cadence edge cases. Build both modules with `kuda build --target=browser` and invoke `runAll()` under Node.
