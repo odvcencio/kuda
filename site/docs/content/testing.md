@@ -83,6 +83,9 @@ Kuda has words for test suites, tables, properties and benchmarks: `unit`, `tabl
 | --- | --- |
 | `kuda test fold.kd` | All tests of this file, also when it is one file of a larger package |
 | `kuda test .` | All tests of the package in this folder |
+| `kuda test ./...` | Run tests recursively across packages (respecting nested `kuda.toml` boundaries) |
+| `kuda test --cell .` | Run each test inside an isolated Linux cell with private filesystem and no network |
+| `kuda test --embed name=path .` | Supply repeatable `@embed_bytes`/`@embed_str` assets directly during test runs |
 | `kuda test --fn fold .` | The tests that reach the function `fold`, also through other functions |
 | `kuda test --changed .` | The tests whose code changed since they last passed |
 | `kuda test --list fold.kd` | None: it prints their names |
@@ -105,11 +108,11 @@ kuda facts hello.kd
 
 ```text
    code   frame      stack  calls  checks  loops  arena  function  [system calls]
-    234     112        152      2       0      1     no  system.printText  [write]
+    208     112        152      2       0      1     no  system.printText  [write]
      82      48        208      1       0      0     no  main.main  [write]
      58      16         32      0       0      0     no  system.sys  [write]
      31      16         32      0       0      0     no  system.readWord  []
-functions=4 code=405 file=754 data=578904 stack=208
+functions=4 code=379 file=730 data=578936 stack=208
 ```
 
 `code` and `frame` are bytes. `stack` is the most that the function and everything below it can need. `checks` counts the tests for indexes, divisions and `assert`.

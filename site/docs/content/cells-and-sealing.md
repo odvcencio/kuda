@@ -123,9 +123,9 @@ Keep three operational limits in mind:
 Attach post-quantum ML-DSA-65 provenance, measured facts (`--facts`), and an optional proof verdict (`--proof`, either `kuda verify --json` or an LRAT `"VERIFIED"` / `"VERIFIED UNSAT"` JSON) during the build so deployers can verify every artifact offline against a pinned public key before running the binary:
 
 ```sh
-kuda verify --json service.kd > service.verify.json
+kuda verify --strict --json service.kd > service.verify.json
 kuda build --seal=strict --facts --proof=service.verify.json --sign-key="$SIGNING_KEY" -o service service.kd
-kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts --require-proof service
+kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-facts --require-proof service
 ```
 
 `kuda verify-receipt` checks that:
@@ -137,7 +137,7 @@ kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBKEY" --require-facts 
 - Optional `--require-ct` and `--require-rt` flags require at least one annotated `@constant_time` or `@realtime` function in the binary.
 - `--json` emits machine-readable output (`proof_sha256`, `proof_verified`; recursive call graphs report `"unbounded"` for `max_stack_bytes`).
 
-For an end-to-end LRAT proof checker built with `--seal=strict --facts`, see [`examples/lrat/README.md`](https://github.com/odvcencio/kuda/blob/main/examples/lrat/README.md).
+For an end-to-end LRAT proof checker built with `--seal=strict --facts` (`17,104 B` ELF, `218.65 MB/s` streaming throughput, `4,728 KiB` peak RSS, `65,540 / 262,144` live clauses with `--stats`), see [`examples/lrat/README.md`](https://github.com/odvcencio/kuda/blob/main/examples/lrat/README.md) and [Fast builds & distribution](/docs/fast-builds-and-distribution). Builds use binary-last 4-file staging (`.proof.json` → `.facts.json` → `.seal.json` → binary) with rollback on detected errors; an abrupt interruption mid-rename can still leave mismatched sidecars.
 
 ## Supervise workers from Kuda with `std.cell`
 

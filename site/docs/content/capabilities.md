@@ -2,7 +2,7 @@
 
 [[toc]]
 
-The words after `uses` say what a function may touch. They are its capabilities: a path that names a resource, and a mode that says how the function may use it. The row of `main` is the one to rely on, because it names everything that the program can touch.
+The words after `uses` say what a function may touch. They are its capabilities: a path that names a resource, and a mode that says how the function may use it. As of `v0.26.0` (`#715`), **every non-hidden function — exported or private — and every callback** must declare its minimal `uses` rows, and `main` must cover everything the whole program reaches.
 
 ```kuda
 pkg main
@@ -26,15 +26,14 @@ area 13.500000
 wrote 5 bytes
 ```
 
-The row of `main` must cover everything that the program reaches, in your own functions and in the libraries. Leave `/fs:rw` out of it, and the build stops with `KD4201`. So the line of `main` tells you what the whole program may do.
+Every missing entry on `main`, on a private helper, on an exported function, or on a callback stops the build with `KD4201`:
 
-The rows of other functions tell you less:
+- `area` has no `uses` row because it performs only pure arithmetic. If it calls `println`, `clock.mono_ns()`, `fs.*`, `net.*`, or `proc.*`, the build fails with `KD4201` until `area` declares that capability.
+- Transitive capabilities propagate through every caller, across packages and callbacks, all the way up to `main`.
+- `[capabilities] allow` in `kuda.toml` enforces a project-wide upper bound (`KD4202`), including capabilities pulled in transitively from imported packages.
+- Functions decorated with `@audited_unsafe` encapsulate `/unsafe/*` capabilities explicitly so review focuses on small audited boundaries.
 
-- A private function may leave out its row, and its needs then pass on to its callers. `area` has no row, and it touches nothing. But it could also print here, because `main` allows that.
-- A function with a row, and every function whose name starts with a capital letter, must cover the rows of the functions that it calls in its package.
-- The compiler does not find every missing entry in such a row. It checks the calls of `net` and some calls of `fs` and `proc`. It accepts a `println` or a `clock.mono_ns()` that the row does not name.
-
-`kuda facts` shows the system calls that each function can reach, whatever its row says. The [specification](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#41-paths-and-modes) has the full rule.
+`kuda facts` also shows the system calls each function can reach at the machine-code level. The [specification](https://github.com/odvcencio/kuda/blob/main/docs/SPEC.md#41-paths-and-modes) §4.1 has the full rule.
 
 ## The resources
 
@@ -179,7 +178,7 @@ A seal checks which calls a program makes, not their arguments. A program with p
 
 ## Pointers and other unsafe code
 
-To read through a raw pointer needs `/unsafe/raw:ro` (`KD4301`). The checker knows three more paths: `/unsafe/ffi` for foreign functions, `/unsafe/mmio` for device memory and `/unsafe/asm` for assembly. Foreign functions themselves do not build in a native program (`KD2415`).
+To read through a raw pointer needs `/unsafe/raw:ro` (`KD4301`). The checker knows three more paths: `/unsafe/ffi` for foreign functions, `/unsafe/mmio` for device memory, and `/unsafe/asm` for assembly. Foreign functions themselves do not build in a native program (`KD2415`). Wrap unavoidable low-level operations in small functions annotated with `@audited_unsafe` so unsafe capability boundaries stay explicit in code review and lockfile audits (`KD4306`).
 
 ## Typed handles for a resource
 

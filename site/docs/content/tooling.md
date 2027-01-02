@@ -20,8 +20,9 @@ The dot is the package in the folder where you are. You can also name one file. 
 
 | Build and run | |
 | --- | --- |
-| `kuda build` | Write a program, a module or a shader to a file: [Compilation targets](/docs/targets) |
+| `kuda build` | Write a program, module or shader (`--jobs=<N>`, `--daemon`, `--seal`, `--facts`, `--proof`): [Compilation targets](/docs/targets) |
 | `kuda run` | Compile a program and start it |
+| `kuda daemon` | Manage the warm Linux CoW fork server (`start`, `stop`, `status`; **2.4×–2.7×** faster warm cached builds, `#720`, `#725`) |
 | `kuda cell-run` | Start a sealed program in a sandbox |
 | `kuda web-build` | Write a WebAssembly module with a page around it |
 | `kuda selena` | Turn a Selena shader into WGSL or Metal, or check a graph of passes |
@@ -29,12 +30,14 @@ The dot is the package in the folder where you are. You can also name one file. 
 
 | Check and test | |
 | --- | --- |
-| `kuda check` | Report errors, and write no program |
+| `kuda check` | Report errors, and write no program (lazy on-demand bundled stdlib checking, `#719`) |
 | `kuda lint` | Report code that is allowed but doubtful (`--strict` adds `KD7015`–`KD7021`) |
-| `kuda test` | Run `test` blocks across a file, package, or recursively with `./...`: [Testing and profiling](/docs/testing) |
-| `kuda verify` | Look for input that breaks a rule: [Verification](/docs/verification) |
+| `kuda test` | Run `test` blocks across a file, package, or recursively with `./...` (`--cell`, `--embed`, `--changed`): [Testing and profiling](/docs/testing) |
+| `kuda verify` | Look for input that breaks a rule (`--strict` fails closed on `UNPROVEN`, `#712`): [Verification](/docs/verification) |
 | `kuda verify-receipt` | Verify a binary's `.kuda.seal` receipt, ML-DSA-65 signature, `--require-facts`, and `--require-proof` digests |
+| `kuda sim` | Run deterministic multi-seed `--tape` simulations |
 | `kuda facts` | Print what each function costs (including `vectors` and `mir_fallback`) |
+| `kuda pprof` | Inspect CPU profiles (and post-release `std.gpu.pprof` WebGPU pass profiles with `--focus NAME`, `#733`) |
 | `kuda tape` | List a recorded run, or compare two |
 
 | Read and learn | |
@@ -142,7 +145,7 @@ report.kd:10:13: KD7018 at byte 123: old is deprecated: use fresh
 
 Run `kuda test ./...` to discover and run tests recursively across packages while respecting nested `kuda.toml` module boundaries (reported explicitly as `SKIP`, with workspace members deduplicated). Add `--require-tests` in CI to fail if the aggregate runnable test count is zero, `--cell` on Linux to run each test inside a fresh isolated cell, or repeatable `--embed name=path` to supply `@embed_bytes`/`@embed_str` assets directly.
 
-Use `scripts/package_selfhost_native.kd --all-platforms` on Linux to cross-build and archive `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` host compiler packages with verified binary headers and `SHA256SUMS`.
+Use `scripts/package_selfhost_native.kd --all-platforms` on Linux to cross-build and archive `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` (including `kuda-selfhost-windows-amd64.zip`, `#724`) with verified binary headers and `SHA256SUMS`, and `scripts/package_dist.kd` for deterministic `.deb`, Homebrew, and WinGet 1.6 manifests ([Fast builds & distribution](/docs/fast-builds-and-distribution)).
 
 `kuda lint` looks at your own functions. Calls of deprecated functions in `std` and in other modules are reported by `kuda check .`, also as `KD7018`.
 
@@ -251,7 +254,7 @@ For exported (capitalized) package-level symbols inside a `kuda.toml` module wor
 
 | Tool | Result |
 | --- | --- |
-| `kuda_check`, `kuda_lint`, `kuda_verify` | Findings with codes and places. `kuda_lint` has the same four rules as the editor |
+| `kuda_check`, `kuda_lint`, `kuda_verify` | Findings with codes and places (`kuda_verify` includes `contracts`: `div_non_zero`, `slice_bounds`, `#712`). `kuda_lint` has the same four rules as the editor |
 | `kuda_fmt` | The text in the standard format |
 | `kuda_symbols` | The declarations |
 | `kuda_api` | A page of the reference |

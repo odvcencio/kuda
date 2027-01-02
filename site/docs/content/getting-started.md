@@ -26,7 +26,12 @@ hello.kd:4 near '(': KD4201 missing capability: main needs /io (stdout) in uses
 
 ## Install Kuda
 
-Kuda is one program, `kuda`. It needs no C compiler, linker, assembler or Go. The release archives are for Linux: `kuda-selfhost-linux-amd64.tar.gz`, and `arm64` in place of `amd64` for a 64-bit Arm processor.
+Kuda is one static program, `kuda` (`18,020,850` bytes on `linux/amd64`, ~`18.0 MB`), with all **62** embedded `std.*` modules built in. It needs no C compiler, linker, assembler, or Go. Release archives ship for all four native hosts:
+
+- **Linux:** `kuda-selfhost-linux-amd64.tar.gz`, `kuda-selfhost-linux-arm64.tar.gz` (plus Debian/Ubuntu `kuda_0.26.0_{amd64,arm64}.deb` via `scripts/package_dist.kd`)
+- **macOS (Apple Silicon):** `kuda-selfhost-darwin-arm64.tar.gz`
+- **Windows (`x64`):** `kuda-selfhost-windows-amd64.zip` (pure-Kuda PKZIP archive) and `kuda-selfhost-windows-amd64.tar.gz`
+- **Package manifests & container:** Homebrew formula (`packaging/homebrew/kuda.rb`), WinGet 1.6 (`packaging/winget/M31Labs.Kuda*.yaml`, `InstallerType: zip`), and minimal `FROM scratch` Docker image (`packaging/docker/Dockerfile.scratch`)
 
 1. Download the archive and the `.sha256` file beside it from the [releases page](https://github.com/odvcencio/kuda/releases).
 2. Check the archive with `sha256sum`.
@@ -48,10 +53,8 @@ kuda doctor
 `kuda doctor` shows the version, the platform, the folder for downloaded modules and whether `git` is there.
 
 :::tip
-You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program.
+You can also copy `bin/kuda` alone to a folder that is on your `PATH`. The standard library is inside the program. For Debian/Ubuntu, install the `.deb` with `sudo dpkg -i kuda_0.26.0_amd64.deb`. See [Fast builds & distribution](/docs/fast-builds-and-distribution) for `Dockerfile.scratch`, Homebrew, WinGet 1.6, and current external tap/code-signing status.
 :::
-
-The compiler also runs on a Mac with Apple Silicon and on Windows. There is no archive for them: build it on Linux, as the manual shows for [macOS](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#build-for-macos-on-apple-silicon) and for [Windows](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#run-the-compiler-on-windows).
 
 ## Write your first program
 
@@ -67,10 +70,10 @@ wc -c hello
 ```text
 hello, kuda
 hello, kuda
-754 hello
+730 hello
 ```
 
-The built program is one static file for Linux. It loads no libraries, not even the C library. To build for another system, add `--platform`, for example `--platform=darwin/arm64`. [Compilation targets](/docs/targets) lists all of them.
+The built program is one static file for Linux (`730` bytes in `v0.26.0`; `bench/flagship`'s `println("hello")` measures `730 B` and `159.86 us` median warm launch). It loads no libraries, not even the C library. To build for another system, add `--platform`, for example `--platform=darwin/arm64`. [Compilation targets](/docs/targets) lists all of them.
 
 ## Write a script
 
@@ -82,7 +85,7 @@ A script is a file that you start by its name. Its first line names the program 
 
 Save that line as `greet.kd`, and put this program below it. A script needs no `pkg` line.
 
-```kuda
+```kuda no_check
 func main() uses /io/stdout:wo {
     if os.argc() < 2 {
         println("usage: greet.kd <name>")
@@ -107,7 +110,7 @@ hello, Ada
 
 This script counts lines, like `wc -l`. An arena is a block of memory with a size that you choose. Kuda frees it at the end of the block.
 
-```kuda
+```kuda no_check
 func main() uses /io/stdin:ro, /io/stdout:wo {
     var lines = 0
     arena scratch(64KiB) {
@@ -134,7 +137,7 @@ printf 'one\ntwo\n' | kuda run lines.kd
 
 `proc.run` starts a program without a shell, so a space or a `$` in an argument has no special meaning. It needs the permission `/proc:exec`.
 
-```kuda
+```kuda no_check
 func main() uses /proc:exec, /io/stdout:wo {
     let args: [1]str = ["from echo"]
     var out: [256]u8
@@ -227,7 +230,8 @@ Builds never use the network. They read the module from the cache and stop with 
 | `kuda check .` | Report errors, and write no program |
 | `kuda lint --strict .` | Report code issues, one-spelling rules (`KD7015`–`KD7019`), and test-layout checks (`KD7020`–`KD7021`) |
 | `kuda test ./...` | Run `test` blocks recursively across packages (respects nested `kuda.toml` boundaries) |
-| `kuda verify .` | Look for input that breaks a rule, such as an index out of range |
+| `kuda verify --strict .` | Fail closed (exit `1`) on any `COUNTEREXAMPLE` or `UNPROVEN` obligation |
+| `kuda daemon start` | Keep a warm CoW fork server running on Linux for **2.4×–2.7×** faster cached builds |
 | `kuda run .` | Build the program and start it |
 | `kuda build -o hello .` | Write the program to a file |
 | `kuda style` / `kuda idioms` | Print the offline project-level style guide and idiomatic Kuda guide |

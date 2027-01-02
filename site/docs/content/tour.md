@@ -504,9 +504,7 @@ area 13.500000
 waited true
 ```
 
-Take `/clock:ro` out of the row of `main`, and the build fails with `KD4201`. So the first line of `main` lists what the whole program may do.
-
-A private function may leave out its row, and its needs then pass on to its callers. So `area` could also print here, because `main` allows it. [Capabilities](/docs/capabilities) has all resources, and says how far you can trust the row of another function.
+Take `/clock:ro` out of either `waited` or `main`, and the build fails with `KD4201`. As of `v0.26.0` (`#715`), **every non-hidden function (exported or private) and callback** must declare its minimal `uses` row — `area` stays pure because it touches no resources. [Capabilities](/docs/capabilities) lists all resources, `KD4202` project allowlists, and `@audited_unsafe`.
 
 ## Packages and constants
 

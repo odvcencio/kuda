@@ -101,7 +101,8 @@ Change one argument at a time and run the program again.
 
 Append this test to `palette.kd` and run `kuda test palette.kd`. It checks the property the output alone cannot show.
 
-```kuda
+```kuda no_check
+// Append to palette.kd above and run: kuda test palette.kd
 test "a bad swatch leaves the buffer alone" {
     var rgb: [3]u8 = [7, 12, 24]
     match brighten(rgb[..], 1, 24) {

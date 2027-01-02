@@ -228,9 +228,9 @@ interval sqrt [1,2] -> [1.000000, 1.414214]
 
 Beyond Kahan/Neumaier sums, Welford variance, quantiles, dot products, FFT/IFFT, convolution, and resampling, `std.sci` includes:
 
-- **Outward-rounded intervals (`Interval64`, `Interval32`)**: IEEE-style directed rounding helpers (`AddDownF64`/`AddUpF64`, `MulDownF64`/`MulUpF64`, `DivDownF64`/`DivUpF64`, `SqrtDownF64`/`SqrtUpF64`), error-free transforms (`TwoSum64`, `TwoProd64`), and `Iv*`/`Iv32*` interval arithmetic.
+- **Certified outward-rounded intervals (`Interval64`, `Interval32`)**: IEEE-style directed rounding helpers (`AddDownF64`/`AddUpF64`, `MulDownF64`/`MulUpF64`, `DivDownF64`/`DivUpF64`, `SqrtDownF64`/`SqrtUpF64`), error-free transforms (`TwoSum64`, `TwoProd64`), `Iv*`/`Iv32*` arithmetic, and `v0.26.0` certified transcendentals (`IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, `IvPow`, tested against 120-digit reference tables in `scripts/test_sci_intervals.kd`, `#713`).
 - **Strided views (`View2DF64`, `View2DF32`, `View3DF64`)**: Bounds-checked indexing, transpose, slicing, and `View2DMatMul` without copying backing buffers.
-- **Reverse-mode AD (`GradTape64`)**: Caller-owned tape (`TapeInit`, `TapeVar`, `TapeConst`, `TapeAdd`, `TapeSub`, `TapeMul`, `TapeDiv`, `TapeSqrt`, `TapeSqr`, `TapeRelu`, `TapeDot`, `TapeBackward`) for exact gradients without heap allocation.
+- **Reverse-mode AD (`GradTape64` and `@grad`)**: Caller-owned runtime tape (`TapeInit`, `TapeVar`, `TapeConst`, `TapeAdd`, `TapeSub`, `TapeMul`, `TapeDiv`, `TapeSqrt`, `TapeSqr`, `TapeRelu`, `TapeDot`, `TapeBackward`) plus compile-time MIR `@grad` / `@grad_of` / `@value_and_grad` (`#670`) — see [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff).
 - **TurboQuant primitives** (formerly `x.turboquant`): `FwhtInplaceF32`, `Pack2bit`/`Pack3bit`/`Pack4bit`, `Unpack*`, `QjlSignDotU64`, and `AdcScoreLut4bit` for compact vector search.
 
 The [standard library](/docs/stdlib#stdsci) chapter and [`/api/std.sci`](/api/std.sci) list every function.

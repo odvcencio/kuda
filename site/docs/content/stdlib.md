@@ -2,7 +2,7 @@
 
 [[toc]]
 
-These modules are inside the compiler. You import one by its name, and there is nothing to download:
+These **62** embedded `std.*` modules (59 registered plus compiler-linked `std.text`, `std.sort`, and `std.crypto`) are inside the compiler. `x.browser` is linked only under `--target=browser`, alongside 7 `--browser=` WebGPU modules in `v0.26.0` (plus `std.gpu.pprof` added post-release in `fb025dea`). You import a module by its name, and there is nothing to download:
 
 ```kuda
 pkg main
@@ -85,7 +85,7 @@ Only the functions that you call end up in your program. Find a declaration by n
 | [`std.mldsa`](/api/std.mldsa) | Sign and check with ML-DSA-65 |
 | [`std.factotum`](/api/std.factotum) | Keep secret keys in one place, and sign and seal with them |
 | [`std.math`](/api/std.math) | Exponentials, logarithms, angles and rounding |
-| [`std.sci`](/api/std.sci) | Statistics, signals, outward-rounded intervals, strided views, reverse-mode AD, and TurboQuant |
+| [`std.sci`](/api/std.sci) | Statistics, signals, certified `Interval64` transcendentals, strided views, reverse-mode AD, and TurboQuant |
 | [`std.math3d`](/api/std.math3d) | Vectors, rotations and matrices |
 | [`std.space`](/api/std.space) | Positions that know their space |
 | [`std.keyframes`](/api/std.keyframes) | Values that change over time, and soft starts and stops |
@@ -129,7 +129,7 @@ Four forms cover nearly all functions:
 
 A signature with `uses /net:rw` says that the function needs the network. One that takes random bytes from the system, such as `uuid.V4`, says `uses /rand:ro`. The functions without such a line only compute.
 
-The line of your `main` must name everything that the program reaches, in your code and in the library. If a right is missing there, the build stops with `KD4201` and names it. A private function of yours without a line passes its needs on to its callers. If you give a function other than `main` a line, the compiler does not find every entry that is missing in it. So read the line of `main` to know what a program can touch. [Capabilities](/docs/capabilities) lists the rights.
+As of `v0.26.0` (`#715`), **every non-hidden function (exported or private) and every callback** must declare its minimal `uses` rows (`KD4201`). Transitive capabilities propagate through every caller up to `main`, and `kuda.toml` allowlists enforce a project-wide upper bound (`KD4202`). [Capabilities](/docs/capabilities) lists all resources and `@audited_unsafe`.
 
 ## Text and data formats
 

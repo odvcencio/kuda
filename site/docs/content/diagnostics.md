@@ -217,7 +217,7 @@ These codes say that a function does not keep what its attribute promises. [Veri
 | `KD2041` | A `@deterministic` function calls one with `@fastmath` | Call another function. |
 | `KD2505` | A `@prove_elided` function still needs a check while it runs | Test the range first, with `if` or `guard`. |
 | `KD2601` | `@requires` or `@ensures` is not a condition about the parameters | Correct it. Put a longer condition in quotes. |
-| `KD2602` | A `@grad` function does not return a floating-point number, or has `uses` | Keep it a plain computation. |
+| `KD2602` | Invalid `@grad` signature, `uses` clause, non-float parameter/return, recursion cycle, or unsupported body | Keep `@grad` pure, arity `1..8`, `f32`/`f64`. |
 | `KD3204` | A `@no_panic` function can stop the program | Check the values first, or return an error. |
 | `KD3402` | Counting or profiling does not work with this code or these flags | Use one at a time, and not with `@realtime`. |
 | `KD3403` | An `@assert_fact` about the machine code is false | The message shows the real number. |
@@ -230,12 +230,12 @@ These codes say that a function does not keep what its attribute promises. [Veri
 
 ## Capabilities
 
-[Capabilities](/docs/capabilities) explains `uses`. The line of `main` must name everything that the program touches, also in its libraries, and the compiler checks all of it. In the line of another function, a missing entry can stay without a message.
+[Capabilities](/docs/capabilities) explains `uses`. As of `v0.26.0` (`#715`), **every non-hidden function (exported or private) and callback** must declare its minimal `uses` row, and `main` must cover the full transitive union.
 
 | Code | What it means | What to do |
 | --- | --- | --- |
 | `KD4200` | This word is not a mode | Use `ro`, `wo`, `rw`, `stat`, `ctl`, `exec` or `none`. |
-| `KD4201` | The `uses` line of `main` does not name everything that the program does. Or another function with a `uses` line does more than the line says | Add the path and mode, or remove the call. |
+| `KD4201` | A function (`main`, exported, private, or callback) does not declare every capability it reaches | Add the path and mode, or remove the call. |
 | `KD4202` | The program needs a capability that `kuda.toml` does not allow | Add it to `allow` after a look at the code that needs it. |
 | `KD4301` | A raw pointer needs `/unsafe/raw` | Use a slice or a reference, or declare it. |
 | `KD4302` | A call of a C function needs `/unsafe/ffi:ctl` | Declare it in one small function. |

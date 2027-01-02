@@ -286,6 +286,9 @@ let done = browser.Await(render.capture(world, browser.Object.{ samples: 64, bou
 
 ## Related chapters
 
+Five live 1440p WebGPU browser benchmarks — **Dock 07**, **High Pass**, **Whitecaps**, **Cut Glass**, and **Tidal Lock** — run directly in the browser with no external assets via `bench/scene3d/live/preview`. Post-`v0.26.0` on `origin/main` (`fb025dea` / `#733` and `1abb4dc8` / `#734`), all five export downloadable WebGPU pass `pprof` profiles inspected with `kuda pprof top --focus NAME`.
+
+- [Profiling, facts & replay](/docs/profiling-and-replay#profile-webgpu-render-and-compute-passes) — capturing and inspecting WebGPU pass `pprof` profiles (`std.gpu.pprof`)
 - [3D scenes hub](/docs/scene3d) — packetized `std.scene3d` updates and KGPU v2 replay
 - [Camera and film](/docs/camera-and-film) — `std.camera` rig, WebAssembly bridge, and `std.color`
 - [Selena pass graphs](/docs/selena-graphs) — full multi-pass `--target=webgpu` graphs
