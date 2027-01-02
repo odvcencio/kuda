@@ -1,20 +1,20 @@
 # The Kuda website
 
-The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` with [Shimu](https://github.com/odvcencio/shimu) (`v0.11.0`) powering the web framework layer (API catalog/search, SEO head metadata, syntax highlighting, auth/CSRF, rate limiting, and static file serving). Kuda itself owns all 3D rendering, Selena shaders, and WebGPU/native GPU scenes with zero external dependencies. Open `/docs` to browse all 46 handbook chapters across 7 groups, use `/docs/search` to search both guides and API symbols without JavaScript, try snippets in the playground, or inspect `/sitemap.xml` and `/robots.txt`. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
+The [Kuda site](https://kuda.m31labs.dev) runs on `std.http` with [Shimu](https://github.com/odvcencio/shimu) (`v0.11.0`) powering the web framework layer (API catalog/search, SEO head metadata, syntax highlighting, auth/CSRF, rate limiting, and static file serving). Kuda itself owns all 3D rendering, Selena shaders, and WebGPU/native GPU scenes with zero external dependencies. Open `/docs` to browse all 49 handbook chapters across 7 groups, use `/docs/search` to search both guides and API symbols without JavaScript, try 16 presets across 8 compiler modes (`check`, `verify`, `verify-strict`, `facts`, `fmt`, `run`, `bin`, `wasm32`) in the playground, run five live 1440p WebGPU benchmarks with downloadable pass `pprof` profiles at `/benchmarks`, or inspect `/sitemap.xml` and `/robots.txt`. Use `/api?q=TrimAscii` to jump from a search result to a declaration in `std.text`.
 
 ## Where the reference comes from
 
 | Route | Build input |
 | --- | --- |
-| `/benchmarks`, `/bench/` | [WebGPU benchmark controls and player](../bench/scene3d/live/README.md) |
-| `/docs`, `/docs/<slug>` | 46 chapters across 7 groups in `docs/docs.kd` (42 Markdown++ chapters in `docs/content/` plus 4 embedded references) |
-| `/docs/search?q=<term>` | Server-rendered unified search across all 46 handbook chapters and all loaded `/api` packages & symbols |
+| `/benchmarks`, `/bench/` | [WebGPU benchmark controls and player](../bench/scene3d/live/README.md) (5 scenes at 2560 × 1440 with opt-in downloadable pass `pprof` profiles) |
+| `/docs`, `/docs/<slug>` | 49 chapters across 7 groups in `docs/docs.kd` (45 Markdown++ chapters in `docs/content/` plus 4 embedded references) |
+| `/docs/search?q=<term>` | Server-rendered unified search across all 49 handbook chapters and all loaded `/api` packages & symbols |
 | `/docs/spec` | The language specification in [docs/SPEC.md](../docs/SPEC.md) |
 | `/docs/grammar` | The EBNF summary from the specification and the parser productions in [grammar/kuda.rules](../grammar/kuda.rules) |
 | `/docs/idioms` | The same [guide](../docs/IDIOMATIC_KUDA.md) as `kuda idioms` and `kuda api idioms` |
 | `/docs/style` | The same [project-level style guide](../docs/KUDA_STYLE_GUIDE.md) as `kuda style` and `kuda api style` |
 | `/api`, `/api/std.selena` | `kuda doc --json` on the standard and extension libraries bundled by [native.libs](../kudac/standalone/native.libs) |
-| `/sitemap.xml`, `/robots.txt` | Dynamically emitted XML sitemap covering `/`, `/docs`, all 46 chapters, `/api`, all loaded packages, `/playground`, `/benchmarks`, `/scene3d`, and `/scene3d/classic` |
+| `/sitemap.xml`, `/robots.txt` | Dynamically emitted XML sitemap covering `/`, `/docs`, all 49 chapters, `/api`, all loaded packages, `/playground`, `/benchmarks`, `/scene3d`, and `/scene3d/classic` |
 
 Run `kuda run scripts/language.kd` in this directory to regenerate the four embedded references. Rebuild the server to pick up their contents. To refresh library declarations, run `kuda run scripts/reference.kd` and restart the server. Both commands run as part of the full build below.
 
@@ -45,8 +45,8 @@ These rules keep the samples correct:
 | `main.kd`, `server/server.kd` | The program and its pages |
 | `server/exec.kd` | The playground: which command it runs, and what it refuses |
 | `pages/views.kdm`, `pages/render.kd` | The text, SEO head metadata (`shimu/web/seo`), sitemap/robots, and HTML of the landing page, playground and 3D pages |
-| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The 46-chapter / 7-group guide registry, articles, unified Docs+API search, mobile drawer, and package views |
-| `presets/presets.kd` | The sample programs of the playground |
+| `docs/docs.kd`, `docs/content/`, `pages/reference.kd` | The 49-chapter / 7-group guide registry, articles, unified Docs+API search, mobile drawer, and package views |
+| `presets/presets.kd` | The 16 sample programs of the playground (including `@grad_of`/`@value_and_grad`, strict `@requires`/`@ensures`, and certified `Interval64` transcendentals) |
 | `../examples/selena/stream/`, `server/selena.kd` | The Parallax WebGPU graph, geometry generator, camera and HTTP range handler |
 | `scene/classic/client.kd`, `scene/host.kd` | WebAssembly frame writer and Kuda browser host for the four classic KGPU scenes |
 | `scene/highlight.kd` | WebAssembly syntax highlighter for the playground |
@@ -121,7 +121,8 @@ The text does not name the current version of Kuda, so a release does not change
 ## Build
 
 Build the compiler from this checkout first with `kuda run build.kd -- build`
-at the repository root. Then run these commands from `site/` on Linux.
+at the repository root (the benchmark player imports `std.gpu.pprof`, added
+after the `v0.26.0` tag). Then run these commands from `site/` on Linux:
 
 ```sh
 export KUDA_BIN="$PWD/../dist/kuda"
@@ -160,9 +161,12 @@ All five scenes render at 2560 × 1440 at every window size.
 
 Select **Watch scene** for untimed playback. Run 6 seconds for a quick
 check, 54 seconds for a longer sample or 2 minutes to look for stalls.
-Save the JSON after a run to compare timings. The
+Save the JSON after a run to compare timings. All five scenes also support
+opt-in WebGPU pass profiling (`?pprof` or **Profile GPU** on a timed result)
+with downloadable `pprof` files for `kuda pprof top`. The
 [measurement guide](../bench/scene3d/live/README.md#check-frame-pacing)
-explains how to compare browser callbacks with GPU submissions.
+explains how to compare browser callbacks with GPU submissions and read GPU
+pass profiles.
 
 To serve just the benchmarks, run these commands from `site/` with
 `KUDA_BIN` set as above. Choose a directory that does not exist yet.
@@ -198,7 +202,7 @@ models or texture inputs.
 
 ## The playground
 
-The playground runs the real compiler on text from strangers. These limits are in `server/server.kd` and `server/exec.kd`:
+The playground runs the real compiler on text from strangers across 8 modes: `check`, `verify`, `verify-strict` (`kuda verify --strict --json`), `facts` (`kuda facts`), `fmt`, `run`, `bin`, and `wasm32`. These limits are in `server/server.kd` and `server/exec.kd`:
 
 - The source has at most 8 KiB, and the output 4 KiB.
 - The compiler and the program have 2,500 milliseconds together.
