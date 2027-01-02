@@ -375,8 +375,8 @@ func fnCacheModeAllowed() -> bool {
     if tracingProtocol != 0 || protocolCount != 0 {
         return false
     }
-    // Windows has no MIR emitter yet (mirRefuses); iOS stays fail-closed.
-    if windows || ios {
+    // iOS stays fail-closed.
+    if ios {
         return false
     }
     return true
@@ -1452,6 +1452,39 @@ func fnBlobCapture(f: usize, from: Mark, keySha: []u8, mut out: []mut u8) -> usi
         if !fnArm64ScanPcRels(from, codeLen, nChecks) {
             return 0
         }
+    } else if windows {
+        // peDescriptors walks texts[] in interning order rather than referenced[]
+        // order. Only cache when all distinct literals (both existing and newly
+        // interned) are first referenced in strictly ascending slot order with
+        // no unreferenced new gaps, so replay preserves descriptor order even if
+        // an earlier function drops a previously shared literal.
+        var expectedNew = fnCacheSavedTextCount + 1
+        var maxSeenTid: usize
+        for j in from.references..references {
+            let tid = referenced[j].text
+            if tid == expectedNew {
+                expectedNew += 1
+            } else if tid > expectedNew {
+                return 0
+            }
+            if tid < maxSeenTid {
+                var seen = false
+                for p in from.references..j {
+                    if referenced[p].text == tid {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    return 0
+                }
+            } else {
+                maxSeenTid = tid
+            }
+        }
+        if expectedNew <= textCount {
+            return 0
+        }
     }
     let nPcRels = fnBlobPcRelCount
     if nLinks > FnMaxLinks || nTexts > FnMaxTextRefs || nVals > FnMaxValueRefs || nPcRels > FnMaxPcRels || nChecks > FnMaxChecks || nEdges > FnMaxEdges {
@@ -1757,6 +1790,31 @@ func fnBlobValidate(blob: []u8, expectedKey: []u8) -> bool {
     let wantSum = fnGetU64(blob, 288)
     if fnBlobChecksum(blob) != wantSum {
         return false
+    }
+    let bStackFrame = fnGetU64(blob, 200)
+    let bOwnFrame = fnGetU64(blob, 208)
+    let bSavedMask = fnGetU64(blob, 216)
+    if bOwnFrame > 0x10000000u64 {
+        return false
+    }
+    if arm64 {
+        var allowedArm: u64 = 0x5ff80000u64 // x19..x28 + x30 (link register)
+        if parallel {
+            allowedArm = 0x5ff00000u64 // exclude x19 (worker record)
+        }
+        if bStackFrame != bOwnFrame || (bOwnFrame & 15u64) != 0u64 || (bSavedMask & ~allowedArm) != 0u64 {
+            return false
+        }
+    } else {
+        var allowedSaved: u64 = 0xf028u64 // rbx, rbp, r12, r13, r14, r15
+        if windows && parallel {
+            allowedSaved = 0x3028u64 // exclude r14 (worker record) and r15 (image base)
+        } else if windows || parallel {
+            allowedSaved = 0x7028u64 // exclude r15
+        }
+        if bStackFrame != bOwnFrame + 8u64 || (bOwnFrame & 7u64) != 0u64 || (bSavedMask & ~allowedSaved) != 0u64 {
+            return false
+        }
     }
     if arm64 {
         let capPC = fnGetU64(blob, FnBlobHdrLen + RightWords * 8)
