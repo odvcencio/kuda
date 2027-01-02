@@ -176,7 +176,7 @@ Run these commands with the standalone compiler. Each accepts `--json`.
 | `kuda acid main.kd:12` | The function at line 12, its callers before inlining, and its permissions |
 | `kuda explain --caps main.kd` | Functions and the capabilities they use |
 | `kuda fix main.kd` | Proposed missing `uses` row for `main` plus conservative `KD7015` (compound ops) and `KD7019` (redundant scalar zero-init) auto-remediation |
-| `kuda pprof top -n 10 app.prof` | The ten largest samples in a CPU profile. Add `--cum` to count time in callees |
+| `kuda pprof top -n 10 app.prof` | The ten most expensive CPU functions or WebGPU passes. Add `--cum` for inclusive time or `--focus NAME` to select stacks with an exact frame name. See [profiling](PROFILING.md). |
 | `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
 | `kuda verify-receipt --require-signed --pubkey "$PUBKEY" --require-facts app` | Whether the ML-DSA-65 signature matches a pinned trusted key and `app.facts.json` (regular file verified by `/proc/self/fd/<fd>` `(dev, ino)` identity, 16 MiB limit) matches the embedded digest. Also supports `--require-ct` and `--require-rt`. See [the manual](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |
 
