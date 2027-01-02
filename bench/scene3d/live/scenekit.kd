@@ -1,0 +1,433 @@
+// Shared browser-target primitives extracted from the live Scene3D benchmarks
+// (controls, direction, pour, prism, whitecaps, tidal, study_check, main).
+// Existing live scenes remain untouched until geometry streaming lands.
+pkg scenekit
+
+import x.browser
+
+const (
+    LcgMultiplier: f64 = 1664525
+    LcgIncrement: f64 = 1013904223
+    LcgModulus: f64 = 4294967296
+    DefaultExposureAbs: f64 = 0.24
+    DefaultLensMm: f64 = 35
+    DefaultStop: f64 = 4
+    MaxPanY: f64 = 1.4
+    MaxTruck: f64 = 16
+    MaxPedestal: f64 = 9
+    MinZoom: f64 = 0.19
+    MaxZoom: f64 = 3.2
+    HdrTextureFormat = "rgba16float"
+    ReadbackStepHz: f64 = 120
+    ReadbackTimeSlot: f64 = 66
+    ReadbackTimeTolerance: f64 = 0.00001
+    ReadbackBytesPerRowAlign: f64 = 256
+    BoundaryEpsilonMs: f64 = 0.00000001
+)
+
+func require(ok: browser.Value, message: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, message))
+    }
+}
+
+func requireVec3(v: browser.Value, label: str) {
+    let isFinite = browser.Global().Number.isFinite
+    require(v && v.length >= 3 && isFinite(v[0]) && isFinite(v[1]) && isFinite(v[2]), label + " must have 3 finite coordinates")
+}
+
+func requireDimension(value: f64, label: str) {
+    require(browser.Global().Number.isSafeInteger(value) && value > 0, label + " must be a positive safe integer")
+}
+
+func readbackRowStride(width: f64) -> f64 {
+    requireDimension(width, "readback width")
+    let unpadded = width * 4
+    let stride = browser.Global().Math.ceil(unpadded / ReadbackBytesPerRowAlign) * ReadbackBytesPerRowAlign
+    require(browser.Global().Number.isSafeInteger(stride) && stride >= unpadded, "readback row stride overflow")
+    return stride
+}
+
+func normalizeSeed(seed: f64) -> f64 {
+    let env = browser.Global()
+    require(env.Number.isFinite(seed), "PRNG seed must be finite")
+    let floored = env.Math.floor(seed)
+    return ((floored % LcgModulus) + LcgModulus) % LcgModulus
+}
+
+// ---------------------------------------------------------------------------
+// Math & Vec3
+// ---------------------------------------------------------------------------
+// Clamp x to [low, high]. Rejects inverted or non-finite bounds.
+@export("clamp")
+func clamp(x: f64, low: f64, high: f64) -> f64 {
+    let env = browser.Global()
+    let m = env.Math
+    require(env.Number.isFinite(low) && env.Number.isFinite(high) && low <= high, "invalid clamp bounds")
+    return m.max(low, m.min(high, x))
+}
+
+// Linear interpolation matching direction.kd mix(a, b, u).
+@export("mix")
+func mix(a: f64, b: f64, u: f64) -> f64 {
+    return a + (b - a) * u
+}
+
+// Cubic Hermite ramp matching direction.kd ease and pour.kd ramp.
+// Supports descending edges (start > end) and avoids division by zero when start == end.
+@export("smoothstep")
+func smoothstep(start: f64, end: f64, t: f64) -> f64 {
+    let env = browser.Global()
+    let m = env.Math
+    require(env.Number.isFinite(start) && env.Number.isFinite(end), "smoothstep edges must be finite")
+    let span = end - start
+    if span == 0 {
+        return if t >= end {
+            1
+        } else {
+            0
+        }
+    }
+    let u = m.max(0, m.min(1, (t - start) / span))
+    return u * u * (3 - 2 * u)
+}
+
+@export("vec3Diff")
+func vec3Diff(a: browser.Value, b: browser.Value) -> browser.Value {
+    requireVec3(a, "vec3 a")
+    requireVec3(b, "vec3 b")
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+@export("vec3AddScaled")
+func vec3AddScaled(a: browser.Value, b: browser.Value, t: f64) -> browser.Value {
+    requireVec3(a, "vec3 a")
+    requireVec3(b, "vec3 b")
+    require(browser.Global().Number.isFinite(t), "scale factor must be finite")
+    return [a[0] + b[0] * t, a[1] + b[1] * t, a[2] + b[2] * t]
+}
+
+@export("vec3Cross")
+func vec3Cross(a: browser.Value, b: browser.Value) -> browser.Value {
+    requireVec3(a, "vec3 a")
+    requireVec3(b, "vec3 b")
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+@export("vec3Norm")
+func vec3Norm(a: browser.Value) -> f64 {
+    requireVec3(a, "vec3 a")
+    return browser.Global().Math.hypot(a[0], a[1], a[2])
+}
+
+// Signed plane distance matching prism.kd separation(p, plane): n . p - d.
+@export("planeDistance")
+func planeDistance(p: browser.Value, plane: browser.Value) -> f64 {
+    let isFinite = browser.Global().Number.isFinite
+    requireVec3(p, "point")
+    require(plane && plane.length >= 4 && isFinite(plane[0]) && isFinite(plane[1]) && isFinite(plane[2]) && isFinite(plane[3]), "plane must have 4 finite coefficients")
+    return plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] - plane[3]
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic PRNG (32-bit LCG matching whitecaps.kd)
+// ---------------------------------------------------------------------------
+@export("makeRng")
+func makeRng(seed: f64) -> browser.Value {
+    return browser.Object.{ seed: normalizeSeed(seed) }
+}
+
+// Advance the 32-bit LCG and return a value strictly inside (0, 1).
+@export("nextRandom")
+func nextRandom(rng: browser.Value) -> f64 {
+    require(rng, "PRNG state is required")
+    let current = normalizeSeed(rng.seed)
+    let next = ((current * LcgMultiplier + LcgIncrement) % LcgModulus + LcgModulus) % LcgModulus
+    rng.seed = next
+    return (next + 0.5) / LcgModulus
+}
+
+// ---------------------------------------------------------------------------
+// Camera rig & shot framing (matching controls.kd and direction.kd)
+// ---------------------------------------------------------------------------
+@export("makeCameraRig")
+func makeCameraRig(base: browser.Value) -> browser.Value {
+    let isFinite = browser.Global().Number.isFinite
+    let src = base ?? browser.Object.{  }
+    var eye = [0, 0, 0]
+    if src.eye {
+        requireVec3(src.eye, "camera base eye")
+        eye = [src.eye[0], src.eye[1], src.eye[2]]
+    }
+    var target = [0, 0, 0]
+    if src.target {
+        requireVec3(src.target, "camera base target")
+        target = [src.target[0], src.target[1], src.target[2]]
+    }
+    let lens = src.lens ?? DefaultLensMm
+    let stop = src.stop ?? DefaultStop
+    require(isFinite(lens) && lens > 0, "camera base lens must be finite and positive")
+    require(isFinite(stop) && stop > 0, "camera base stop must be finite and positive")
+    return browser.Object.{ cam: src, take: src.take ?? null, eye: eye, target: target, lens: lens, stop: stop, panX: 0, panY: 0, truck: 0, pedestal: 0, zoom: 1, glass: 1, aperture: 1, exposure: -DefaultExposureAbs, roll: 0, shift: 0, focusM: 0, pull: null, token: 0, dirty: true }
+}
+
+// Reset relative operator offsets matching controls.kd reset(s) without erasing base shot framing.
+@export("resetRig")
+func resetRig(rig: browser.Value) -> browser.Value {
+    require(rig, "camera rig is required")
+    let prevToken = if browser.Global().Number.isFinite(rig.token) {
+        rig.token
+    } else {
+        0
+    }
+    rig.panX = 0
+    rig.panY = 0
+    rig.truck = 0
+    rig.pedestal = 0
+    rig.zoom = 1
+    rig.glass = 1
+    rig.aperture = 1
+    rig.exposure = -DefaultExposureAbs
+    rig.roll = 0
+    rig.shift = 0
+    rig.focusM = 0
+    rig.pull = null
+    rig.token = prevToken + 1
+    rig.dirty = true
+    return rig
+}
+
+// Update the shot label, eye, target, lens and stop matching direction.kd frame(...).
+@export("frameShot")
+func frameShot(rig: browser.Value, take: str, eye: browser.Value, target: browser.Value, lens: f64, stop: f64) -> browser.Value {
+    let isFinite = browser.Global().Number.isFinite
+    require(rig && rig.eye && rig.target && rig.eye.length >= 3 && rig.target.length >= 3, "camera rig requires eye and target vectors")
+    requireVec3(eye, "shot eye")
+    requireVec3(target, "shot target")
+    require(isFinite(lens) && lens > 0, "lens focal length must be finite and positive")
+    require(isFinite(stop) && stop > 0, "aperture stop must be finite and positive")
+    rig.take = take
+    rig.eye[0] = eye[0]
+    rig.eye[1] = eye[1]
+    rig.eye[2] = eye[2]
+    rig.target[0] = target[0]
+    rig.target[1] = target[1]
+    rig.target[2] = target[2]
+    rig.lens = lens
+    rig.stop = stop
+    rig.dirty = true
+    return rig
+}
+
+// Apply relative operator deltas using the exact clamp bounds from controls.kd.
+// Validates all inputs before mutating the rig.
+@export("applyOffsets")
+func applyOffsets(rig: browser.Value, panX: f64, panY: f64, truck: f64, pedestal: f64, zoom: f64) -> browser.Value {
+    let isFinite = browser.Global().Number.isFinite
+    require(rig, "camera rig is required")
+    require(isFinite(panX) && isFinite(panY) && isFinite(truck) && isFinite(pedestal) && isFinite(zoom) && zoom > 0, "camera offsets must be finite with positive zoom")
+    rig.panX += panX
+    rig.panY = clamp(rig.panY + panY, -MaxPanY, MaxPanY)
+    rig.truck = clamp(rig.truck + truck, -MaxTruck, MaxTruck)
+    rig.pedestal = clamp(rig.pedestal + pedestal, -MaxPedestal, MaxPedestal)
+    rig.zoom = clamp(rig.zoom * zoom, MinZoom, MaxZoom)
+    rig.dirty = true
+    return rig
+}
+
+// ---------------------------------------------------------------------------
+// WebGPU texture & pixel-readback helpers (matching tidal.kd & study_check.kd)
+// ---------------------------------------------------------------------------
+// Allocate an rgba16float render-attachment texture with mip validation.
+@export("createHdrTexture")
+func createHdrTexture(device: browser.Value, width: f64, height: f64, levels: f64) -> browser.Value {
+    let env = browser.Global()
+    require(device && device.createTexture, "WebGPU device with createTexture is required")
+    requireDimension(width, "texture width")
+    requireDimension(height, "texture height")
+    requireDimension(levels, "mip level count")
+    let maxDim = env.Math.max(width, height)
+    let maxLevels = env.Math.floor(env.Math.log2(maxDim)) + 1
+    require(levels <= maxLevels, "mip level count exceeds texture dimension")
+    let usage = env.GPUTextureUsage
+    require(usage, "GPUTextureUsage is required")
+    return device.createTexture(browser.Object.{ size: [width, height], format: HdrTextureFormat, mipLevelCount: levels, usage: usage.RENDER_ATTACHMENT + usage.TEXTURE_BINDING })
+}
+
+// Allocate a 256-byte row-aligned MAP_READ | COPY_DST buffer for RGBA8 pixel readback.
+@export("createReadbackBuffer")
+func createReadbackBuffer(device: browser.Value, width: f64, height: f64) -> browser.Value {
+    let env = browser.Global()
+    require(device && device.createBuffer, "WebGPU device with createBuffer is required")
+    requireDimension(width, "readback width")
+    requireDimension(height, "readback height")
+    let bytesPerRow = readbackRowStride(width)
+    let size = bytesPerRow * height
+    require(env.Number.isSafeInteger(size) && size > 0, "readback buffer size overflow")
+    let usage = env.GPUBufferUsage
+    require(usage, "GPUBufferUsage is required")
+    return device.createBuffer(browser.Object.{ size: size, usage: usage.COPY_DST + usage.MAP_READ })
+}
+
+// Draw target at `seconds`, copy the current swapchain texture into target.read,
+// and return a tightly packed RGBA8 Uint8Array copy. Guarantees unmap() after mapAsync succeeds.
+@export("capturePixels")
+func capturePixels(target: browser.Value, seconds: f64) -> browser.Value {
+    let env = browser.Global()
+    require(env.Number.isFinite(seconds), "capture time must be finite")
+    require(target && target.device && target.context && target.state && target.draw && target.read, "invalid capture target")
+    require(env.GPUMapMode, "GPUMapMode is required")
+    require(target.read.mapAsync && target.read.getMappedRange && target.read.unmap, "readback buffer must support mapAsync, getMappedRange and unmap")
+    let device = target.device
+    let image = target.context.getCurrentTexture()
+    require(image, "missing current texture")
+    requireDimension(image.width, "capture image width")
+    requireDimension(image.height, "capture image height")
+    let rowBytes = image.width * 4
+    let bytesPerRow = readbackRowStride(image.width)
+    let requiredBytes = bytesPerRow * image.height
+    require(env.Number.isSafeInteger(requiredBytes) && requiredBytes > 0, "capture readback size overflow")
+    require(env.Number.isFinite(target.read.size) && target.read.size >= requiredBytes, "readback buffer is smaller than capture region")
+    let state = target.state
+    let bytes = target.draw(state, env.Math.round(seconds * ReadbackStepHz), seconds)
+    require(env.Number.isFinite(bytes) && bytes > 0 && state.frame && env.Number.isFinite(state.frame[ReadbackTimeSlot]) && env.Math.abs(state.frame[ReadbackTimeSlot] - seconds) < ReadbackTimeTolerance, "unexpected time or empty frame")
+    let enc = device.createCommandEncoder()
+    enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: target.read, bytesPerRow: bytesPerRow }, [image.width, image.height])
+    device.queue.submit([enc.finish()])
+    browser.Await(target.read.mapAsync(env.GPUMapMode.READ))
+    defer target.read.unmap()
+    let raw = target.read.getMappedRange(0, requiredBytes)
+    require(raw && env.Number.isFinite(raw.byteLength) && raw.byteLength >= requiredBytes, "mapped readback range is smaller than capture region")
+    let src = browser.New(env.Uint8Array, raw, 0, requiredBytes)
+    if bytesPerRow == rowBytes {
+        return src.slice()
+    }
+    let packedBytes = rowBytes * image.height
+    require(env.Number.isSafeInteger(packedBytes) && packedBytes > 0, "packed pixel buffer overflow")
+    let packed = browser.New(env.Uint8Array, packedBytes)
+    for y in 0..image.height {
+        let srcStart = y * bytesPerRow
+        packed.set(src.subarray(srcStart, srcStart + rowBytes), y * rowBytes)
+    }
+    return packed
+}
+
+// ---------------------------------------------------------------------------
+// Dock 07 timing & cadence harness (matching main.kd)
+// ---------------------------------------------------------------------------
+// Return true when deltaMs meets budgetMs within the picosecond rounding guard of main.kd.
+@export("onTime")
+func onTime(deltaMs: f64, budgetMs: f64) -> bool {
+    let isFinite = browser.Global().Number.isFinite
+    guard isFinite(deltaMs) && isFinite(budgetMs) && budgetMs > 0 && deltaMs >= 0 else {
+        return false
+    }
+    return deltaMs <= budgetMs + BoundaryEpsilonMs
+}
+
+// Compute non-mutating count/mean/p50/p95/p99/max statistics matching main.kd stats().
+// Returns all zeros for empty input.
+@export("percentileStats")
+func percentileStats(values: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    if !values || values.length == 0 {
+        return browser.Object.{ count: 0, mean: 0, p50: 0, p95: 0, p99: 0, max: 0 }
+    }
+    let n = values.length
+    let copy = env.Array.from(values)
+    var sum = 0
+    for i in 0..n {
+        let v = copy[i]
+        require(env.Number.isFinite(v), "timing sample must be finite")
+        sum += v
+    }
+    copy.sort(|a: browser.Value, b: browser.Value| a - b)
+    let m = env.Math
+    let i50 = m.max(0, m.min(n - 1, m.ceil(n * 0.5) - 1))
+    let i95 = m.max(0, m.min(n - 1, m.ceil(n * 0.95) - 1))
+    let i99 = m.max(0, m.min(n - 1, m.ceil(n * 0.99) - 1))
+    return browser.Object.{ count: n, mean: sum / n, p50: copy[i50], p95: copy[i95], p99: copy[i99], max: copy[n - 1] }
+}
+
+// Compute frame slots due matching main.kd dueSlots(elapsed, budget, early, since).
+// Fails closed to 0 when budget <= 0, early < 0, or any input is non-finite.
+@export("dueSlots")
+func dueSlots(elapsed: f64, budget: f64, early: f64, since: f64) -> f64 {
+    let env = browser.Global()
+    let isFinite = env.Number.isFinite
+    guard isFinite(elapsed) && isFinite(budget) && budget > 0 && isFinite(early) && early >= 0 && isFinite(since) else {
+        return 0
+    }
+    if elapsed < -1 {
+        return if elapsed >= -early && since >= budget / 2 {
+            1
+        } else {
+            0
+        }
+    }
+    return env.Math.floor((elapsed + 1) / budget) + 1
+}
+
+// Find the slowest contiguous window of `windowSize` intervals without mutating input.
+// Returns null if input is shorter than windowSize or windowSize is not a positive safe integer.
+@export("slowestWindow")
+func slowestWindow(intervals: browser.Value, windowSize: f64) -> browser.Value {
+    let env = browser.Global()
+    guard intervals && env.Number.isSafeInteger(windowSize) && windowSize > 0 else {
+        return null
+    }
+    let n = intervals.length
+    if n < windowSize {
+        return null
+    }
+    var span = 0
+    var maxSpan = 0
+    var first = 0
+    var hasWindow = false
+    for i in 0..n {
+        let v = intervals[i]
+        require(env.Number.isFinite(v) && v >= 0, "interval must be finite and non-negative")
+        span += v
+        if i >= windowSize {
+            span -= intervals[i - windowSize]
+        }
+        if i >= windowSize - 1 {
+            if !hasWindow || span > maxSpan {
+                maxSpan = span
+                first = i - (windowSize - 1)
+                hasWindow = true
+            }
+        }
+    }
+    let ms = env.Math.max(0, maxSpan)
+    let fps = if ms > 0 {
+        (windowSize * 1000) / ms
+    } else {
+        0
+    }
+    return browser.Object.{ first: first, ms: ms, fps: fps }
+}
+
+// Create a frame timing accumulator bound to a positive frame budget in milliseconds.
+@export("makeFrameTimer")
+func makeFrameTimer(budgetMs: f64) -> browser.Value {
+    require(browser.Global().Number.isFinite(budgetMs) && budgetMs > 0, "frame budget must be finite and positive")
+    return browser.Object.{ budgetMs: budgetMs, samples: [], onTimeCount: 0, lateCount: 0, totalMs: 0 }
+}
+
+// Record one frame delta into timer and return whether it met budgetMs.
+@export("recordFrame")
+func recordFrame(timer: browser.Value, deltaMs: f64) -> bool {
+    let env = browser.Global()
+    require(timer && env.Array.isArray(timer.samples) && env.Number.isFinite(timer.budgetMs) && timer.budgetMs > 0, "invalid frame timer")
+    require(env.Number.isFinite(deltaMs) && deltaMs >= 0, "frame delta must be finite and non-negative")
+    let hit = onTime(deltaMs, timer.budgetMs)
+    timer.samples.push(deltaMs)
+    if hit {
+        timer.onTimeCount += 1
+    } else {
+        timer.lateCount += 1
+    }
+    timer.totalMs += deltaMs
+    return hit
+}
