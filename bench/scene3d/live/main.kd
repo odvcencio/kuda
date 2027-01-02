@@ -2,6 +2,7 @@ pkg field
 
 import (
     x.browser
+    std.gpu.pprof as pprof
     "/gpu.js" as gpu
     "./scene3d.mjs" as renderer
     "./market.mjs" as market
@@ -227,7 +228,7 @@ func checkCadence() {
 // only the encoder submitted by drawMarket for a new animation frame.
 // Two empty passes bracket all its work, including the optional solvers.
 // The animation loop never waits for query readback.
-func liveTimer(device: browser.Value) -> browser.Value {
+func liveTimer(device: browser.Value, scene: browser.Value, profile: browser.Value) -> browser.Value {
     let timer = browser.Object.{ index: 0, set: [], armed: false, live: true }
     let start = browser.Object.{ timestampWrites: browser.Object.{  } }
     let stop = browser.Object.{ timestampWrites: browser.Object.{  } }
@@ -248,9 +249,13 @@ func liveTimer(device: browser.Value) -> browser.Value {
         stop.timestampWrites.querySet = page
         stop.timestampWrites.endOfPassWriteIndex = slot + 1
         encoder.beginComputePass(start).end()
+        let marker = encoder.beginComputePass
+        if profile {
+            pprof.observe(profile, encoder, scene.info.shot ?? "")
+        }
         let finish = encoder.finish
         encoder.finish = |desc: browser.Value| {
-            encoder.beginComputePass(stop).end()
+            marker.call(encoder, stop).end()
             timer.index += 2
             return finish.call(encoder, desc)
         }
@@ -863,7 +868,7 @@ func chooseStudy(params: browser.Value) -> browser.Value {
     return pick
 }
 
-func run() {
+func run(capture: browser.Value) {
     let env = browser.Global()
     let canvas = env.document.querySelector("canvas")
     let params = browser.New(env.URLSearchParams, env.location.search)
@@ -871,6 +876,13 @@ func run() {
     let terrain = params.has("terrain")
     let port = params.has("dock") || params.has("market")
     check(!(terrain && port) && !(study && (port || terrain || params.has("field"))), "Choose one benchmark")
+    let profiling = params.has("pprof")
+    if profiling {
+        check((port || terrain || study) && !params.has("check") && !params.has("target") && !params.has("still"), "Choose a live benchmark to profile GPU passes.")
+        params.set("live", "1")
+        params.set("measure", "1")
+        params.set("timings", "1")
+    }
     let cutCheck = params.has("check") && (terrain || study)
     if params.has("check") && !cutCheck {
         checkCadence()
@@ -906,6 +918,7 @@ func run() {
     let adapter = browser.Await(env.navigator.gpu.requestAdapter())
     check(adapter, "No WebGPU adapter was found. Check that hardware acceleration is on and try a browser with WebGPU support.")
     let features = browser.Array()
+    check(!profiling || adapter.features.has("timestamp-query"), "GPU profiling requires WebGPU timestamp queries. Remove pprof to run without a profile.")
     if (n == 600 || params.has("story") || params.has("timings") || params.has("gpuBudgetMs")) && adapter.features.has("timestamp-query") {
         features.push("timestamp-query")
     }
@@ -1133,7 +1146,18 @@ func run() {
         let completions = []
         if measure && params.has("timings") && device.features.has("timestamp-query") {
             device.pushErrorScope("validation")
-            live.timer = liveTimer(device)
+            if profiling {
+                let title = if study {
+                    study.name
+                } else if terrain {
+                    "High Pass"
+                } else {
+                    "Dock 07"
+                }
+                capture.profile = pprof.create(device, title)
+            }
+            live.timer = liveTimer(device, live.scene, capture.profile)
+            capture.timer = live.timer
         }
         let seconds = if params.has("sample") {
             6
@@ -1143,7 +1167,9 @@ func run() {
             54
         }
         if progress {
-            progress.textContent = if measure {
+            progress.textContent = if profiling {
+                "Profiling GPU · " + seconds + " s"
+            } else if measure {
                 "Measuring · " + seconds + " s"
             } else {
                 ""
@@ -1355,8 +1381,14 @@ func run() {
                 counts.adapter = adapter.info.architecture
                 if live.timer {
                     live.timer.restore()
+                    capture.timer = null
                     let stamps = browser.Object.{ begin: browser.New(env.Float64Array, counts.frames).fill(env.Number.POSITIVE_INFINITY), end: browser.New(env.Float64Array, counts.frames) }
                     browser.Await(resolveTimes(device, live.timer, counts, [], stamps))
+                    if capture.profile {
+                        let recorded = browser.Await(pprof.finish(capture.profile))
+                        capture.file = recorded.blob
+                        counts.gpuProfile = browser.Object.{ gpuNs: recorded.gpuNs, passes: recorded.passes, skipped: recorded.skipped, stacks: recorded.stacks }
+                    }
                     let fault = browser.Await(device.popErrorScope())
                     if fault {
                         browser.Throw(fault.message)
@@ -1682,7 +1714,7 @@ func pacingNote(r: browser.Value) -> str {
     return "Every scheduled step was submitted. The browser and display determine how many frames you saw."
 }
 
-func showScore(r: browser.Value, json: str) {
+func showScore(r: browser.Value, json: str, profile: browser.Value) {
     let env = browser.Global()
     let doc = env.document
     let panel = doc.getElementById("score")
@@ -1698,6 +1730,17 @@ func showScore(r: browser.Value, json: str) {
         doc.getElementById("runTitle").textContent = "The scene couldn’t run"
         doc.getElementById("runNote").textContent = r.error
         doc.getElementById("again").textContent = "Try again"
+        let retry = browser.New(env.URL, env.location.href)
+        if retry.searchParams.has("pprof") {
+            retry.searchParams.delete("pprof")
+            if !retry.searchParams.has("target") && !retry.searchParams.has("check") && !retry.searchParams.has("still") {
+                retry.searchParams.set("live", "1")
+                retry.searchParams.set("measure", "1")
+                retry.searchParams.set("timings", "1")
+            }
+            doc.getElementById("again").href = retry.href
+            doc.getElementById("again").textContent = "Run without profiling"
+        }
         doc.getElementById("runTitle").focus()
         return
     }
@@ -1735,14 +1778,29 @@ func showScore(r: browser.Value, json: str) {
     download.href = env.URL.createObjectURL(browser.New(env.Blob, [json], browser.Object.{ type: "application/json" }))
     download.download = file
     let watch = browser.New(env.URL, env.location.href)
-    for key in ["measure", "sample", "soak", "timings"] {
+    let button = doc.getElementById("gpuProfile")
+    if button && r.gpuSpanMs && browser.Type(env.CompressionStream) == "function" {
+        button.hidden = false
+        if profile {
+            button.href = env.URL.createObjectURL(profile)
+            button.download = file.replace(".json", ".pb.gz")
+            button.textContent = "Save pprof"
+            doc.getElementById("runNote").textContent = r.gpuProfile.passes.toLocaleString() + " GPU passes recorded. Profiling can affect frame pacing. " + pacingNote(r)
+        } else {
+            let link = browser.New(env.URL, env.location.href)
+            link.searchParams.set("pprof", "1")
+            button.href = link.href
+        }
+    }
+    for key in ["measure", "sample", "soak", "timings", "pprof"] {
         watch.searchParams.delete(key)
     }
+    watch.searchParams.set("live", "1")
     doc.getElementById("watchScene").href = watch.href
     doc.getElementById("runTitle").focus()
 }
 
-func report(result: browser.Value) {
+func report(result: browser.Value, file: browser.Value) {
     let env = browser.Global()
     let output = env.document.querySelector("pre")
     if (result.firstFrameMatches ?? null) != null {
@@ -1756,12 +1814,20 @@ func report(result: browser.Value) {
     }
     env.fieldResult = result
     if (result.raf && result.submitMs) || result.error {
-        showScore(result, output.textContent)
+        showScore(result, output.textContent, file)
     }
 }
 
 func main() {
-    run().then(report).catch(|err: browser.Value| {
-        report(browser.Object.{ error: browser.Global().String(err) })
+    let capture = browser.Object.{  }
+    run(capture).then(|result: browser.Value| report(result, capture.file)).catch(|err: browser.Value| {
+        report(browser.Object.{ error: browser.Global().String(err) }, null)
+    }).finally(|| {
+        if capture.timer {
+            capture.timer.restore()
+        }
+        if capture.profile {
+            pprof.destroy(capture.profile)
+        }
     })
 }

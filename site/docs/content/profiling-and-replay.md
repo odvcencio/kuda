@@ -73,6 +73,8 @@ Key behavior to remember:
 
 ## Profile WebGPU render and compute passes
 
+Try the [Dock 07 GPU profile](https://kuda.m31labs.dev/bench/?dock&story&pprof&varied&seed=413&caustics&gpuBudgetMs=6.5). Select **Save pprof** after 54 seconds, then run `kuda pprof top --focus "Oil grade" dock-07.pb.gz` to rank the passes for one shot. To check frame pacing, repeat the benchmark without profiling.
+
 Request `timestamp-query` when you create the WebGPU device. Check `adapter.features.has("timestamp-query")` first. If it returns false, keep drawing without profiling. The browser also needs `CompressionStream` for gzip.
 
 Pass your drawing function to `capture`. It records commands on the supplied encoder and leaves submission to the caller. Give each pass a stable `label`, such as `"opaque"` or `"lighting"`.
