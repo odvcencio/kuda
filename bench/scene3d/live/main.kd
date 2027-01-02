@@ -64,17 +64,53 @@ func gpuCadence(record: browser.Value, totals: browser.Value, first: f64, count:
     record.gpuLongIntervals = longIntervals
 }
 
-// A browser callback fits between two 120 Hz draws on a 240 Hz
-// display. Take the median so a delayed startup callback can't select the
-// wrong path. At lower rates, render straight to the canvas.
-func spareRefresh(times: browser.Value) -> bool {
+// Estimate the idle clock before the first draw. A single long callback
+// during startup should not decide how the entire run presents frames.
+func idlePeriod(times: browser.Value) -> f64 {
     let m = browser.Global().Math
     if times.length < 5 {
-        return false
+        return 0
     }
     times.sort(|a: browser.Value, b: browser.Value| a - b)
     let period = times[m.floor(times.length / 2)]
+    return if period > 0 && browser.Global().Number.isFinite(period) {
+        period
+    } else {
+        0
+    }
+}
+
+func useBuffer(period: f64) -> bool {
     return period > 0 && period <= 1000 / 230
+}
+
+// A 120 Hz clock can jitter to either side of its target. Give an early
+// callback half a step on clocks with no spare refresh. On faster clocks
+// wait for the next callback instead of moving a frame forward.
+func dueSlots(elapsed: f64, budget: f64, early: f64, since: f64) -> f64 {
+    if elapsed < -1 {
+        return if elapsed >= -early && since >= budget / 2 {
+            1
+        } else {
+            0
+        }
+    }
+    return browser.Global().Math.floor((elapsed + 1) / budget) + 1
+}
+
+func earlyLimit(period: f64) -> f64 {
+    let budget = 1000 / 120
+    return if period >= budget * 0.99 {
+        budget / 2
+    } else {
+        1
+    }
+}
+
+// One callback can draw at most one new pose. This is a lower bound
+// on unserved slots for the whole run, independent of callback spacing.
+func callbackShortfall(submitted: f64, missed: f64, callbacks: f64) -> f64 {
+    return browser.Global().Math.max(0, submitted + missed - callbacks)
 }
 
 // The browser can composite the last completed picture while the next
@@ -129,14 +165,47 @@ func slowestWindow(intervals: browser.Value) -> browser.Value {
 func checkCadence() {
     let limits = browser.Object.{ hz: 100, missedSlots: 20, interrupted: false }
     check(pacingNote(limits).includes("callbacks"), "slow browser clock")
+    limits.idleHz = 100
+    check(pacingNote(limits).includes("100 callbacks"), "idle clock guidance")
     limits.hz = 240
     check(pacingNote(limits).includes("deadlines"), "missed slot on fast clock")
     limits.missedSlots = 0
     check(pacingNote(limits).includes("Every scheduled"), "complete submission schedule")
     limits.interrupted = true
     check(pacingNote(limits).includes("paused"), "interrupted run")
-    check(!spareRefresh([8.33, 8.34, 4.16, 8.33, 8.33]) && !spareRefresh([10, 10, 10, 10, 10]), "no spare callback below 120 Hz")
-    check(!spareRefresh([6.9, 6.93, 6.94, 6.95, 6.9]) && spareRefresh([4.15, 4.16, 32, 4.17, 8.32]), "incorrect presentation clock")
+    check(idlePeriod([4, 4, 4, 4]) == 0 && idlePeriod([0, 0, 0, 1, 2]) == 0, "invalid startup clock")
+    check(idlePeriod([10, 10.2, 10, 40, 9.9]) == 10, "delayed startup callback")
+    check(!useBuffer(0) && !useBuffer(6.94) && useBuffer(idlePeriod([4.15, 4.16, 32, 4.17, 8.32])), "incorrect presentation clock")
+    check(!useBuffer(10) && !useBuffer(8.33) && !useBuffer(16.67), "no spare callback")
+    check(callbackShortfall(100, 20, 100) == 20 && callbackShortfall(99, 21, 100) == 20, "callback deficit")
+    check(callbackShortfall(119, 1, 240) == 0, "extra callbacks")
+    let budget = 1000 / 120
+    let early = earlyLimit(budget)
+    check(dueSlots(-1.8, budget, early, 6) == 1 && dueSlots(-1.8, budget, early, 1) == 0, "early callback or burst")
+    check(dueSlots(-2, budget, earlyLimit(4.17), 6) == 0 && dueSlots(-2, budget, earlyLimit(6.94), 6) == 0, "wait for a closer callback")
+    check(dueSlots(2 * budget, budget, early, 25) == 3 && dueSlots(-3, budget, earlyLimit(0), 6) == 0, "missed slots and unknown clocks")
+    for hz in [60, 100, 120, 144, 240] {
+        var next = 0
+        var last = 0
+        var frames = 0
+        var missed = 0
+        let period = 1000 / hz
+        for i in 0..hz {
+            let tick = if hz == 120 && i % 10 == 1 {
+                i * period - 1.8
+            } else {
+                i * period
+            }
+            let due = dueSlots(tick - next, budget, earlyLimit(period), tick - last)
+            if due > 0 {
+                frames += 1
+                missed += due - 1
+                next += due * budget
+                last = tick
+            }
+        }
+        check(frames == browser.Global().Math.min(120, hz) && frames + missed <= 120, "unexpected draw count at " + hz + " Hz")
+    }
     let intervals = browser.New(browser.Global().Float64Array, 122).fill(8)
     check(!slowestWindow(intervals.subarray(0, 119)), "partial frame window")
     intervals[120] = 48
@@ -160,6 +229,8 @@ func checkCadence() {
 // The animation loop never waits for query readback.
 func liveTimer(device: browser.Value) -> browser.Value {
     let timer = browser.Object.{ index: 0, set: [], armed: false, live: true }
+    let start = browser.Object.{ timestampWrites: browser.Object.{  } }
+    let stop = browser.Object.{ timestampWrites: browser.Object.{  } }
     let make = device.createCommandEncoder
     device.createCommandEncoder = |options: browser.Value| {
         let encoder = make.call(device, options)
@@ -172,14 +243,16 @@ func liveTimer(device: browser.Value) -> browser.Value {
             timer.set.push(device.createQuerySet(browser.Object.{ type: "timestamp", count: 2048 }))
         }
         let page = timer.set[timer.set.length - 1]
-        let start = browser.Object.{ querySet: page, beginningOfPassWriteIndex: slot }
-        let stop = browser.Object.{ querySet: page, endOfPassWriteIndex: slot + 1 }
-        encoder.beginComputePass(browser.Object.{ timestampWrites: start }).end()
-        let finish = encoder.finish.bind(encoder)
+        start.timestampWrites.querySet = page
+        start.timestampWrites.beginningOfPassWriteIndex = slot
+        stop.timestampWrites.querySet = page
+        stop.timestampWrites.endOfPassWriteIndex = slot + 1
+        encoder.beginComputePass(start).end()
+        let finish = encoder.finish
         encoder.finish = |desc: browser.Value| {
-            encoder.beginComputePass(browser.Object.{ timestampWrites: stop }).end()
+            encoder.beginComputePass(stop).end()
             timer.index += 2
-            return finish(desc)
+            return finish.call(encoder, desc)
         }
         return encoder
     }
@@ -813,17 +886,26 @@ func run() {
     canvas.height = 1440
     let options = browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" }
     var staged = false
-    if play && !params.has("direct") {
+    var period = 0
+    let probe = params.has("live") && params.has("measure")
+    let refresh = |resolve: browser.Value| env.requestAnimationFrame(resolve)
+    if probe || (play && !params.has("direct")) {
         let periods = []
         var then = 0
-        for i in 0..10 {
-            let now = browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+        let count = if probe {
+            32
+        } else {
+            10
+        }
+        for i in 0..count {
+            let now = browser.Await(browser.New(env.Promise, refresh))
             if i > 0 {
                 periods.push(now - then)
             }
             then = now
         }
-        staged = spareRefresh(periods)
+        period = idlePeriod(periods)
+        staged = play && !params.has("direct") && useBuffer(period)
     }
     if staged {
         options.usage = env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.COPY_DST
@@ -950,6 +1032,7 @@ func run() {
         let status = env.document.querySelector("pre")
         let pendingFrames = browser.Array()
         let budget = 1000 / 120
+        let early = earlyLimit(period)
         let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0 }
         if terrain {
             counts.terrain = live.terrain.info
@@ -971,6 +1054,10 @@ func run() {
             }
         }
         if measure {
+            visibility()
+            if period > 0 {
+                counts.idleHz = 1000 / period
+            }
             env.document.addEventListener("visibilitychange", visibility)
         }
         let completions = []
@@ -1016,10 +1103,10 @@ func run() {
         let gaps = browser.Array()
         // Give the canvas and the UI a chance to present the warm-up.
         for i in 0..8 {
-            browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+            browser.Await(browser.New(env.Promise, refresh))
         }
         while !lost {
-            let tick = browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+            let tick = browser.Await(browser.New(env.Promise, refresh))
             if measure {
                 arrivals.push(env.performance.now() - tick)
             }
@@ -1078,7 +1165,7 @@ func run() {
             // Compare with the original deadline, allowing for small clock
             // jitter. At 240 Hz, draw on alternate callbacks. A late tick
             // advances animation without sending a burst of stale frames.
-            let due = env.Math.floor((tick - next + 1.0) / budget) + 1
+            let due = dueSlots(tick - next, budget, early, tick - last)
             if due > 0 {
                 if !terrain && !staged {
                     operator.update(scene)
@@ -1159,7 +1246,7 @@ func run() {
             }
             if measure && tick - startTick >= seconds * 1000 {
                 if staged && live.surface.ready {
-                    browser.Await(browser.New(env.Promise, |resolve: browser.Value| env.requestAnimationFrame(resolve)))
+                    browser.Await(browser.New(env.Promise, refresh))
                     operator.update(scene)
                     live.surface.show()
                 }
@@ -1189,6 +1276,7 @@ func run() {
                     counts.poseErrorMs = stats(errors)
                 }
                 counts.missedSlots = counts.skipped + counts.gapSlots
+                counts.callbackShortfall = callbackShortfall(counts.submitted, counts.missedSlots, counts.callbacks)
                 counts.intervalMs = stats(intervals)
                 counts.callbackMs = stats(callbacks)
                 counts.width = canvas.width
@@ -1509,7 +1597,10 @@ func pacingNote(r: browser.Value) -> str {
         return "Playback paused or the tab was hidden. Run again with the scene in view."
     }
     if r.hz < 119 {
-        return "The browser offered fewer than 120 callbacks per second. Try a display running at 120 Hz or faster and keep the tab in front."
+        if r.idleHz > 0 && r.idleHz < 119 {
+            return "Before drawing, the browser supplied about " + r.idleHz.toFixed(0) + " callbacks per second. Each can show one new frame. Check the refresh rate of your primary display."
+        }
+        return "The browser supplied fewer than 120 callbacks per second during the run. Keep this tab in front and compare with a lighter scene."
     }
     if r.missedSlots > 0 {
         return "Some 120 Hz deadlines slipped. The slowest stretch includes the gaps between camera shots."
