@@ -1,6 +1,99 @@
 pkg std.image
 
-import std.math as sm
+import (
+    std.flate
+    std.math as sm
+    std.wire
+)
+
+var testPngFlate: flate.Reader
+
+func testAppendPngChunk(mut out: []mut u8, at: usize, chunkType: []u8, payload: []u8) -> usize {
+    var bw = wire.NewByteWriter(out[at..])
+    wire.WriteU32BE(&mut bw, payload.len as u32)
+    for b in chunkType {
+        wire.WriteU8(&mut bw, b)
+    }
+    for b in payload {
+        wire.WriteU8(&mut bw, b)
+    }
+    let crc = wire.Crc32Ieee(out[(at + 4)..(at + 8 + payload.len)])
+    wire.WriteU32BE(&mut bw, crc)
+    return at + bw.pos
+}
+
+func testBuildStoredZlib(raw: []u8, badAdler: bool, mut out: []mut u8) -> usize {
+    var bw = wire.NewByteWriter(out)
+    wire.WriteU8(&mut bw, 0x78u8)
+    wire.WriteU8(&mut bw, 0x01u8)
+    wire.WriteU8(&mut bw, 0x01u8)
+    let ln = raw.len as u16
+    wire.WriteU16LE(&mut bw, ln)
+    wire.WriteU16LE(&mut bw, ln ^ 0xffffu16)
+    for b in raw {
+        wire.WriteU8(&mut bw, b)
+    }
+    var sum = pngAdler32(raw)
+    if badAdler {
+        sum ^= 1u32
+    }
+    wire.WriteU32BE(&mut bw, sum)
+    return bw.pos
+}
+
+func testBuildPng(width: u32, height: u32, bitDepth: u8, colorType: u8, interlace: u8, rawScanlines: []u8, palette: []u8, trns: []u8, badAdler: bool, splitIdat: bool, mut out: []mut u8) -> usize {
+    var bw = wire.NewByteWriter(out)
+    wire.WriteU32BE(&mut bw, 0x89504e47u32)
+    wire.WriteU32BE(&mut bw, 0x0d0a1a0au32)
+    var pos = bw.pos
+    var ihdr: [13]u8
+    var iw = wire.NewByteWriter(ihdr[..])
+    wire.WriteU32BE(&mut iw, width)
+    wire.WriteU32BE(&mut iw, height)
+    wire.WriteU8(&mut iw, bitDepth)
+    wire.WriteU8(&mut iw, colorType)
+    wire.WriteU8(&mut iw, 0u8)
+    wire.WriteU8(&mut iw, 0u8)
+    wire.WriteU8(&mut iw, interlace)
+    pos = testAppendPngChunk(out, pos, b"IHDR", ihdr[..])
+    if palette.len > 0 {
+        pos = testAppendPngChunk(out, pos, b"PLTE", palette)
+    }
+    if trns.len > 0 {
+        pos = testAppendPngChunk(out, pos, b"tRNS", trns)
+    }
+    var zlib: [4096]u8
+    let zLen = testBuildStoredZlib(rawScanlines, badAdler, zlib[..])
+    if splitIdat && zLen >= 4 {
+        let mid = zLen / 2
+        pos = testAppendPngChunk(out, pos, b"IDAT", zlib[0..mid])
+        pos = testAppendPngChunk(out, pos, b"IDAT", zlib[mid..zLen])
+    } else {
+        pos = testAppendPngChunk(out, pos, b"IDAT", zlib[0..zLen])
+    }
+    pos = testAppendPngChunk(out, pos, b"IEND", b"")
+    return pos
+}
+
+func testMaxDiff(a: []u8, b: []u8, n: usize) -> u32 {
+    var mx: u32
+    var i: usize
+    while i < n {
+        let av = a[i] as i32
+        let bv = b[i] as i32
+        let d = (if av > bv {
+            av - bv
+        } else {
+            bv - av
+        }
+        ) as u32
+        if d > mx {
+            mx = d
+        }
+        i += 1
+    }
+    return mx
+}
 
 func testMakeGradientRgba(buf: []mut u8, w: u32, h: u32, phase: u32) {
     var y: u32
@@ -368,6 +461,280 @@ test "negative, conformance, and short-buffer checks across codecs" {
     })
     assert(match EncodeGif(smallRgba[..], 8, 8, false, tinyEnc[..]) {
         ImageErr.Short => true,
+        _ => false,
+    })
+}
+
+test "png encode/decode roundtrip (rgba8, alpha, runs, probe interop)" {
+    let w: u32 = 32
+    let h: u32 = 32
+    var rgba: [4096]u8
+    testMakeGradientRgba(rgba[..], w, h, 7)
+    // Add alpha variation and a flat run to exercise LZ77 fixed-Huffman matches.
+    var i: usize
+    while i < 128 {
+        let off = i * 4
+        rgba[off] = 15
+        rgba[off + 1] = 200
+        rgba[off + 2] = 95
+        rgba[off + 3] = 128
+        i += 1
+    }
+    var encScratch: [4128]u8
+    var pngBuf: [16384]u8
+    let pLen = match EncodePng(rgba[..], w, h, encScratch[..], pngBuf[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(pLen > 40)
+    assert(match Probe(pngBuf[0..pLen]) {
+        Result.Ok(info) => info.format == ImageFormat.Png && info.width == w && info.height == h && info.has_alpha && info.is_lossless && info.bit_depth == 8,
+        _ => false,
+    })
+    var idatBuf: [16384]u8
+    var rawBuf: [4128]u8
+    var dec: [4096]u8
+    assert(match DecodePng(pngBuf[0..pLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.width == w && res.height == h && res.color_type == 6 && res.bit_depth == 8 && res.has_alpha && res.bytes_written == 4096,
+        _ => false,
+    })
+    assert(testMaxDiff(rgba[..], dec[..], 4096) == 0)
+    // PngRawLen helper matches expected scanline buffer size.
+    assert(match PngRawLen(w, h, 6) {
+        Result.Ok(n) => n == 4128,
+        _ => false,
+    })
+    assert(match PngRawLen(w, h, 3) {
+        Result.Ok(n) => n == 1056,
+        _ => false,
+    })
+    assert(match PngRawLen(w, h, 9) {
+        ImageErr.Unsupported => true,
+        _ => false,
+    })
+    // 1x1 edge case
+    var onePx: [4]u8 = [0xde, 0xad, 0xbe, 0x7f]
+    var oneScratch: [5]u8
+    var onePng: [128]u8
+    let oneLen = match EncodePng(onePx[..], 1, 1, oneScratch[..], onePng[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(oneLen > 0)
+    var oneDec: [4]u8
+    assert(match DecodePng(onePng[0..oneLen], &mut testPngFlate, idatBuf[..], oneScratch[..], oneDec[..]) {
+        Result.Ok(res) => res.width == 1 && res.height == 1 && res.bytes_written == 4,
+        _ => false,
+    })
+    assert(testMaxDiff(onePx[..], oneDec[..], 4) == 0)
+}
+
+test "png decodes all 5 filters, color types 0/2/3/4/6, tRNS, and split IDAT" {
+    var pngBuf: [4096]u8
+    var idatBuf: [4096]u8
+    var rawBuf: [256]u8
+    var dec: [64]u8
+    // 1. RGBA (colorType=6), row 0 Sub (1), row 1 Up (2), split across 2 IDAT chunks.
+    // row 0: (10,20,30,255), (30,50,70,255) -> Sub: (10,20,30,255), (20,30,40,0)
+    // row 1: (10,20,30,255), (40,70,100,255) -> Up: (0,0,0,0), (10,20,30,0)
+    let rgbaSubUp: [18]u8 = [1, 10, 20, 30, 255, 20, 30, 40, 0, 2, 0, 0, 0, 0, 10, 20, 30, 0]
+    let suLen = testBuildPng(2, 2, 8, 6, 0, rgbaSubUp[..], b"", b"", false, true, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..suLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.width == 2 && res.height == 2 && res.color_type == 6 && res.has_alpha,
+        _ => false,
+    })
+    assert(dec[0] == 10 && dec[1] == 20 && dec[2] == 30 && dec[3] == 255)
+    assert(dec[4] == 30 && dec[5] == 50 && dec[6] == 70 && dec[7] == 255)
+    assert(dec[8] == 10 && dec[9] == 20 && dec[10] == 30 && dec[11] == 255)
+    assert(dec[12] == 40 && dec[13] == 70 && dec[14] == 100 && dec[15] == 255)
+    // 2. Grayscale (colorType=0), row 0 Average (3), row 1 Paeth (4).
+    // row 0: [100, 120] -> Avg: [100, 70]
+    // row 1: [110, 130] -> Paeth: [10, 10]
+    let grayAvgPaeth: [6]u8 = [3, 100, 70, 4, 10, 10]
+    let gLen = testBuildPng(2, 2, 8, 0, 0, grayAvgPaeth[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..gLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.width == 2 && res.height == 2 && res.color_type == 0 && !res.has_alpha,
+        _ => false,
+    })
+    assert(dec[0] == 100 && dec[1] == 100 && dec[2] == 100 && dec[3] == 255)
+    assert(dec[4] == 120 && dec[8] == 110 && dec[12] == 130 && dec[15] == 255)
+    // 3. RGB (colorType=2), filter None (0) + Paeth (4) wrapping modulo 256.
+    // row 0: (250,10,20), (5,250,30)
+    // row 1: None? Test Paeth: left=0,up=(250,10,20),upLeft=0 => pr=(250,10,20) -> raw (2,250,5) => (252,4,25) mod 256
+    let rgbRaw: [14]u8 = [0, 250, 10, 20, 5, 250, 30, 4, 2, 250, 5, 0, 0, 0]
+    let rgbLen = testBuildPng(2, 2, 8, 2, 0, rgbRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..rgbLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.color_type == 2 && !res.has_alpha,
+        _ => false,
+    })
+    assert(dec[0] == 250 && dec[1] == 10 && dec[2] == 20 && dec[3] == 255)
+    assert(dec[8] == 252 && dec[9] == 4 && dec[10] == 25 && dec[11] == 255)
+    // 4. Gray+Alpha (colorType=4), filter None (0).
+    let gaRaw: [5]u8 = [0, 80, 128, 200, 64]
+    let gaLen = testBuildPng(2, 1, 8, 4, 0, gaRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..gaLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.color_type == 4 && res.has_alpha,
+        _ => false,
+    })
+    assert(dec[0] == 80 && dec[1] == 80 && dec[2] == 80 && dec[3] == 128)
+    assert(dec[4] == 200 && dec[5] == 200 && dec[6] == 200 && dec[7] == 64)
+    // 5. Palette (colorType=3) + tRNS alpha.
+    let plte: [6]u8 = [255, 0, 0, 0, 255, 0]
+    let trns: [1]u8 = [42]
+    let idxRaw: [3]u8 = [0, 0, 1]
+    let pLen = testBuildPng(2, 1, 8, 3, 0, idxRaw[..], plte[..], trns[..], false, false, pngBuf[..])
+    assert(match Probe(pngBuf[0..pLen]) {
+        Result.Ok(pi) => pi.format == ImageFormat.Png && pi.has_alpha,
+        _ => false,
+    })
+    assert(match DecodePng(pngBuf[0..pLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        Result.Ok(res) => res.color_type == 3 && res.has_alpha,
+        _ => false,
+    })
+    assert(dec[0] == 255 && dec[1] == 0 && dec[2] == 0 && dec[3] == 42)
+    assert(dec[4] == 0 && dec[5] == 255 && dec[6] == 0 && dec[7] == 255)
+}
+
+test "png rejects corrupt CRC, bad Adler-32, truncation, unsupported modes, and short buffers" {
+    var pngBuf: [4096]u8
+    var idatBuf: [4096]u8
+    var rawBuf: [256]u8
+    var dec: [64]u8
+    let grayRaw: [3]u8 = [0, 100, 120]
+    // 1. Corrupt CRC inside IDAT.
+    let gLen = testBuildPng(2, 1, 8, 0, 0, grayRaw[..], b"", b"", false, false, pngBuf[..])
+    pngBuf[gLen - 18] ^= 0xffu8
+    assert(match DecodePng(pngBuf[0..gLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 2. Corrupt Adler-32 trailer (valid chunk CRC).
+    let adLen = testBuildPng(2, 1, 8, 0, 0, grayRaw[..], b"", b"", true, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..adLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 3. Truncated stream (missing IEND).
+    let okLen = testBuildPng(2, 1, 8, 0, 0, grayRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..(okLen - 12)], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.Truncated => true,
+        _ => false,
+    })
+    assert(match DecodePng(pngBuf[0..4], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.Truncated => true,
+        _ => false,
+    })
+    // 4. Bad signature.
+    let badSig: [8]u8 = [0, 1, 2, 3, 4, 5, 6, 7]
+    assert(match DecodePng(badSig[..], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadMagic => true,
+        _ => false,
+    })
+    // 5. Unsupported bit depth (16, 4) and interlace (1).
+    let b16Len = testBuildPng(2, 1, 16, 0, 0, grayRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..b16Len], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.Unsupported => true,
+        _ => false,
+    })
+    let intLen = testBuildPng(2, 1, 8, 0, 1, grayRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..intLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.Unsupported => true,
+        _ => false,
+    })
+    // 6. Unknown critical chunk rejected fail-closed (bit 5 of byte 0 is 0: "AbCD").
+    var critPng: [256]u8
+    var cw = wire.NewByteWriter(critPng[..])
+    wire.WriteU32BE(&mut cw, 0x89504e47u32)
+    wire.WriteU32BE(&mut cw, 0x0d0a1a0au32)
+    var cpos = cw.pos
+    let ihdrCrit: [13]u8 = [0, 0, 0, 2, 0, 0, 0, 1, 8, 0, 0, 0, 0]
+    cpos = testAppendPngChunk(critPng[..], cpos, b"IHDR", ihdrCrit[..])
+    cpos = testAppendPngChunk(critPng[..], cpos, b"AbCD", b"x")
+    var zCrit: [64]u8
+    let zcLen = testBuildStoredZlib(grayRaw[..], false, zCrit[..])
+    cpos = testAppendPngChunk(critPng[..], cpos, b"IDAT", zCrit[0..zcLen])
+    cpos = testAppendPngChunk(critPng[..], cpos, b"IEND", b"")
+    assert(match DecodePng(critPng[0..cpos], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.Unsupported => true,
+        _ => false,
+    })
+    // 7. Non-contiguous IDAT rejected.
+    var ncPng: [256]u8
+    var nw = wire.NewByteWriter(ncPng[..])
+    wire.WriteU32BE(&mut nw, 0x89504e47u32)
+    wire.WriteU32BE(&mut nw, 0x0d0a1a0au32)
+    var npos = nw.pos
+    npos = testAppendPngChunk(ncPng[..], npos, b"IHDR", ihdrCrit[..])
+    npos = testAppendPngChunk(ncPng[..], npos, b"IDAT", zCrit[0..4])
+    npos = testAppendPngChunk(ncPng[..], npos, b"tEXt", b"k\x00v")
+    npos = testAppendPngChunk(ncPng[..], npos, b"IDAT", zCrit[4..zcLen])
+    npos = testAppendPngChunk(ncPng[..], npos, b"IEND", b"")
+    assert(match DecodePng(ncPng[0..npos], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 8. Bad scanline filter type (5).
+    let badFilterRaw: [3]u8 = [5, 100, 120]
+    let bfLen = testBuildPng(2, 1, 8, 0, 0, badFilterRaw[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..bfLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 9. Palette missing PLTE, out-of-range index, PLTE on grayscale, tRNS > PLTE.
+    let idxBad: [3]u8 = [0, 0, 5]
+    let noPlteLen = testBuildPng(2, 1, 8, 3, 0, idxBad[..], b"", b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..noPlteLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    let plteSmall: [3]u8 = [1, 2, 3]
+    let oorLen = testBuildPng(2, 1, 8, 3, 0, idxBad[..], plteSmall[..], b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..oorLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    let grayPlteLen = testBuildPng(2, 1, 8, 0, 0, grayRaw[..], plteSmall[..], b"", false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..grayPlteLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    let trnsBig: [2]u8 = [10, 20]
+    let idxOk: [3]u8 = [0, 0, 0]
+    let tbLen = testBuildPng(2, 1, 8, 3, 0, idxOk[..], plteSmall[..], trnsBig[..], false, false, pngBuf[..])
+    assert(match DecodePng(pngBuf[0..tbLen], &mut testPngFlate, idatBuf[..], rawBuf[..], dec[..]) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 10. Short caller-owned buffers rejected cleanly on decode and encode.
+    let shortRefLen = testBuildPng(2, 1, 8, 0, 0, grayRaw[..], b"", b"", false, false, pngBuf[..])
+    var tinyIdat: [2]u8
+    var tinyRaw: [2]u8
+    var tinyOut: [4]u8
+    assert(match DecodePng(pngBuf[0..shortRefLen], &mut testPngFlate, tinyIdat[..], rawBuf[..], dec[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    assert(match DecodePng(pngBuf[0..shortRefLen], &mut testPngFlate, idatBuf[..], tinyRaw[..], dec[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    assert(match DecodePng(pngBuf[0..shortRefLen], &mut testPngFlate, idatBuf[..], rawBuf[..], tinyOut[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    var encRgba: [16]u8
+    var encScratch: [20]u8
+    var encTiny: [16]u8
+    assert(match EncodePng(encRgba[..], 2, 2, encScratch[..], encTiny[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    assert(match EncodePng(encRgba[0..4], 2, 2, encScratch[..], pngBuf[..]) {
+        ImageErr.Truncated => true,
+        _ => false,
+    })
+    assert(match EncodePng(encRgba[..], 20000, 1, encScratch[..], pngBuf[..]) {
+        ImageErr.BoundsExceeded => true,
         _ => false,
     })
 }
