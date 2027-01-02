@@ -211,6 +211,167 @@ func factsChecks(plainSrc: str, unsignedBin: str, signedBin: str) uses /proc:exe
     check("offline verification alone reports unchecked facts", run(compiler, inspect) == 0 && str.contains(text(), "\"facts_verified\":false"), text())
 }
 
+func unifiedReceiptChecks(verifiedSrc: str, plainSrc: str, keyPath: str, pubkey: str, wrongPubkey: str, signedBin: str) uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    // 1. kuda verify --receipt on PROVED, UNPROVEN, REFUTED sources.
+    let provedSrc = path("rc_proved.kd")
+    let provedCode = """
+        pkg main
+        verify "ok"(a: u64, b: u64) {
+            var from = a
+            if from > b {
+                from = b
+            }
+            verify.invariant(from <= b, "bounded")
+        }
+        func main() -> i32 uses /io/stdout:wo {
+            println("ok")
+            return 0
+        }
+        """
+    let unprovenSrc = path("rc_unproven.kd")
+    let unprovenCode = """
+        pkg main
+        func share(a: u64, b: u64) -> u64 {
+            var r: u64
+            if a == 0 {
+                r = 0
+            } else {
+                r = b
+            }
+            return r
+        }
+        @ensures(result >= 0)
+        func wrap(x: u64) -> u64 {
+            return share(x, x)
+        }
+        func main() -> i32 { return 0 }
+        """
+    let refutedSrc = path("rc_refuted.kd")
+    let refutedCode = """
+        pkg main
+        func bad(a: u64, d: u64) -> u64 { return a / d }
+        func main() -> i32 { return 0 }
+        """
+    let saved = save(provedSrc, provedCode.bytes()) && save(unprovenSrc, unprovenCode.bytes()) && save(refutedSrc, refutedCode.bytes())
+    check("write kuda-receipt-1 fixture sources", saved, "save failed")
+    let rcProvedArgs: [3]str = ["verify", "--receipt", provedSrc]
+    let rcProvedExit = run(compiler, rcProvedArgs)
+    let rcProvedJson = cat(text(), "")
+    check("verify --receipt emits PROVED kuda-receipt-1", rcProvedExit == 0 && str.contains(rcProvedJson, "\"format\":\"kuda-receipt-1\"") && str.contains(rcProvedJson, "\"status\":\"PROVED\"") && str.contains(rcProvedJson, "\"summary\":{\"proved\":1,\"unproven\":0,\"refuted\":0}") && str.contains(rcProvedJson, "\"obligations\":[{"), rcProvedJson)
+    let receiptPath = path("proved.receipt.json")
+    check("save PROVED kuda-receipt-1 artifact", save(receiptPath, rcProvedJson.bytes()), "save failed")
+    let rcUnpArgs: [3]str = ["verify", "--receipt", unprovenSrc]
+    let rcUnpExit = run(compiler, rcUnpArgs)
+    let rcUnpJson = cat(text(), "")
+    check("verify --receipt emits UNPROVEN contract (exit 0 without --strict)", rcUnpExit == 0 && str.contains(rcUnpJson, "\"format\":\"kuda-receipt-1\"") && str.contains(rcUnpJson, "\"status\":\"UNPROVEN\"") && str.contains(rcUnpJson, "\"unproven\":1"), rcUnpJson)
+    let rcUnpStrictArgs: [4]str = ["verify", "--receipt", "--strict", unprovenSrc]
+    let rcUnpStrictExit = run(compiler, rcUnpStrictArgs)
+    let rcUnpStrictJson = cat(text(), "")
+    check("verify --receipt --strict exits 1 on UNPROVEN", rcUnpStrictExit == 1 && str.contains(rcUnpStrictJson, "\"status\":\"UNPROVEN\""), rcUnpStrictJson)
+    let rcRefArgs: [3]str = ["verify", "--receipt", refutedSrc]
+    let rcRefExit = run(compiler, rcRefArgs)
+    let rcRefJson = cat(text(), "")
+    check("verify --receipt emits REFUTED (exit 1)", rcRefExit == 1 && str.contains(rcRefJson, "\"format\":\"kuda-receipt-1\"") && str.contains(rcRefJson, "\"status\":\"REFUTED\"") && str.contains(rcRefJson, "\"kind\":\"div\"") && str.contains(rcRefJson, "\"refuted\":1"), rcRefJson)
+    let rcDupJsonArgs: [4]str = ["verify", "--receipt", "--json", provedSrc]
+    let rcDupExit = run(compiler, rcDupJsonArgs)
+    let rcDupOut = cat(text(), "")
+    check("verify --receipt --json emits single kuda-receipt-1 object", rcDupExit == 0 && rcDupOut == rcProvedJson, rcDupOut)
+    // 2. build --seal --proof=<receipt> accepts PROVED kuda-receipt-1 and rejects invalid/REFUTED/UNPROVEN/mismatch.
+    let rcBin = path("rc_signed")
+    let rcBuild: [10]str = ["-i", "PATH=", compiler, "build", "--seal=strict", "--facts", cat("--sign-key=", keyPath), cat("--proof=", receiptPath), "-o", rcBin]
+    var rcBuildFull: [11]str
+    for i in 0..10 {
+        rcBuildFull[i] = rcBuild[i]
+    }
+    rcBuildFull[10] = verifiedSrc
+    check("build --seal=strict --proof=<kuda-receipt-1> succeeds", run("/usr/bin/env", rcBuildFull) == 0 && fs.exists(cat(rcBin, ".proof.json")), text())
+    let badReceipts: [17]str = [rcRefJson, rcUnpJson, "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":2,\"unproven\":0,\"refuted\":0},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"ok\",\"status\":\"PROVED\",\"file\":\"a.kd\",\"line\":1,\"detail\":\"ok\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":1,\"unproven\":0,\"refuted\":0},\"obligations\":[{\"kind\":\"bogus\",\"subject\":\"ok\",\"status\":\"PROVED\",\"file\":\"a.kd\",\"line\":1,\"detail\":\"ok\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"ok\",\"status\":\"PROVED\",\"file\":\"a.kd\",\"line\":1,\"detail\":\"ok\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":1,\"unproven\":0,\"refuted\":0,\"extra\":0},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"ok\",\"status\":\"PROVED\",\"file\":\"a.kd\",\"line\":1,\"detail\":\"ok\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"VERIFIED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[]}", "{\"format\":\"kuda-receipt-1\",\"verdict\":\"VERIFIED\"}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[]} trailing", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":1,\"unproven\":0,\"refuted\":0},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"ok\",\"status\":\"PROVED\",\"file\":\"a.kd\",\"line\":-1,\"detail\":\"ok\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[],\"verify_blocks\":[{\"status\":\"PROVED\"}]}", "{\"verify_blocks\":[{\"status\":\"PROVED\"}],\"obligations\":[],\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"status\":\"PROVED\",\"format\":\"kuda-receipt-1\"}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[],\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[]}", "{\"verdict\":\"VERIFIED\",\"verify_blocks\":[{\"status\":\"PROVED\"}]}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[],\"unproven\":1}", "{\"format\":\"kuda-receipt-1\",\"status\":\"PROVED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":0},\"obligations\":[],\"strict\":true}"]
+    let badRcPath = path("bad_receipt.json")
+    var allBadRejected = true
+    var badDetail = ""
+    for i in 0..badReceipts.len {
+        if !save(badRcPath, badReceipts[i].bytes()) {
+            allBadRejected = false
+            badDetail = "cannot save bad receipt"
+            break
+        }
+        let bb: [6]str = ["build", sealFlag(), cat("--proof=", badRcPath), "-o", path("rc_bad_out"), plainSrc]
+        if run(compiler, bb) == 0 {
+            allBadRejected = false
+            badDetail = badReceipts[i]
+            break
+        }
+    }
+    check("build --seal --proof= rejects invalid/REFUTED/UNPROVEN/mismatched kuda-receipt-1", allBadRejected, badDetail)
+    // 3. kuda receipt inspect (text + --json + all --require-* flags + backwards-compat verify-receipt).
+    let riTextAlt: [10]str = ["receipt", "inspect", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-proof", "--require-ct", "--require-rt", rcBin]
+    let riTextRc = run(compiler, riTextAlt)
+    let riTextOut = cat(text(), "")
+    check("receipt inspect human output includes status, binary_sha256, obligations", riTextRc == 0 && str.contains(riTextOut, "receipt: valid") && str.contains(riTextOut, "binary_sha256: ") && str.contains(riTextOut, "status: PROVED") && str.contains(riTextOut, "obligations (") && str.contains(riTextOut, "constant_time") && str.contains(riTextOut, "realtime"), riTextOut)
+    let riJsonArgs: [11]str = ["receipt", "inspect", "--json", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-proof", "--require-ct", "--require-rt", rcBin]
+    let riJsonRc = run(compiler, riJsonArgs)
+    let riJsonOut = cat(text(), "")
+    check("receipt inspect --json emits unified kuda-receipt-1", riJsonRc == 0 && str.contains(riJsonOut, "\"format\":\"kuda-receipt-1\"") && str.contains(riJsonOut, "\"status\":\"PROVED\"") && str.contains(riJsonOut, "\"binary_sha256\":\"") && str.contains(riJsonOut, "\"proof_verified\":true") && str.contains(riJsonOut, "\"facts_verified\":true") && str.contains(riJsonOut, "\"sig_valid\":true") && str.contains(riJsonOut, "\"capabilities\":{"), riJsonOut)
+    // receipt inspect rejects wrong pubkey and missing/tampered proof.
+    let riWrongPk: [7]str = ["receipt", "inspect", "--pubkey", wrongPubkey, "--require-signed", "--json", rcBin]
+    check("receipt inspect rejects wrong --pubkey", run(compiler, riWrongPk) == 1 && str.contains(text(), "\"valid\":false"), text())
+    let vrCompat: [10]str = ["verify-receipt", "--pubkey", pubkey, "--require-signed", "--require-facts", "--require-proof", "--require-ct", "--require-rt", "--json", rcBin]
+    check("verify-receipt remains backwards-compatible with kuda-receipt-1 proof", run(compiler, vrCompat) == 0 && str.contains(text(), "\"format\":\"kuda-seal-1\"") && str.contains(text(), "\"proof_verified\":true"), text())
+    let riCustomProof: [7]str = ["receipt", "inspect", "--proof", receiptPath, "--require-proof", "--json", rcBin]
+    check("receipt inspect --proof <path> succeeds", run(compiler, riCustomProof) == 0 && str.contains(text(), "\"proof_verified\":true"), text())
+    let riNoProof: [5]str = ["receipt", "inspect", "--require-proof", "--json", signedBin]
+    check("receipt inspect --require-proof fails when binary has no proof digest", run(compiler, riNoProof) == 1 && str.contains(text(), "proof_sha256"), text())
+    let riBadSub: [3]str = ["receipt", "unknown", rcBin]
+    check("receipt unknown subcommand exits 2", run(compiler, riBadSub) == 2, text())
+    // Symlinked .proof.json refused by receipt inspect even without --require-proof.
+    let proofSidecar = cat(rcBin, ".proof.json")
+    let origProof = readAll(proofSidecar)
+    let savedOrigProof = origProof.len > 0 && save(path("orig_rc_proof.json"), origProof)
+    fs.unlink(proofSidecar)
+    let symProof: [3]str = ["-s", receiptPath, proofSidecar]
+    let symProofOk = savedOrigProof && run("/bin/ln", symProof) == 0
+    let riSym: [3]str = ["receipt", "inspect", rcBin]
+    check("receipt inspect refuses symlinked .proof.json", symProofOk && run(compiler, riSym) == 1, text())
+    fs.unlink(proofSidecar)
+    let _ = save(proofSidecar, readAll(path("orig_rc_proof.json")))
+    // Reordered valid kuda-receipt-1 keys accepted by build --seal --proof= and receipt inspect.
+    let reorderedPath = path("reordered.receipt.json")
+    let reorderedJson = "{\"obligations\":[{\"detail\":\"ok\",\"line\":2,\"file\":\"r.kd\",\"status\":\"PROVED\",\"subject\":\"s\",\"kind\":\"contract\"}],\"summary\":{\"refuted\":0,\"unproven\":0,\"proved\":1},\"status\":\"PROVED\",\"format\":\"kuda-receipt-1\"}"
+    let reorderedBin = path("reordered_bin")
+    let reorderedBuild: [6]str = ["build", sealFlag(), cat("--proof=", reorderedPath), "-o", reorderedBin, plainSrc]
+    let reorderedInspect: [5]str = ["receipt", "inspect", "--require-proof", "--json", reorderedBin]
+    let reorderedOk = save(reorderedPath, reorderedJson.bytes()) && run(compiler, reorderedBuild) == 0 && run(compiler, reorderedInspect) == 0
+    check("reordered valid kuda-receipt-1 accepted and inspected", reorderedOk && str.contains(text(), "\"format\":\"kuda-receipt-1\"") && str.contains(text(), "\"proved\":1"), text())
+    // Legacy verify --json with multiple locations in contracts extracts every location.
+    let legContractsPath = path("legacy_contracts.json")
+    let legContractsJson = "{\"ok\":true,\"count\":0,\"overflow\":false,\"c4401\":0,\"c8003\":0,\"c4301\":0,\"codes\":[],\"contracts\":[{\"kind\":\"div_non_zero\",\"status\":\"PROVED\",\"count\":2,\"offsets\":[10,20],\"locations\":[{\"file\":\"x.kd\",\"offset\":10,\"line\":3,\"column\":5},{\"file\":\"y.kd\",\"offset\":20,\"line\":9,\"column\":7}]}]}"
+    let legBin = path("legacy_contracts_bin")
+    let legBuild: [6]str = ["build", sealFlag(), cat("--proof=", legContractsPath), "-o", legBin, plainSrc]
+    let legInspect: [5]str = ["receipt", "inspect", "--require-proof", "--json", legBin]
+    let legOk = save(legContractsPath, legContractsJson.bytes()) && run(compiler, legBuild) == 0 && run(compiler, legInspect) == 0
+    check("receipt inspect extracts legacy contracts array", legOk && str.contains(text(), "\"proved\":2") && str.contains(text(), "\"kind\":\"div\"") && str.contains(text(), "\"subject\":\"div_non_zero\"") && str.contains(text(), "\"line\":3") && str.contains(text(), "\"line\":9"), text())
+    // Nested kuda.toml without root/src .kd files (including markup-only src/) fails closed with kuda-receipt-1.
+    let nestedDir = path("nested_app/src/lib")
+    let mkNested: [3]str = ["-p", nestedDir, ""]
+    let nestedToml = path("nested_app/kuda.toml")
+    let nestedMain = path("nested_app/src/lib/main.kd")
+    let nestedKdm = path("nested_app/src/index.kdm")
+    let nestedOk = run("/bin/mkdir", mkNested[0..2]) == 0 && save(nestedToml, "[package]\nname = \"nested\"\nmodule = \"example.com/nested\"\n".bytes()) && save(nestedMain, "pkg lib\nfunc F() -> i32 { return 1 }\n".bytes()) && save(nestedKdm, "<p>hi</p>\n".bytes())
+    let nestedVerify: [4]str = ["verify", "--receipt", "--strict", nestedToml]
+    check("verify --receipt --strict rejects manifest without verifiable sources", nestedOk && run(compiler, nestedVerify) == 1 && str.contains(text(), "\"format\":\"kuda-receipt-1\"") && str.contains(text(), "\"status\":\"REFUTED\""), text())
+    // Missing --protocol under verify --receipt emits canonical kuda-receipt-1 JSON.
+    let protoMiss: [6]str = ["verify", "--receipt", "--strict", "--protocol", path("missing.protocol"), plainSrc]
+    check("verify --receipt --protocol missing emits kuda-receipt-1", run(compiler, protoMiss) == 1 && str.contains(text(), "\"format\":\"kuda-receipt-1\"") && str.contains(text(), "\"status\":\"REFUTED\"") && str.contains(text(), "\"subject\":\"protocol\""), text())
+    // @realtime KD3405 failure under verify --receipt reports kind="realtime".
+    let rtBadSrc = path("rt_bad.kd")
+    let rtBadCode = "pkg main\n@realtime(max_stack = 4KiB, alloc = 0)\nfunc step() -> usize { let c = chan<usize>(1)\nc <- 1\nreturn <-c }\nfunc main() -> i32 { return step() as i32 }\n"
+    let rtBadArgs: [3]str = ["verify", "--receipt", rtBadSrc]
+    check("verify --receipt classifies KD3405 as realtime", save(rtBadSrc, rtBadCode.bytes()) && run(compiler, rtBadArgs) == 1 && str.contains(text(), "\"format\":\"kuda-receipt-1\"") && str.contains(text(), "\"kind\":\"realtime\"") && str.contains(text(), "\"subject\":\"KD3405\""), text())
+    // Missing grammar table under verify --receipt emits canonical kuda-receipt-1 JSON.
+    let missGramArgs: [4]str = ["verify", "--receipt", rtBadSrc, path("missing.gtsv3raw")]
+    check("verify --receipt missing grammar emits kuda-receipt-1", run(compiler, missGramArgs) == 2 && str.contains(text(), "\"format\":\"kuda-receipt-1\"") && str.contains(text(), "\"status\":\"REFUTED\"") && str.contains(text(), "\"subject\":\"grammar\""), text())
+}
+
 func suite() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     let verifiedSrc = path("verified.kd")
     let verifiedCode = """
@@ -447,6 +608,7 @@ func main() -> i32 {
         check("linux/arm64 signed EM_AARCH64 passes verify-receipt --require-signed --require-ct --require-rt", isAarch64 && avRc == 0, text())
     }
     factsChecks(plainSrc, unsignedBin, signedBin)
+    unifiedReceiptChecks(verifiedSrc, plainSrc, keyPath, pubkey, wrongPubkey, signedBin)
 }
 
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {

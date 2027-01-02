@@ -1,0 +1,1072 @@
+pkg main
+
+import kudac
+
+// --- kuda receipt inspect [flags] <binary> ---
+// Emits one unified human-readable report (or canonical kuda-receipt-1 JSON
+// augmented with binary SHA-256, capabilities, realtime/constant-time
+// verification, and parsed proof obligations).
+const (
+    RcMaxObligations: usize = 4096
+    RcStrPoolBytes: usize = 524288
+    RcValBufBytes: usize = 4096
+    RcShaChunkBytes: usize = 65536
+)
+
+struct RcObligation {
+    kindOff: u32,
+    kindLen: u32,
+    subjOff: u32,
+    subjLen: u32,
+    statusOff: u32,
+    statusLen: u32,
+    fileOff: u32,
+    fileLen: u32,
+    line: u64,
+    detailOff: u32,
+    detailLen: u32,
+}
+
+var rcObligations: [RcMaxObligations]RcObligation
+
+var rcObCount: usize
+
+var rcStrPool: [RcStrPoolBytes]u8
+
+var rcStrUsed: usize
+
+var rcTmpBuf: [RcValBufBytes]u8
+
+var rcShaBuf: [RcShaChunkBytes]u8
+
+func rcResetObligations() {
+    rcObCount = 0
+    rcStrUsed = 0
+}
+
+func rcIntern(s: str, offOut: &mut u32, lenOut: &mut u32) -> bool {
+    guard rcStrUsed + s.len <= rcStrPool.len else {
+        return false
+    }
+    let start = rcStrUsed
+    for i in 0..s.len {
+        rcStrPool[start + i] = s[i]
+    }
+    * offOut = start as u32
+    * lenOut = s.len as u32
+    rcStrUsed += s.len
+    return true
+}
+
+func rcText(off: u32, length: u32) -> str {
+    let st = off as usize
+    let en = st + (length as usize)
+    guard en <= rcStrPool.len else {
+        return ""
+    }
+    return rcStrPool[st..en].as_str()
+}
+
+func rcPushObligation(kind: str, subj: str, status: str, file: str, line: u64, detail: str) -> bool {
+    guard rcObCount < RcMaxObligations else {
+        return false
+    }
+    var o: RcObligation
+    o.line = line
+    guard rcIntern(kind, &mut o.kindOff, &mut o.kindLen) && rcIntern(subj, &mut o.subjOff, &mut o.subjLen) && rcIntern(status, &mut o.statusOff, &mut o.statusLen) && rcIntern(file, &mut o.fileOff, &mut o.fileLen) && rcIntern(detail, &mut o.detailOff, &mut o.detailLen) else {
+        return false
+    }
+    rcObligations[rcObCount] = o
+    rcObCount += 1
+    return true
+}
+
+func rcFormatUsize(n: usize, mut dst: []mut u8) -> str {
+    if n == 0 {
+        guard dst.len >= 1 else {
+            return "0"
+        }
+        dst[0] = ByteZero
+        return dst[0..1].as_str()
+    }
+    var tmp: [24]u8
+    var p = tmp.len
+    var v = n
+    while v > 0 {
+        p -= 1
+        tmp[p] = ByteZero + ((v % 10) as u8)
+        v /= 10
+    }
+    let len = tmp.len - p
+    guard len <= dst.len else {
+        return "0"
+    }
+    for i in 0..len {
+        dst[i] = tmp[p + i]
+    }
+    return dst[0..len].as_str()
+}
+
+func rcComputeBinarySha256(fd: i32, mut hexOut: []mut u8) -> bool uses /fs:ro {
+    guard hexOut.len == 64 else {
+        return false
+    }
+    let size = fs.fsize(fd)
+    guard size.err == 0 && size.val > 0 else {
+        return false
+    }
+    kudac.pkg_sha256_init()
+    var off: u64
+    let total = size.val as u64
+    while off < total {
+        var want = RcShaChunkBytes
+        let rem = total - off
+        if rem < (want as u64) {
+            want = rem as usize
+        }
+        guard readAt(fd, off, rcShaBuf[0..want]) else {
+            return false
+        }
+        kudac.pkg_sha256_update(rcShaBuf[0..want])
+        off += want as u64
+    }
+    guard kudac.pkg_sha256_final() else {
+        return false
+    }
+    var digest: [32]u8
+    for i in 0..8 {
+        let w = kudac.pkg_sha_word(i as u32)
+        digest[i * 4] = ((w >> 24u32) & 0xffu32) as u8
+        digest[i * 4 + 1] = ((w >> 16u32) & 0xffu32) as u8
+        digest[i * 4 + 2] = ((w >> 8u32) & 0xffu32) as u8
+        digest[i * 4 + 3] = (w & 0xffu32) as u8
+    }
+    mod_hex_encode(digest[..], hexOut)
+    return true
+}
+
+func rcSkipValue(data: []u8, pos: &mut usize) -> bool {
+    proofJsonSkipWs(data, pos)
+    guard *pos < data.len else {
+        return false
+    }
+    let b = data[*pos]
+    if b == ByteQuote {
+        var dLen: usize
+        var dToo = false
+        return proofJsonParseString(data, pos, false, rcTmpBuf[..], 0, 0, &mut dLen, &mut dToo) == ""
+    }
+    if b == 123u8 || b == 91u8 {
+        var depth: usize = 1
+        * pos += 1
+        while *pos < data.len && depth > 0 {
+            let c = data[*pos]
+            if c == ByteQuote {
+                var dLen: usize
+                var dToo = false
+                guard proofJsonParseString(data, pos, false, rcTmpBuf[..], 0, 0, &mut dLen, &mut dToo) == "" else {
+                    return false
+                }
+                continue
+            }
+            if c == 123u8 || c == 91u8 {
+                depth += 1
+            } else if c == 125u8 || c == ByteRBracket {
+                depth -= 1
+            }
+            * pos += 1
+        }
+        return depth == 0
+    }
+    if b == 116u8 {
+        return proofJsonMatchLit(data, pos, "true")
+    }
+    if b == 102u8 {
+        return proofJsonMatchLit(data, pos, "false")
+    }
+    if b == 110u8 {
+        return proofJsonMatchLit(data, pos, "null")
+    }
+    var rs: usize
+    var re: usize
+    return proofJsonParseNumber(data, pos, &mut rs, &mut re) == ""
+}
+
+func rcParseStrIntoPool(data: []u8, pos: &mut usize, offOut: &mut u32, lenOut: &mut u32) -> bool {
+    let start = rcStrUsed
+    var sLen: usize
+    var tooLong = false
+    guard proofJsonParseString(data, pos, true, rcStrPool[..], start, rcStrPool.len - start, &mut sLen, &mut tooLong) == "" && !tooLong else {
+        return false
+    }
+    * offOut = start as u32
+    * lenOut = sLen as u32
+    rcStrUsed += sLen
+    return true
+}
+
+func rcParseStrToTmp(data: []u8, pos: &mut usize) -> str {
+    var sLen: usize
+    var tooLong = false
+    if proofJsonParseString(data, pos, true, rcTmpBuf[..], 0, rcTmpBuf.len, &mut sLen, &mut tooLong) != "" || tooLong {
+        return ""
+    }
+    return rcTmpBuf[0..sLen].as_str()
+}
+
+func rcParseLocationObj(data: []u8, pos: &mut usize, fileOff: &mut u32, fileLen: &mut u32, lineOut: &mut u64) -> bool {
+    proofJsonSkipWs(data, pos)
+    guard *pos < data.len && data[*pos] == 123u8 else {
+        return false
+    }
+    * pos += 1
+    var first = true
+    while true {
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len else {
+            return false
+        }
+        if data[*pos] == 125u8 {
+            *pos += 1
+            return true
+        }
+        if !first {
+            guard data[*pos] == 44u8 else {
+                return false
+            }
+            * pos += 1
+            proofJsonSkipWs(data, pos)
+        }
+        first = false
+        let key = rcParseStrToTmp(data, pos)
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len && data[*pos] == ByteColon else {
+            return false
+        }
+        * pos += 1
+        proofJsonSkipWs(data, pos)
+        if key == "file" {
+            guard rcParseStrIntoPool(data, pos, fileOff, fileLen) else {
+                return false
+            }
+        } else if key == "line" {
+            var rs: usize
+            var re: usize
+            guard proofJsonParseNumber(data, pos, &mut rs, &mut re) == "" && proofJsonParseUint64(data, rs, re, lineOut) else {
+                return false
+            }
+        } else {
+            guard rcSkipValue(data, pos) else {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+func rcParseObligationObj(data: []u8, pos: &mut usize) -> bool {
+    proofJsonSkipWs(data, pos)
+    guard *pos < data.len && data[*pos] == 123u8 && rcObCount < RcMaxObligations else {
+        return false
+    }
+    * pos += 1
+    var o: RcObligation
+    var first = true
+    while true {
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len else {
+            return false
+        }
+        if data[*pos] == 125u8 {
+            *pos += 1
+            rcObligations[rcObCount] = o
+            rcObCount += 1
+            return true
+        }
+        if !first {
+            guard data[*pos] == 44u8 else {
+                return false
+            }
+            * pos += 1
+            proofJsonSkipWs(data, pos)
+        }
+        first = false
+        let key = rcParseStrToTmp(data, pos)
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len && data[*pos] == ByteColon else {
+            return false
+        }
+        * pos += 1
+        proofJsonSkipWs(data, pos)
+        if key == "kind" {
+            guard rcParseStrIntoPool(data, pos, &mut o.kindOff, &mut o.kindLen) else {
+                return false
+            }
+        } else if key == "subject" {
+            guard rcParseStrIntoPool(data, pos, &mut o.subjOff, &mut o.subjLen) else {
+                return false
+            }
+        } else if key == "status" {
+            guard rcParseStrIntoPool(data, pos, &mut o.statusOff, &mut o.statusLen) else {
+                return false
+            }
+        } else if key == "file" {
+            guard rcParseStrIntoPool(data, pos, &mut o.fileOff, &mut o.fileLen) else {
+                return false
+            }
+        } else if key == "line" {
+            var rs: usize
+            var re: usize
+            guard proofJsonParseNumber(data, pos, &mut rs, &mut re) == "" && proofJsonParseUint64(data, rs, re, &mut o.line) else {
+                return false
+            }
+        } else if key == "detail" {
+            guard rcParseStrIntoPool(data, pos, &mut o.detailOff, &mut o.detailLen) else {
+                return false
+            }
+        } else {
+            guard rcSkipValue(data, pos) else {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+func rcParseLegacyBlockObj(data: []u8, pos: &mut usize) -> bool {
+    proofJsonSkipWs(data, pos)
+    guard *pos < data.len && data[*pos] == 123u8 && rcObCount < RcMaxObligations else {
+        return false
+    }
+    * pos += 1
+    var o: RcObligation
+    var first = true
+    while true {
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len else {
+            return false
+        }
+        if data[*pos] == 125u8 {
+            *pos += 1
+            guard rcIntern("contract", &mut o.kindOff, &mut o.kindLen) else {
+                return false
+            }
+            if o.subjLen == 0 {
+                guard rcIntern("verify_block", &mut o.subjOff, &mut o.subjLen) else {
+                    return false
+                }
+            }
+            if o.detailLen == 0 {
+                guard rcIntern("verify block", &mut o.detailOff, &mut o.detailLen) else {
+                    return false
+                }
+            }
+            rcObligations[rcObCount] = o
+            rcObCount += 1
+            return true
+        }
+        if !first {
+            guard data[*pos] == 44u8 else {
+                return false
+            }
+            * pos += 1
+            proofJsonSkipWs(data, pos)
+        }
+        first = false
+        let key = rcParseStrToTmp(data, pos)
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len && data[*pos] == ByteColon else {
+            return false
+        }
+        * pos += 1
+        proofJsonSkipWs(data, pos)
+        if key == "status" {
+            guard rcParseStrIntoPool(data, pos, &mut o.statusOff, &mut o.statusLen) else {
+                return false
+            }
+        } else if key == "reason" {
+            guard rcParseStrIntoPool(data, pos, &mut o.detailOff, &mut o.detailLen) else {
+                return false
+            }
+            if o.detailLen > 0 {
+                o.subjOff = o.detailOff
+                o.subjLen = o.detailLen
+            }
+        } else if key == "location" {
+            guard rcParseLocationObj(data, pos, &mut o.fileOff, &mut o.fileLen, &mut o.line) else {
+                return false
+            }
+        } else {
+            guard rcSkipValue(data, pos) else {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+func rcParseLegacyContractObj(data: []u8, pos: &mut usize) -> bool {
+    proofJsonSkipWs(data, pos)
+    let base = rcObCount
+    guard *pos < data.len && data[*pos] == 123u8 && base < RcMaxObligations else {
+        return false
+    }
+    * pos += 1
+    var o: RcObligation
+    var rawKindOff: u32
+    var rawKindLen: u32
+    var locCount: usize
+    var first = true
+    while true {
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len else {
+            return false
+        }
+        if data[*pos] == 125u8 {
+            *pos += 1
+            let rawKind = rcText(rawKindOff, rawKindLen)
+            let canonKind = if rawKind == "slice_bounds" {
+                "bounds"
+            } else if rawKind == "div_non_zero" {
+                "div"
+            } else {
+                "contract"
+            }
+            guard rcIntern(canonKind, &mut o.kindOff, &mut o.kindLen) else {
+                return false
+            }
+            o.subjOff = rawKindOff
+            o.subjLen = rawKindLen
+            if o.subjLen == 0 {
+                guard rcIntern("contract", &mut o.subjOff, &mut o.subjLen) else {
+                    return false
+                }
+            }
+            if o.detailLen == 0 {
+                guard rcIntern("contract", &mut o.detailOff, &mut o.detailLen) else {
+                    return false
+                }
+            }
+            if locCount == 0 {
+                rcObligations[base] = o
+                rcObCount = base + 1
+            } else {
+                for i in 0..locCount {
+                    var entry = rcObligations[base + i]
+                    entry.kindOff = o.kindOff
+                    entry.kindLen = o.kindLen
+                    entry.subjOff = o.subjOff
+                    entry.subjLen = o.subjLen
+                    entry.statusOff = o.statusOff
+                    entry.statusLen = o.statusLen
+                    entry.detailOff = o.detailOff
+                    entry.detailLen = o.detailLen
+                    rcObligations[base + i] = entry
+                }
+                rcObCount = base + locCount
+            }
+            return true
+        }
+        if !first {
+            guard data[*pos] == 44u8 else {
+                return false
+            }
+            * pos += 1
+            proofJsonSkipWs(data, pos)
+        }
+        first = false
+        let key = rcParseStrToTmp(data, pos)
+        proofJsonSkipWs(data, pos)
+        guard *pos < data.len && data[*pos] == ByteColon else {
+            return false
+        }
+        * pos += 1
+        proofJsonSkipWs(data, pos)
+        if key == "kind" {
+            guard rcParseStrIntoPool(data, pos, &mut rawKindOff, &mut rawKindLen) else {
+                return false
+            }
+        } else if key == "status" {
+            guard rcParseStrIntoPool(data, pos, &mut o.statusOff, &mut o.statusLen) else {
+                return false
+            }
+        } else if key == "locations" {
+            guard *pos < data.len && data[*pos] == 91u8 else {
+                return false
+            }
+            * pos += 1
+            var lf = true
+            while true {
+                proofJsonSkipWs(data, pos)
+                guard *pos < data.len else {
+                    return false
+                }
+                if data[*pos] == ByteRBracket {
+                    *pos += 1
+                    break
+                }
+                if !lf {
+                    guard data[*pos] == 44u8 else {
+                        return false
+                    }
+                    * pos += 1
+                }
+                lf = false
+                guard base + locCount < RcMaxObligations else {
+                    return false
+                }
+                var loc: RcObligation
+                guard rcParseLocationObj(data, pos, &mut loc.fileOff, &mut loc.fileLen, &mut loc.line) else {
+                    return false
+                }
+                rcObligations[base + locCount] = loc
+                locCount += 1
+            }
+        } else {
+            guard rcSkipValue(data, pos) else {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+// Parse obligations out of a validated proof artifact (kuda-receipt-1,
+// legacy `kuda verify --json`, or LRAT verdict JSON).
+func rcExtractProofObligations(data: []u8, proofPath: str) -> str {
+    var pos: usize
+    proofJsonSkipWs(data, &mut pos)
+    guard pos < data.len && data[pos] == 123u8 else {
+        return "malformed proof JSON"
+    }
+    pos += 1
+    var isReceipt = false
+    var hasVerdict = false
+    var hasObligations = false
+    var hasLegacyBlocks = false
+    var hasLegacyContracts = false
+    var hasLegacyStrict = false
+    var hasLegacyUnproven = false
+    var lratVerdictOff: u32
+    var lratVerdictLen: u32
+    var first = true
+    while true {
+        proofJsonSkipWs(data, &mut pos)
+        guard pos < data.len else {
+            return "truncated proof JSON"
+        }
+        if data[pos] == 125u8 {
+            break
+        }
+        if !first {
+            guard data[pos] == 44u8 else {
+                return "malformed proof JSON separator"
+            }
+            pos += 1
+            proofJsonSkipWs(data, &mut pos)
+        }
+        first = false
+        let key = rcParseStrToTmp(data, &mut pos)
+        proofJsonSkipWs(data, &mut pos)
+        guard pos < data.len && data[pos] == ByteColon else {
+            return "malformed proof JSON key"
+        }
+        pos += 1
+        proofJsonSkipWs(data, &mut pos)
+        if key == "format" {
+            let fmt = rcParseStrToTmp(data, &mut pos)
+            if fmt == "kuda-receipt-1" {
+                isReceipt = true
+            }
+        } else if key == "strict" {
+            hasLegacyStrict = true
+            guard rcSkipValue(data, &mut pos) else {
+                return "malformed proof JSON value"
+            }
+        } else if key == "unproven" {
+            hasLegacyUnproven = true
+            guard rcSkipValue(data, &mut pos) else {
+                return "malformed proof JSON value"
+            }
+        } else if key == "verdict" {
+            hasVerdict = true
+            guard rcParseStrIntoPool(data, &mut pos, &mut lratVerdictOff, &mut lratVerdictLen) else {
+                return "proof obligation buffer exceeded"
+            }
+        } else if key == "obligations" {
+            hasObligations = true
+            guard pos < data.len && data[pos] == 91u8 else {
+                return "malformed obligations array"
+            }
+            pos += 1
+            var af = true
+            while true {
+                proofJsonSkipWs(data, &mut pos)
+                guard pos < data.len else {
+                    return "truncated obligations array"
+                }
+                if data[pos] == ByteRBracket {
+                    pos += 1
+                    break
+                }
+                if !af {
+                    guard data[pos] == 44u8 else {
+                        return "malformed obligations separator"
+                    }
+                    pos += 1
+                }
+                af = false
+                guard rcParseObligationObj(data, &mut pos) else {
+                    return "proof obligations exceed inspector capacity"
+                }
+            }
+        } else if key == "verify_blocks" {
+            hasLegacyBlocks = true
+            guard pos < data.len && data[pos] == 91u8 else {
+                return "malformed verify_blocks array"
+            }
+            pos += 1
+            var af = true
+            while true {
+                proofJsonSkipWs(data, &mut pos)
+                guard pos < data.len else {
+                    return "truncated verify_blocks array"
+                }
+                if data[pos] == ByteRBracket {
+                    pos += 1
+                    break
+                }
+                if !af {
+                    guard data[pos] == 44u8 else {
+                        return "malformed verify_blocks separator"
+                    }
+                    pos += 1
+                }
+                af = false
+                guard rcParseLegacyBlockObj(data, &mut pos) else {
+                    return "proof obligations exceed inspector capacity"
+                }
+            }
+        } else if key == "contracts" {
+            hasLegacyContracts = true
+            guard pos < data.len && data[pos] == 91u8 else {
+                return "malformed contracts array"
+            }
+            pos += 1
+            var af = true
+            while true {
+                proofJsonSkipWs(data, &mut pos)
+                guard pos < data.len else {
+                    return "truncated contracts array"
+                }
+                if data[pos] == ByteRBracket {
+                    pos += 1
+                    break
+                }
+                if !af {
+                    guard data[pos] == 44u8 else {
+                        return "malformed contracts separator"
+                    }
+                    pos += 1
+                }
+                af = false
+                guard rcParseLegacyContractObj(data, &mut pos) else {
+                    return "proof obligations exceed inspector capacity"
+                }
+            }
+        } else {
+            guard rcSkipValue(data, &mut pos) else {
+                return "malformed proof JSON value"
+            }
+        }
+    }
+    if isReceipt && (hasVerdict || hasLegacyBlocks || hasLegacyContracts || hasLegacyStrict || hasLegacyUnproven) {
+        return "kuda-receipt-1 cannot be mixed with legacy verify or LRAT fields"
+    }
+    if hasVerdict && (hasObligations || hasLegacyBlocks || hasLegacyContracts || hasLegacyStrict || hasLegacyUnproven) {
+        return "LRAT verdict JSON cannot be mixed with legacy verify or receipt fields"
+    }
+    if !isReceipt && hasObligations {
+        return "proof JSON has obligations without format kuda-receipt-1"
+    }
+    if !isReceipt && hasVerdict && lratVerdictLen > 0 {
+        guard rcPushObligation("lrat", "lrat", "PROVED", proofPath, 0u64, rcText(lratVerdictOff, lratVerdictLen)) else {
+            return "proof obligations exceed inspector capacity"
+        }
+    }
+    return ""
+}
+
+func rcFail(name: str, asJson: bool, msg: str, code: i32) -> i32 uses /io/stdout:wo, /io/stderr:wo {
+    if asJson {
+        print("{\"format\":\"kuda-receipt-1\",\"valid\":false,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"capability\",\"subject\":\"receipt\",\"status\":\"REFUTED\",\"file\":")
+        tl_print_json_str(name)
+        print(",\"line\":0,\"detail\":")
+        tl_print_json_str(msg)
+        print("}],\"error\":")
+        tl_print_json_str(msg)
+        println("}")
+    } else {
+        eprintln("kuda receipt inspect: {}: {}", name, msg)
+    }
+    return code
+}
+
+func rcPrintObligationsJson() uses /io/stdout:wo {
+    print("[")
+    for i in 0..rcObCount {
+        let o = rcObligations[i]
+        if i > 0 {
+            print(",")
+        }
+        print("{\"kind\":")
+        tl_print_json_str(rcText(o.kindOff, o.kindLen))
+        print(",\"subject\":")
+        tl_print_json_str(rcText(o.subjOff, o.subjLen))
+        print(",\"status\":")
+        tl_print_json_str(rcText(o.statusOff, o.statusLen))
+        print(",\"file\":")
+        tl_print_json_str(rcText(o.fileOff, o.fileLen))
+        print(",\"line\":{},\"detail\":", o.line)
+        tl_print_json_str(rcText(o.detailOff, o.detailLen))
+        print("}")
+    }
+    print("]")
+}
+
+func receiptCommand(cmd: usize) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    guard os.argc() >= 4 && os.argv(2) == "inspect" else {
+        return usageOf(cmd)
+    }
+    var asJson = false
+    var requireSigned = false
+    var requireFacts = false
+    var requireProof = false
+    var requireCt = false
+    var requireRt = false
+    var pubkeyArg = ""
+    var proofArg = ""
+    var name = ""
+    var argIdx: usize = 3
+    while argIdx < os.argc() {
+        let a = os.argv(argIdx)
+        if a == "--json" {
+            asJson = true
+        } else if a == "--require-signed" {
+            requireSigned = true
+        } else if a == "--require-facts" {
+            requireFacts = true
+        } else if a == "--require-proof" {
+            requireProof = true
+        } else if a == "--require-ct" {
+            requireCt = true
+        } else if a == "--require-rt" {
+            requireRt = true
+        } else if a == "--pubkey" {
+            argIdx += 1
+            if argIdx >= os.argc() || os.argv(argIdx) == "" {
+                return usageOf(cmd)
+            }
+            pubkeyArg = os.argv(argIdx)
+        } else if a == "--proof" {
+            argIdx += 1
+            if argIdx >= os.argc() || os.argv(argIdx) == "" || os.argv(argIdx).starts_with("-") || proofArg != "" {
+                return usageOf(cmd)
+            }
+            proofArg = os.argv(argIdx)
+            requireProof = true
+        } else if a == "" || a.starts_with("-") || name != "" {
+            return usageOf(cmd)
+        } else {
+            name = a
+        }
+        argIdx += 1
+    }
+    guard name != "" else {
+        return usageOf(cmd)
+    }
+    rcResetObligations()
+    allowed = Allowed.{ read: false, write: false, scopedRead: false, scopedWrite: false, network: false, environment: false, input: false }
+    let opened = fs.open_ro(name)
+    guard opened.err == 0 else {
+        return rcFail(name, asJson, join("cannot read file (error ", numberText(opened.err as usize), ")"), 2)
+    }
+    let fd = opened.val
+    defer fs.close(fd)
+    let held = join("/proc/self/fd/", numberText(fd as usize), "")
+    var id: [2]usize
+    if fs.identity(held, id) != Regular {
+        return rcFail(name, asJson, "not a regular file", 2)
+    }
+    var binShaHex: [64]u8
+    guard rcComputeBinarySha256(fd, binShaHex[..]) else {
+        return rcFail(name, asJson, "cannot compute binary SHA-256", 2)
+    }
+    let record = sealOf(fd)
+    if record == "" {
+        return rcFail(name, asJson, "unsigned or missing valid .kuda.seal receipt", 2)
+    }
+    if !readRows(record) {
+        return rcFail(name, asJson, "malformed .kuda.seal manifest header", 2)
+    }
+    var expectedHash: [8]u32
+    var bodyLen: usize
+    if !readSealHash(record, expectedHash, &mut bodyLen) {
+        return rcFail(name, asJson, "missing or malformed seal_sha256 digest", 1)
+    }
+    if !verifySealDigest(fd, sealLoadEnd, str.slice(record, 0, bodyLen).bytes(), expectedHash) {
+        return rcFail(name, asJson, "tampered binary or receipt digest mismatch", 1)
+    }
+    let hexAt = bodyLen + SealHashPrefix.len
+    let shaHex = str.slice(record, hexAt, hexAt + 64)
+    let unsignedTailEnd = hexAt + 64 + SealHashSuffix.len
+    let isSigned = record.len > unsignedTailEnd
+    var sigAlg = ""
+    var signerPkHex = ""
+    var sigValid = false
+    if isSigned {
+        if requireSigned && pubkeyArg == "" {
+            return rcFail(name, asJson, "--require-signed needs a trusted --pubkey", 1)
+        }
+        let algAt = hexAt + 64
+        let pkAt = algAt + SealSigAlgPrefix.len
+        let sigAt = pkAt + ModHexPkLen + SealSigPkToSig.len
+        sigAlg = "ML-DSA-65"
+        signerPkHex = str.slice(record, pkAt, pkAt + ModHexPkLen)
+        let sigHex = str.slice(record, sigAt, sigAt + ModHexSigLen)
+        let sigErr = sealVerifySignature(shaHex, signerPkHex, sigHex, pubkeyArg)
+        if sigErr != "" {
+            return rcFail(name, asJson, sigErr, 1)
+        }
+        sigValid = true
+    } else {
+        if requireSigned {
+            return rcFail(name, asJson, "receipt is not signed (--require-signed)", 1)
+        }
+        if pubkeyArg != "" {
+            return rcFail(name, asJson, "receipt is not signed (--pubkey)", 1)
+        }
+    }
+    let body = str.slice(record, 0, bodyLen)
+    let factsHash = sealFactsHash(body)
+    var factsVerified = false
+    if requireFacts {
+        guard factsHash != "" else {
+            return rcFail(name, asJson, "receipt has no valid facts_sha256 digest (--require-facts)", 1)
+        }
+        guard checkFactsFile(join(name, ".facts.json", ""), factsHash) else {
+            return rcFail(name, asJson, "missing, unreadable or mismatched .facts.json (--require-facts)", 1)
+        }
+        factsVerified = true
+    }
+    let proofHash = sealProofHash(body, factsHash)
+    var proofVerified = false
+    if requireProof {
+        guard proofHash != "" else {
+            return rcFail(name, asJson, "receipt has no valid proof_sha256 digest (--require-proof)", 1)
+        }
+        let proofPath = if proofArg != "" {
+            proofArg
+        } else {
+            join(name, ".proof.json", "")
+        }
+        var proofLen: usize
+        let rErr = readProofFileStrict(proofPath, &mut proofLen)
+        if rErr != "" {
+            return rcFail(name, asJson, join(rErr, " (--require-proof)", ""), 1)
+        }
+        var hex: [64]u8
+        guard hashDataHex(sealProofBytes[..proofLen], hex) && proofHexEqual(hex[..], proofHash) else {
+            return rcFail(name, asJson, "proof file SHA-256 digest mismatch (--require-proof)", 1)
+        }
+        let vErr = proofJsonValidate(sealProofBytes[..proofLen])
+        if vErr != "" {
+            return rcFail(name, asJson, join(vErr, " (--require-proof)", ""), 1)
+        }
+        let eErr = rcExtractProofObligations(sealProofBytes[..proofLen], proofPath)
+        if eErr != "" {
+            return rcFail(name, asJson, eErr, 1)
+        }
+        proofVerified = true
+    } else if proofHash != "" {
+        let sidecar = join(name, ".proof.json", "")
+        let lk = fs.lkind(sidecar)
+        if lk.err == 0 && lk.val != 0 {
+            guard lk.val == Regular else {
+                return rcFail(name, asJson, "proof sidecar is not a regular file (symlinks refused)", 1)
+            }
+            var proofLen: usize
+            let rErr = readProofFileStrict(sidecar, &mut proofLen)
+            if rErr != "" {
+                return rcFail(name, asJson, rErr, 1)
+            }
+            var hex: [64]u8
+            guard hashDataHex(sealProofBytes[..proofLen], hex) && proofHexEqual(hex[..], proofHash) else {
+                return rcFail(name, asJson, "proof file SHA-256 digest mismatch", 1)
+            }
+            let vErr = proofJsonValidate(sealProofBytes[..proofLen])
+            if vErr != "" {
+                return rcFail(name, asJson, vErr, 1)
+            }
+            let eErr = rcExtractProofObligations(sealProofBytes[..proofLen], sidecar)
+            if eErr != "" {
+                return rcFail(name, asJson, eErr, 1)
+            }
+            proofVerified = true
+        }
+    }
+    let rawVerif = sealExtractObject(record, "\"verification\": ")
+    var ctFuncs: usize
+    var ctVerified = false
+    var rtFuncs: usize
+    var rtVerified = false
+    if rawVerif != "" {
+        ctFuncs = sealExtractUsize(rawVerif, "\"constant_time_funcs\":")
+        ctVerified = sealExtractBool(rawVerif, "\"constant_time_verified\":")
+        rtFuncs = sealExtractUsize(rawVerif, "\"realtime_funcs\":")
+        rtVerified = sealExtractBool(rawVerif, "\"realtime_verified\":")
+    }
+    if requireCt && (ctFuncs == 0 || !ctVerified) {
+        return rcFail(name, asJson, "receipt has no verified @constant_time functions (--require-ct)", 1)
+    }
+    if requireRt && (rtFuncs == 0 || !rtVerified) {
+        return rcFail(name, asJson, "receipt has no verified @realtime functions (--require-rt)", 1)
+    }
+    var nbuf: [24]u8
+    if ctFuncs > 0 && ctVerified {
+        let ctDetail = join(rcFormatUsize(ctFuncs, nbuf[..]), " verified @constant_time functions", "")
+        guard rcPushObligation("constant_time", "constant_time", "PROVED", name, 0u64, ctDetail) else {
+            return rcFail(name, asJson, "obligations exceed inspector capacity", 1)
+        }
+    }
+    if rtFuncs > 0 && rtVerified {
+        let rtDetail = join(rcFormatUsize(rtFuncs, nbuf[..]), " verified @realtime functions", "")
+        guard rcPushObligation("realtime", "realtime", "PROVED", name, 0u64, rtDetail) else {
+            return rcFail(name, asJson, "obligations exceed inspector capacity", 1)
+        }
+    }
+    var provedCount: usize
+    var unprovenCount: usize
+    var refutedCount: usize
+    for i in 0..rcObCount {
+        let st = rcText(rcObligations[i].statusOff, rcObligations[i].statusLen)
+        if st == "PROVED" {
+            provedCount += 1
+        } else if st == "UNPROVEN" {
+            unprovenCount += 1
+        } else {
+            refutedCount += 1
+        }
+    }
+    let overallStatus = if refutedCount > 0 {
+        "REFUTED"
+    } else if unprovenCount > 0 {
+        "UNPROVEN"
+    } else {
+        "PROVED"
+    }
+    var platform = "linux/amd64"
+    var headLen = SealHead.len
+    if record.starts_with(SealHeadArm64) {
+        platform = "linux/arm64"
+        headLen = SealHeadArm64.len
+    }
+    var usesEnd = headLen
+    while usesEnd < record.len && record[usesEnd] != ByteRBracket {
+        usesEnd += 1
+    }
+    if usesEnd >= record.len {
+        return rcFail(name, asJson, "malformed main_uses array in .kuda.seal receipt", 2)
+    }
+    let mainUsesJson = str.slice(record, headLen - 1, usesEnd + 1)
+    var mode = "seccomp"
+    if str.contains(record, "\"mode\": \"strict\"") {
+        mode = "strict"
+    }
+    var fileWrites = "not restricted"
+    if str.contains(record, "\"file_writes\": \"scoped\"") {
+        fileWrites = "scoped"
+    } else if str.contains(record, "\"file_writes\": \"denied\"") {
+        fileWrites = "denied"
+    }
+    let rawCaps = sealExtractObject(record, "\"capabilities\": ")
+    let hasProc = (allowed.mask & CapProcExec) != 0
+    let hasClock = (allowed.mask & CapClockRo) != 0
+    let hasStdout = (allowed.mask & CapIoStdout) != 0
+    let hasStderr = (allowed.mask & CapIoStderr) != 0
+    let verifJson = if rawVerif != "" {
+        rawVerif
+    } else {
+        "{\"constant_time_funcs\":0,\"constant_time_verified\":false,\"realtime_funcs\":0,\"realtime_verified\":false,\"max_stack_bytes\":0,\"mir_coverage\":\"\"}"
+    }
+    let binShaStr = binShaHex[..].as_str()
+    if asJson {
+        print("{\"format\":\"kuda-receipt-1\",\"status\":\"{}\",\"summary\":{\"proved\":{},\"unproven\":{},\"refuted\":{}},\"obligations\":", overallStatus, provedCount, unprovenCount, refutedCount)
+        rcPrintObligationsJson()
+        print(",\"valid\":true,\"binary\":")
+        tl_print_json_str(name)
+        print(",\"binary_sha256\":\"{}\",\"seal_format\":\"kuda-seal-1\",\"platform\":", binShaStr)
+        tl_print_json_str(platform)
+        print(",\"mode\":")
+        tl_print_json_str(mode)
+        print(",\"file_writes\":")
+        tl_print_json_str(fileWrites)
+        print(",\"main_uses\":{}", mainUsesJson)
+        print(",\"capabilities\":")
+        if rawCaps != "" {
+            print("{}", rawCaps)
+        } else {
+            print("{\"fs_read\":{},\"fs_write\":{},\"net\":{},\"proc_exec\":{},\"env\":{},\"clock\":{},\"io_stdin\":{},\"io_stdout\":{},\"io_stderr\":{},\"auto_denied\":[]}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+        }
+        print(",\"verification\":{}", verifJson)
+        if factsHash != "" {
+            print(",\"facts_sha256\":\"{}\",\"facts_verified\":{}", factsHash, factsVerified)
+        }
+        if proofHash != "" {
+            print(",\"proof_sha256\":\"{}\",\"proof_verified\":{}", proofHash, proofVerified)
+        }
+        print(",\"signed\":{},\"sig_valid\":{},\"signature_alg\":", isSigned, sigValid)
+        tl_print_json_str(sigAlg)
+        print(",\"signer_pubkey\":")
+        tl_print_json_str(signerPkHex)
+        print(",\"seal_sha256\":")
+        tl_print_json_str(shaHex)
+        println("}")
+        return 0
+    }
+    println("receipt: valid (format: kuda-receipt-1, seal_format: kuda-seal-1)")
+    println("status: {} (proved={} unproven={} refuted={})", overallStatus, provedCount, unprovenCount, refutedCount)
+    println("binary: {}", name)
+    println("binary_sha256: {}", binShaStr)
+    println("platform: {}", platform)
+    println("mode: {}", mode)
+    println("file_writes: {}", fileWrites)
+    println("main_uses: {}", mainUsesJson)
+    if rawCaps != "" {
+        println("capabilities: {}", rawCaps)
+    } else {
+        println("capabilities: fs_read={} fs_write={} net={} proc_exec={} env={} clock={} io_stdin={} io_stdout={} io_stderr={}", allowed.read, allowed.write, allowed.network, hasProc, allowed.environment, hasClock, allowed.input, hasStdout, hasStderr)
+    }
+    println("verification: {}", verifJson)
+    if factsHash != "" {
+        println("facts_sha256: {}", factsHash)
+        println("facts_verified: {}", factsVerified)
+    }
+    if proofHash != "" {
+        println("proof_sha256: {}", proofHash)
+        println("proof_verified: {}", proofVerified)
+    }
+    println("signed: {}", isSigned)
+    println("sig_valid: {}", sigValid)
+    println("signature_alg: {}", sigAlg)
+    println("signer_pubkey: {}", signerPkHex)
+    println("seal_sha256: {}", shaHex)
+    println("obligations ({}):", rcObCount)
+    for i in 0..rcObCount {
+        let o = rcObligations[i]
+        println("  [{}] {} {} ({}:{}) {}", rcText(o.statusOff, o.statusLen), rcText(o.kindOff, o.kindLen), rcText(o.subjOff, o.subjLen), rcText(o.fileOff, o.fileLen), o.line, rcText(o.detailOff, o.detailLen))
+    }
+    return 0
+}

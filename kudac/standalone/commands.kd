@@ -67,7 +67,7 @@ func listCommands() {
     offer("lint", CheckGroup, "report doubtful code", "[--strict] [--json] <file.kd>", " --strict --json ")
     offer("lock", ToolGroup, "write or verify deterministic kuda.lock", "[--verify] [--json] [kuda.toml|directory]", " --verify --json ")
     offer("test", CheckGroup, "run the test blocks of a file or package(s)", "[--fn Name] [--cell] [--changed] [--json] [--require-tests] [--embed name=path] <file.kd|dir|./...|pkg...>\n--list [--json] [--require-tests] <file.kd|dir|./...|pkg...>\n--emit-harness <file.kd>", " --fn: --cell --changed --json --list --require-tests --embed: --embed-stdin --emit-harness ")
-    offer("verify", CheckGroup, "check, and prove contracts and layouts", "[--strict] [--json] [--no-cache] [--embed name=path] [--protocol file] <file.kd|directory|kuda.toml>", " --strict --json --no-cache --embed: --protocol: ")
+    offer("verify", CheckGroup, "check, and prove contracts and layouts", "[--strict] [--receipt] [--json] [--no-cache] [--embed name=path] [--protocol file] <file.kd|directory|kuda.toml>", " --strict --receipt --json --no-cache --embed: --protocol: ")
     offer("acid", ToolGroup, "show the callers and effects at one line", "[--json] <file.kd>:<line>", " --json ")
     offer("api", ToolGroup, "search the reference of the libraries", "[topic|query] [--json]", " --json ")
     offer("audit", ToolGroup, "check lockfile, permissions, and mutable refs", "[--json] [kuda.toml|directory]", " --json ")
@@ -98,6 +98,7 @@ func listCommands() {
     offer("tape", ToolGroup, "list a recorded run, or compare two", "list <file>\ndiff <file> <file>", " ")
     offer("targets", ToolGroup, "print the targets and platforms of build", "", " ")
     offer("verify-receipt", ToolGroup, "verify the .kuda.seal receipt of a binary", "[--pubkey <hex>] [--require-signed] [--require-facts] [--require-proof] [--proof <path>] [--require-ct] [--require-rt] [--json] <binary>", " --pubkey: --require-signed --require-facts --require-proof --proof: --require-ct --require-rt --json ")
+    offer("receipt", ToolGroup, "inspect the unified verification receipt of a binary", "inspect [--json] [--pubkey <hex>] [--require-signed] [--require-facts] [--require-proof] [--proof <path>] [--require-ct] [--require-rt] <binary>", " --json --pubkey: --require-signed --require-facts --require-proof --proof: --require-ct --require-rt ")
     offer("daemon", ToolGroup, "manage the warm CoW fork server (Linux only)", "start|stop|status", " ")
     offer("version", ToolGroup, "print the version", "", " ")
     offer("fetch", TrialGroup, "fetch a file over HTTPS (a trial of std.https)", "<https-url> -o <file>", " -o: ")
@@ -398,7 +399,7 @@ func libraryCommand(id: usize) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, 
     return status
 }
 
-func dirHasKudaSource(dir: str) -> bool uses /fs:ro {
+func dirHasSource(dir: str, allowKdm: bool) -> bool uses /fs:ro {
     var buf: [65536]u8
     let listed = fs.list(dir, buf)
     if listed.err != 0 {
@@ -420,7 +421,8 @@ func dirHasKudaSource(dir: str) -> bool uses /fs:ro {
             end += 1
         }
         let name = buf[start..end].as_str()
-        if kind == 8 && buf[start] != ByteDot && (suffix(name, ".kd") || suffix(name, ".kdm")) && !suffix(name, "_test.kd") {
+        let matchExt = suffix(name, ".kd") || (allowKdm && suffix(name, ".kdm"))
+        if kind == 8 && buf[start] != ByteDot && matchExt && targetSource(name) && !suffix(name, "_test.kd") {
             return true
         }
         p += width
@@ -428,10 +430,15 @@ func dirHasKudaSource(dir: str) -> bool uses /fs:ro {
     return false
 }
 
+func dirHasKudaSource(dir: str) -> bool uses /fs:ro {
+    return dirHasSource(dir, true)
+}
+
 // `check` and `verify`. A flag can stand before or after the path.
 func checkCommand(id: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let cmd = os.argv(1)
     var strict: usize
+    var receipt: usize
     var json: usize
     var at: usize
     var table: usize
@@ -450,6 +457,11 @@ func checkCommand(id: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /cl
                 return usageOf(id)
             }
             strict = i
+        } else if s == "--receipt" {
+            if cmd != "verify" {
+                return usageOf(id)
+            }
+            receipt = i
         } else if s == "--json" {
             json = i
         } else if s == "--embed" {
@@ -476,18 +488,24 @@ func checkCommand(id: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /cl
     if at == 0 {
         return usageOf(id)
     }
+    let asJson = json != 0 || receipt != 0
+    kudac.SetVerifyStrict(strict != 0)
+    kudac.SetVerifyReceipt(receipt != 0)
     let path = commandPath(os.argv(at))
     if protocolPath != "" {
         if table != 0 || suffix(path, ".toml") {
             return usageOf(id)
         }
-        checkJson = json != 0
+        checkJson = asJson
         readProtocol()
     }
     // The checker library reads the arguments itself.
     kudac.KeepArgument(1)
     if strict != 0 {
         kudac.KeepArgument(strict)
+    }
+    if receipt != 0 {
+        kudac.KeepArgument(receipt)
     }
     if json != 0 {
         kudac.KeepArgument(json)
@@ -502,23 +520,30 @@ func checkCommand(id: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, /cl
         return libraryCommand(id)
     }
     if suffix(path, ".kd") {
-        return checkFile(path, cmd, json != 0)
+        return checkFile(path, cmd, asJson)
     }
     if suffix(path, ".toml") {
         let dir = parent(path)
         if !fs.exists(path) {
-            return kudac.CheckManifest(path, dir, json != 0)
+            return kudac.CheckManifest(path, dir, asJson)
         }
-        if (cmd == "verify" && strict != 0) || !fs.exists(join(dir, "/", "kuda.lock")) {
+        if (cmd == "verify" && (strict != 0 || receipt != 0)) || !fs.exists(join(dir, "/", "kuda.lock")) {
+            let allowKdm = !(cmd == "verify" && receipt != 0)
             let srcDir = join(dir, "/", "src")
-            if fs.exists(srcDir) && dirHasKudaSource(srcDir) {
-                return checkDirectory(srcDir, cmd, json != 0)
+            if fs.exists(srcDir) && dirHasSource(srcDir, allowKdm) {
+                return checkDirectory(srcDir, cmd, asJson)
             }
-            if dirHasKudaSource(dir) {
-                return checkDirectory(dir, cmd, json != 0)
+            if dirHasSource(dir, allowKdm) {
+                return checkDirectory(dir, cmd, asJson)
+            }
+            if cmd == "verify" && receipt != 0 {
+                print("{\"format\":\"kuda-receipt-1\",\"status\":\"REFUTED\",\"summary\":{\"proved\":0,\"unproven\":0,\"refuted\":1},\"obligations\":[{\"kind\":\"contract\",\"subject\":\"package\",\"status\":\"REFUTED\",\"file\":")
+                tl_print_json_str(path)
+                println(",\"line\":0,\"detail\":\"no verifiable .kd sources in manifest root or src/\"}]}")
+                return 1
             }
         }
-        return kudac.CheckManifest(path, dir, json != 0)
+        return kudac.CheckManifest(path, dir, asJson)
     }
-    return checkDirectory(path, cmd, json != 0)
+    return checkDirectory(path, cmd, asJson)
 }
