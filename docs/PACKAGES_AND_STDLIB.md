@@ -19,7 +19,7 @@ func main() uses /io/stdout:wo {
 
 ### Standard library completeness vs. layered dependencies
 
-One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **62 embedded `std.*` modules** (59 named `std.*` entries in `kudac/standalone/native.libs` plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 7 `--browser=` modules in `v0.26.0`; `std.gpu.pprof` is added on `main` post-`v0.26.0` in `#733`). Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
+One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **64 embedded `std.*` modules** (61 named `std.*=` entries in `kudac/standalone/native.libs` plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, split into **26 Tier-1 core** and **38 Tier-2 frontier** modules; inspect offline with `kuda api tiers` or `kuda api std.<mod>`). Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
 
 Pull in an external package only when it adds a substantial architectural layer above `std.*`:
 
@@ -187,6 +187,13 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 - `kuda doc` also shows the `uses` row of each function that needs a capability. A module can have more of them than the one call in the table.
 - The manual has [notes on single modules](../kudac/standalone/README.md#notes-on-single-libraries), such as the functions of `std.fs` and `std.http`.
 - `import std.fs` hides the built-in `fs` calls. Write `import std.fs as stdfs` to use both.
+
+### Stability tiers (Tier-1 core vs. Tier-2 frontier)
+
+The source-generated reference `internal/apidoc/modules.json` (produced by `scripts/gen_apidoc.kd` and served via `kuda api tiers` / `kuda api std.<mod>`) tags every bundled `std.*` module with its stability tier, matching [`SPEC.md`](SPEC.md#9-release-candidate-contract-baseline-targeting-v0300):
+
+- **Tier-1 core (`core`, 26 modules):** `std.core`, `std.text`, `std.json`, `std.path`, `std.collections`, `std.crypto`, `std.aead`, `std.x25519`, `std.ec`, `std.pqc`, `std.mldsa`, `std.tls`, `std.http`, `std.sci`, `std.cell`, `std.window`, `std.fs`, `std.env`, `std.time`, `std.sort`, `std.hex`, `std.base64`, `std.uuid`, `std.url`, `std.wire`, `std.math`.
+- **Tier-2 frontier (`frontier`, 38 modules):** `std.audio`, `std.bigmod`, `std.camera`, `std.cbor`, `std.color`, `std.csv`, `std.decimal`, `std.evdev`, `std.factotum`, `std.flate`, `std.gpu`, `std.https`, `std.image`, `std.imageqa`, `std.keyframes`, `std.math3d`, `std.mdpp`, `std.media`, `std.mesh`, `std.mtlx`, `std.plan9`, `std.render`, `std.rsa`, `std.scene`, `std.scene3d`, `std.selena`, `std.sha512`, `std.space`, `std.stage`, `std.studio`, `std.tar`, `std.task`, `std.textlayout`, `std.toml`, `std.usda`, `std.web`, `std.x509`, `std.xml`.
 
 ### Text, numbers and time
 

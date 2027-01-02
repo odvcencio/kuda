@@ -1,0 +1,670 @@
+#!/usr/bin/env -S kuda run
+
+// Generates deterministic internal/apidoc/modules.json from kudac/standalone/native.libs
+// using `<kuda_bin> doc --json` and the canonical Tier-1 core / Tier-2 frontier split.
+//
+// Usage:
+//   kuda run scripts/gen_apidoc.kd -- <kuda_bin>
+//   kuda run scripts/gen_apidoc.kd -- --check <kuda_bin>
+const (
+    ManifestPath: str = "kudac/standalone/native.libs"
+    OutPath: str = "internal/apidoc/modules.json"
+    MaxMods: usize = 256
+    MaxFiles: usize = 512
+    MaxItems: usize = 1024
+    ByteTab: u8 = 9
+    ByteLF: u8 = 10
+    ByteCR: u8 = 13
+    ByteSpace: u8 = 32
+    ByteQuote: u8 = 34
+    ByteHash: u8 = 35
+    ByteEq: u8 = 61
+    ByteBackslash: u8 = 92
+    ByteLBracket: u8 = 91
+    ByteRBracket: u8 = 93
+    ByteLBrace: u8 = 123
+    ByteRBrace: u8 = 125
+)
+
+struct ModFile {
+    modOff: usize,
+    modLen: usize,
+    pathOff: usize,
+    pathLen: usize,
+}
+
+struct DocItem {
+    rawOff: usize,
+    rawLen: usize,
+    nameOff: usize,
+    nameLen: usize,
+    kindOff: usize,
+    kindLen: usize,
+    sigOff: usize,
+    sigLen: usize,
+}
+
+var libsBuf: [131072]u8
+
+var strPool: [131072]u8
+
+var strUsed: usize
+
+var modFiles: [MaxFiles]ModFile
+
+var modFileCount: usize
+
+var modNamesOff: [MaxMods]usize
+
+var modNamesLen: [MaxMods]usize
+
+var modCount: usize
+
+var fileIdx: [MaxFiles]usize
+
+var docBuf: [131072]u8
+
+var itemPool: [524288]u8
+
+var itemUsed: usize
+
+var items: [MaxItems]DocItem
+
+var itemCount: usize
+
+var outBuf: [2097152]u8
+
+var outLen: usize
+
+var existingBuf: [2097152]u8
+
+func isCoreModule(name: str) -> bool {
+    return match name {
+        "std.core" => true,
+        "std.text" => true,
+        "std.json" => true,
+        "std.path" => true,
+        "std.collections" => true,
+        "std.crypto" => true,
+        "std.aead" => true,
+        "std.x25519" => true,
+        "std.ec" => true,
+        "std.pqc" => true,
+        "std.mldsa" => true,
+        "std.tls" => true,
+        "std.http" => true,
+        "std.sci" => true,
+        "std.cell" => true,
+        "std.window" => true,
+        "std.fs" => true,
+        "std.env" => true,
+        "std.time" => true,
+        "std.sort" => true,
+        "std.hex" => true,
+        "std.base64" => true,
+        "std.uuid" => true,
+        "std.url" => true,
+        "std.wire" => true,
+        "std.math" => true,
+        _ => false,
+    }
+}
+
+func trimSpan(data: []u8, startIn: usize, endIn: usize, startOut: &mut usize, endOut: &mut usize) {
+    var st = startIn
+    var en = endIn
+    while st < en && (data[st] == ByteSpace || data[st] == ByteTab || data[st] == ByteCR) {
+        st += 1
+    }
+    while en > st && (data[en - 1] == ByteSpace || data[en - 1] == ByteTab || data[en - 1] == ByteCR) {
+        en -= 1
+    }
+    * startOut = st
+    * endOut = en
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func bytesCmp(a: []u8, b: []u8) -> i32 {
+    var lim = a.len
+    if b.len < lim {
+        lim = b.len
+    }
+    for i in 0..lim {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
+}
+
+func internStr(src: []u8, offOut: &mut usize, lenOut: &mut usize) -> bool {
+    guard src.len <= strPool.len - strUsed else {
+        return false
+    }
+    let off = strUsed
+    for i in 0..src.len {
+        strPool[off + i] = src[i]
+    }
+    strUsed += src.len
+    * offOut = off
+    * lenOut = src.len
+    return true
+}
+
+func emitBytes(src: []u8) -> bool {
+    guard src.len <= outBuf.len - outLen else {
+        return false
+    }
+    for i in 0..src.len {
+        outBuf[outLen + i] = src[i]
+    }
+    outLen += src.len
+    return true
+}
+
+func emitStr(s: str) -> bool {
+    return emitBytes(s.bytes())
+}
+
+func findSub(hay: []u8, needle: []u8) -> usize {
+    if needle.len == 0 {
+        return 0
+    }
+    if needle.len > hay.len {
+        return hay.len
+    }
+    let lim = hay.len - needle.len + 1
+    for i in 0..lim {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return i
+        }
+    }
+    return hay.len
+}
+
+func jsonFieldSpan(obj: []u8, key: str, offOut: &mut usize, lenOut: &mut usize) {
+    let pos = findSub(obj, key.bytes())
+    if pos >= obj.len {
+        *offOut = 0
+        * lenOut = 0
+        return
+    }
+    let vs = pos + key.len
+    var i = vs
+    while i < obj.len {
+        if obj[i] == ByteBackslash && i + 1 < obj.len {
+            i += 2
+            continue
+        }
+        if obj[i] == ByteQuote {
+            *offOut = vs
+            * lenOut = i - vs
+            return
+        }
+        i += 1
+    }
+    * offOut = 0
+    * lenOut = 0
+}
+
+func itemLess(a: DocItem, b: DocItem) -> bool {
+    let nc = bytesCmp(itemPool[a.nameOff..a.nameOff + a.nameLen], itemPool[b.nameOff..b.nameOff + b.nameLen])
+    if nc != 0 {
+        return nc < 0
+    }
+    let kc = bytesCmp(itemPool[a.kindOff..a.kindOff + a.kindLen], itemPool[b.kindOff..b.kindOff + b.kindLen])
+    if kc != 0 {
+        return kc < 0
+    }
+    let sc = bytesCmp(itemPool[a.sigOff..a.sigOff + a.sigLen], itemPool[b.sigOff..b.sigOff + b.sigLen])
+    if sc != 0 {
+        return sc < 0
+    }
+    return bytesCmp(itemPool[a.rawOff..a.rawOff + a.rawLen], itemPool[b.rawOff..b.rawOff + b.rawLen]) < 0
+}
+
+func addModuleUnique(modOff: usize, modLen: usize) -> bool {
+    let name = strPool[modOff..modOff + modLen]
+    for i in 0..modCount {
+        let existing = strPool[modNamesOff[i]..modNamesOff[i] + modNamesLen[i]]
+        if bytesEq(existing, name) {
+            return true
+        }
+    }
+    guard modCount < MaxMods else {
+        return false
+    }
+    modNamesOff[modCount] = modOff
+    modNamesLen[modCount] = modLen
+    modCount += 1
+    return true
+}
+
+func parseManifest(data: []u8) -> bool {
+    var p: usize
+    while p < data.len {
+        let ls = p
+        while p < data.len && data[p] != ByteLF {
+            p += 1
+        }
+        var st: usize
+        var en: usize
+        trimSpan(data, ls, p, &mut st, &mut en)
+        if p < data.len {
+            p += 1
+        }
+        if st >= en || data[st] == ByteHash {
+            continue
+        }
+        let line = data[st..en]
+        let lineStr = line.as_str()
+        var modBytes: []u8 = b""
+        var pathBytes: []u8 = b""
+        if lineStr.starts_with("std.") {
+            var eqPos = line.len
+            for i in 0..line.len {
+                if line[i] == ByteEq {
+                    eqPos = i
+                    break
+                }
+            }
+            if eqPos < line.len && eqPos > 0 && eqPos + 1 < line.len {
+                modBytes = line[0..eqPos]
+                pathBytes = line[eqPos + 1..line.len]
+            }
+        } else if lineStr == "stdlib/text.kd" {
+            modBytes = b"std.text"
+            pathBytes = line
+        } else if lineStr == "stdlib/crypto.kd" {
+            modBytes = b"std.crypto"
+            pathBytes = line
+        } else if lineStr == "stdlib/sort.kd" {
+            modBytes = b"std.sort"
+            pathBytes = line
+        }
+        if modBytes.len == 0 {
+            continue
+        }
+        guard modFileCount < MaxFiles else {
+            return false
+        }
+        var mo: usize
+        var ml: usize
+        var po: usize
+        var pl: usize
+        guard internStr(modBytes, &mut mo, &mut ml) && internStr(pathBytes, &mut po, &mut pl) else {
+            return false
+        }
+        modFiles[modFileCount] = ModFile.{ modOff: mo, modLen: ml, pathOff: po, pathLen: pl }
+        modFileCount += 1
+        guard addModuleUnique(mo, ml) else {
+            return false
+        }
+    }
+    // Sort module names lexicographically.
+    for i in 1..modCount {
+        let ko = modNamesOff[i]
+        let kl = modNamesLen[i]
+        var j = i
+        while j > 0 {
+            let prev = strPool[modNamesOff[j - 1]..modNamesOff[j - 1] + modNamesLen[j - 1]]
+            let cur = strPool[ko..ko + kl]
+            if bytesCmp(prev, cur) <= 0 {
+                break
+            }
+            modNamesOff[j] = modNamesOff[j - 1]
+            modNamesLen[j] = modNamesLen[j - 1]
+            j -= 1
+        }
+        modNamesOff[j] = ko
+        modNamesLen[j] = kl
+    }
+    return true
+}
+
+func appendItem(raw: []u8) -> bool {
+    // Deduplicate exact identical item objects within a module.
+    for i in 0..itemCount {
+        let prev = itemPool[items[i].rawOff..items[i].rawOff + items[i].rawLen]
+        if bytesEq(prev, raw) {
+            return true
+        }
+    }
+    guard itemCount < MaxItems && raw.len <= itemPool.len - itemUsed else {
+        return false
+    }
+    let off = itemUsed
+    for i in 0..raw.len {
+        itemPool[off + i] = raw[i]
+    }
+    itemUsed += raw.len
+    let copied = itemPool[off..off + raw.len]
+    var no: usize
+    var nl: usize
+    var ko: usize
+    var kl: usize
+    var so: usize
+    var sl: usize
+    jsonFieldSpan(copied, "\"name\":\"", &mut no, &mut nl)
+    jsonFieldSpan(copied, "\"kind\":\"", &mut ko, &mut kl)
+    jsonFieldSpan(copied, "\"signature\":\"", &mut so, &mut sl)
+    items[itemCount] = DocItem.{ rawOff: off, rawLen: raw.len, nameOff: off + no, nameLen: nl, kindOff: off + ko, kindLen: kl, sigOff: off + so, sigLen: sl }
+    itemCount += 1
+    return true
+}
+
+func collectDocItems(doc: []u8) -> bool {
+    let marker = b"\"items\":["
+    let start = findSub(doc, marker)
+    guard start < doc.len else {
+        return false
+    }
+    var i = start + marker.len
+    var inStr = false
+    var escaped = false
+    var depth: usize
+    var objStart: usize
+    while i < doc.len {
+        let b = doc[i]
+        if inStr {
+            if escaped {
+                escaped = false
+            } else if b == ByteBackslash {
+                escaped = true
+            } else if b == ByteQuote {
+                inStr = false
+            }
+            i += 1
+            continue
+        }
+        if b == ByteQuote {
+            inStr = true
+        } else if b == ByteLBrace {
+            if depth == 0 {
+                objStart = i
+            }
+            depth += 1
+        } else if b == ByteRBrace {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            if depth == 0 {
+                guard appendItem(doc[objStart..i + 1]) else {
+                    return false
+                }
+            }
+        } else if b == ByteRBracket && depth == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func sortItems() {
+    for i in 1..itemCount {
+        let key = items[i]
+        var j = i
+        while j > 0 && itemLess(key, items[j - 1]) {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = key
+    }
+}
+
+func generate(kudaBin: str) -> bool uses /fs:ro, /proc:exec, /io/stderr:wo {
+    let libFd = fs.open_ro(ManifestPath)
+    if libFd.err != 0 {
+        eprintln("gen_apidoc: cannot open {} (errno={})", ManifestPath, libFd.err)
+        return false
+    }
+    defer fs.close(libFd.val)
+    var libLen: usize
+    while true {
+        let r = fs.pread(libFd.val, libLen as u64, libsBuf[libLen..libsBuf.len])
+        if r.err != 0 {
+            eprintln("gen_apidoc: failed reading {} (errno={})", ManifestPath, r.err)
+            return false
+        }
+        if r.val == 0 {
+            break
+        }
+        libLen += r.val
+        if libLen >= libsBuf.len {
+            eprintln("gen_apidoc: {} exceeded buffer", ManifestPath)
+            return false
+        }
+    }
+    if libLen == 0 {
+        eprintln("gen_apidoc: {} is empty", ManifestPath)
+        return false
+    }
+    guard parseManifest(libsBuf[0..libLen]) else {
+        eprintln("gen_apidoc: failed parsing {}", ManifestPath)
+        return false
+    }
+    guard modCount > 0 else {
+        eprintln("gen_apidoc: no std.* modules found in {}", ManifestPath)
+        return false
+    }
+    guard emitStr("{\n  \"schema\": \"kuda-apidoc-1\",\n  \"core\": [") else {
+        return false
+    }
+    var firstCore = true
+    for i in 0..modCount {
+        let mName = strPool[modNamesOff[i]..modNamesOff[i] + modNamesLen[i]].as_str()
+        if !isCoreModule(mName) {
+            continue
+        }
+        if !firstCore && !emitStr(", ") {
+            return false
+        }
+        firstCore = false
+        guard emitStr("\"") && emitStr(mName) && emitStr("\"") else {
+            return false
+        }
+    }
+    guard emitStr("],\n  \"frontier\": [") else {
+        return false
+    }
+    var firstFrontier = true
+    for i in 0..modCount {
+        let mName = strPool[modNamesOff[i]..modNamesOff[i] + modNamesLen[i]].as_str()
+        if isCoreModule(mName) {
+            continue
+        }
+        if !firstFrontier && !emitStr(", ") {
+            return false
+        }
+        firstFrontier = false
+        guard emitStr("\"") && emitStr(mName) && emitStr("\"") else {
+            return false
+        }
+    }
+    guard emitStr("],\n  \"modules\": [\n") else {
+        return false
+    }
+    for mi in 0..modCount {
+        let mBytes = strPool[modNamesOff[mi]..modNamesOff[mi] + modNamesLen[mi]]
+        let mName = mBytes.as_str()
+        var fc: usize
+        for fi in 0..modFileCount {
+            let mf = modFiles[fi]
+            if bytesEq(strPool[mf.modOff..mf.modOff + mf.modLen], mBytes) {
+                fileIdx[fc] = fi
+                fc += 1
+            }
+        }
+        // Sort files for this module deterministically.
+        for i in 1..fc {
+            let key = fileIdx[i]
+            var j = i
+            while j > 0 {
+                let pf = modFiles[fileIdx[j - 1]]
+                let kf = modFiles[key]
+                let prev = strPool[pf.pathOff..pf.pathOff + pf.pathLen]
+                let cur = strPool[kf.pathOff..kf.pathOff + kf.pathLen]
+                if bytesCmp(prev, cur) <= 0 {
+                    break
+                }
+                fileIdx[j] = fileIdx[j - 1]
+                j -= 1
+            }
+            fileIdx[j] = key
+        }
+        itemCount = 0
+        itemUsed = 0
+        for fi in 0..fc {
+            let mf = modFiles[fileIdx[fi]]
+            let path = strPool[mf.pathOff..mf.pathOff + mf.pathLen].as_str()
+            var args: [3]str = ["doc", "--json", path]
+            var n: usize
+            let res = proc.run(kudaBin, args[..], b"", docBuf[..], &mut n, 60000)
+            if res.err != 0 || res.val != 0 || n == 0 || n >= docBuf.len {
+                eprintln("gen_apidoc: `{} doc --json {}` failed (err={} rc={} bytes={})", kudaBin, path, res.err, res.val, n)
+                return false
+            }
+            if !collectDocItems(docBuf[0..n]) {
+                eprintln("gen_apidoc: failed parsing doc JSON for {} ({})", mName, path)
+                return false
+            }
+        }
+        sortItems()
+        var tier = "frontier"
+        if isCoreModule(mName) {
+            tier = "core"
+        }
+        guard emitStr("    {\"module\":\"") && emitStr(mName) && emitStr("\",\"tier\":\"") && emitStr(tier) && emitStr("\",\"items\":[") else {
+            return false
+        }
+        for ii in 0..itemCount {
+            if ii > 0 && !emitStr(",") {
+                return false
+            }
+            let it = items[ii]
+            guard emitBytes(itemPool[it.rawOff..it.rawOff + it.rawLen]) else {
+                return false
+            }
+        }
+        if mi + 1 < modCount {
+            guard emitStr("]},\n") else {
+                return false
+            }
+        } else {
+            guard emitStr("]}\n") else {
+                return false
+            }
+        }
+    }
+    return emitStr("  ]\n}\n")
+}
+
+func checkDrift() -> i32 uses /fs:ro, /io/stdout:wo, /io/stderr:wo {
+    let fd = fs.open_ro(OutPath)
+    if fd.err != 0 {
+        eprintln("gen_apidoc: missing {} (run `kuda run build.kd -- gen-apidoc`)", OutPath)
+        return 1
+    }
+    defer fs.close(fd.val)
+    var total: usize
+    while true {
+        let r = fs.pread(fd.val, total as u64, existingBuf[total..existingBuf.len])
+        if r.err != 0 {
+            eprintln("gen_apidoc: cannot read {} (errno={})", OutPath, r.err)
+            return 1
+        }
+        if r.val == 0 {
+            break
+        }
+        total += r.val
+        if total >= existingBuf.len {
+            eprintln("gen_apidoc: {} exceeds check buffer", OutPath)
+            return 1
+        }
+    }
+    let gen = outBuf[0..outLen]
+    let cur = existingBuf[0..total]
+    if bytesEq(gen, cur) {
+        println("gen_apidoc: OK ({} modules, {} bytes)", modCount, outLen)
+        return 0
+    }
+    var diffPos: usize
+    var lineNo: usize = 1
+    var lim = gen.len
+    if cur.len < lim {
+        lim = cur.len
+    }
+    while diffPos < lim && gen[diffPos] == cur[diffPos] {
+        if gen[diffPos] == ByteLF {
+            lineNo += 1
+        }
+        diffPos += 1
+    }
+    eprintln("gen_apidoc: DRIFT detected in {} at byte {} (line {}), expected {} bytes, found {} bytes", OutPath, diffPos, lineNo, outLen, total)
+    eprintln("gen_apidoc: run `kuda run build.kd -- gen-apidoc` to regenerate {}", OutPath)
+    return 1
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var checkOnly = false
+    var kudaBin = ""
+    var i: usize = 1
+    while i < os.argc() {
+        let a = os.argv(i)
+        i += 1
+        if a == "--check" {
+            checkOnly = true
+        } else if kudaBin == "" {
+            kudaBin = a
+        } else {
+            eprintln("usage: gen_apidoc.kd [--check] <kuda_bin>")
+            return 2
+        }
+    }
+    guard kudaBin.len > 0 else {
+        eprintln("usage: gen_apidoc.kd [--check] <kuda_bin>")
+        return 2
+    }
+    if !generate(kudaBin) {
+        return 1
+    }
+    if checkOnly {
+        return checkDrift()
+    }
+    let wf = fs.write_file(OutPath, outBuf[0..outLen])
+    if wf.err != 0 || wf.val != outLen {
+        eprintln("gen_apidoc: failed writing {} (errno={})", OutPath, wf.err)
+        return 1
+    }
+    println("gen_apidoc: wrote {} ({} modules, {} bytes)", OutPath, modCount, outLen)
+    return 0
+}

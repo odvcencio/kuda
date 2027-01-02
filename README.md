@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector and no external toolchain. Every non-hidden function (exported or private) and callback declares minimal `uses` rows, such as `uses /fs:ro`, listing everything it may touch, and the compiler refuses any function that touches more (`KD4201`, `#715`). One self-hosted pure-Kuda binary of about 18 MB (`18,020,850` bytes on `v0.26.0` Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier (`--strict`), fact checker, warm CoW `kuda daemon`, LSP/MCP servers, Selena shader compiler, and 62 embedded `std.*` modules (59 named `std.*` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 8 `--browser=` WebGPU modules including `std.gpu.pprof` in `v0.26.1+`). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and GPUs (`ptx|wgsl|metal|spirv`) with zero external dependencies.
+Kuda is a systems language with no garbage collector and no external toolchain. Every non-hidden function (exported or private) and callback declares minimal `uses` rows, such as `uses /fs:ro`, listing everything it may touch, and the compiler refuses any function that touches more (`KD4201`, `#715`). One self-hosted pure-Kuda binary of about 18 MB (`18,020,850` bytes on `v0.26.0` Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier (`--strict`), fact checker, warm CoW `kuda daemon`, LSP/MCP servers, Selena shader compiler, and 64 embedded `std.*` modules (61 named `std.*=` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, split into 26 Tier-1 core and 38 Tier-2 frontier modules; see `kuda api tiers`, alongside 8 `--browser=` WebGPU modules including `std.gpu.pprof` in `v0.26.1+`). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and GPUs (`ptx|wgsl|metal|spirv`) with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -140,7 +140,7 @@ tests=1 passed=1 failed=0
 
 Kuda stands alone out of the box: a single `kuda` executable covers systems programming, networking, post-quantum cryptography, scientific kernels, shader compilation, desktop windows, and markup without installing a C toolchain, package ecosystem, or runtime VM.
 
-| Domain | Included in `std.*` and the `kuda` binary (62 embedded modules) |
+| Domain | Included in `std.*` and the `kuda` binary (64 embedded modules) |
 | --- | --- |
 | Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers), `std.evdev` |
 | Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, proof-carrying `--proof`/`--require-proof` 4-file receipts, `kuda verify --strict` + static `@requires`/`@ensures`, LRAT proof checking (`--stats`), `C2SP/wycheproof` (`1,977/1,977`) & OpenSSL 3.0.13 differential oracle (`168/168`) |
@@ -231,7 +231,7 @@ Look up:
 
 - [Language specification](docs/SPEC.md).
 - [The compiler manual](kudac/standalone/README.md): every command in detail.
-- [Standard library map](stdlib/README.md). `kuda api <topic or word>` searches the reference offline, for example `kuda api std.selena`. `--json` prints JSON.
+- [Standard library map](stdlib/README.md). `kuda api <topic or word>` searches the reference offline, for example `kuda api tiers`, `kuda api std.hex`, or `kuda api std.selena`. `--json` prints JSON. Tier-1 core (26 modules) and Tier-2 frontier (38 modules) are generated into `internal/apidoc/modules.json` by `scripts/gen_apidoc.kd` and match [`SPEC.md` §9](docs/SPEC.md#9-release-candidate-contract-baseline-targeting-v0300).
 - [Tools around the compiler](docs/TOOLING_AND_ENTERPRISE.md): editors, agents, merge and CI.
 - [Verification](docs/VERIFICATION.md): what `kuda verify` proves, and what it does not.
 - [Profiling](docs/PROFILING.md), [the sandbox](docs/CELLS_RUNTIME.md) and [Kuda from Go](docs/GO_INTEROP.md).
@@ -267,8 +267,8 @@ Internals:
 | `editors/` | Support for VS Code, Neovim, Zed and Helix |
 | `site/` | The documentation site, written in Kuda |
 | `bench/`, `selfhost/`, `corpus/` | The [native and WebAssembly scene benchmark](bench/scene3d/RESULTS.md), the bootstrap record and test inputs for parsers |
-| `internal/` | The text behind `kuda api` |
-| `cmd/`, `mcp/`, `kdm/` | Files left from the earlier compiler, which was written in Go |
+| `internal/` | The text and generated `modules.json` (Tier-1 core / Tier-2 frontier) behind `kuda api` |
+| `testdata/` | Shared `.kdm` and cryptographic test fixtures |
 | `assets/` | Logos |
 
 The source of the earlier compiler is at the Git tag `bootstrap-go-archive`. The standalone compiler implements `acid`, `fix`, `miri`, `mod`, `pprof`, `sim` and `verify-receipt` in Kuda. See [the tooling guide](docs/TOOLING_AND_ENTERPRISE.md#inspect-a-program).
