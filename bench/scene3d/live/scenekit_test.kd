@@ -35,8 +35,11 @@ func makeMockDevice() -> browser.Value {
         state.buffers.push(desc)
         let backing = browser.New(env.ArrayBuffer, desc.size)
         let buf = browser.Object.{ size: desc.size, usage: desc.usage, mapped: false, destroyed: false, backing: backing }
-        buf.mapAsync = |mode: browser.Value| {
+        buf.mapAsync = |mode: browser.Value, offset: browser.Value, size: browser.Value| {
             state.maps += 1
+            let mapStart = offset ?? 0
+            let mapLen = size ?? (desc.size - mapStart)
+            expect(mapLen % 4 == 0 && mapStart + mapLen <= desc.size, "aligned mapAsync range")
             buf.mapped = true
             if state.onMap {
                 state.onMap()
@@ -91,7 +94,7 @@ func installGpuGlobals() -> browser.Value {
     let prevTex = env.GPUTextureUsage
     let prevBuf = env.GPUBufferUsage
     let prevMap = env.GPUMapMode
-    env.GPUTextureUsage = browser.Object.{ RENDER_ATTACHMENT: 16, TEXTURE_BINDING: 4 }
+    env.GPUTextureUsage = browser.Object.{ COPY_SRC: 1, RENDER_ATTACHMENT: 16, TEXTURE_BINDING: 4 }
     env.GPUBufferUsage = browser.Object.{ COPY_DST: 8, MAP_READ: 1 }
     env.GPUMapMode = browser.Object.{ READ: 1 }
     return browser.Object.{ restore: || {
@@ -189,9 +192,9 @@ func testGpuHelpers() {
     expect(tex.desc.usage == env.GPUTextureUsage.RENDER_ATTACHMENT + env.GPUTextureUsage.TEXTURE_BINDING, "hdr texture usage")
     browser.Await(expectThrows(|| sk.createHdrTexture(device, 8, 8, 5), "too many mip levels"))
     browser.Await(expectThrows(|| sk.createHdrTexture(device, 0, 8, 1), "zero width"))
-    // Width 4 is not a multiple of 64, so row stride aligns up to 256 bytes.
+    // Width 4 is not a multiple of 64, so row stride is 256 and 2 rows need 256 + 16 = 272 bytes.
     let readAligned = sk.createReadbackBuffer(device, 4, 2)
-    expect(readAligned.size == 512, "padded readback size")
+    expect(readAligned.size == 272, "padded readback size")
     // Width 64 is already 256-byte aligned (exact width * height * 4).
     let readExact = sk.createReadbackBuffer(device, 64, 2)
     expect(readExact.size == 512, "exact readback size")
@@ -200,7 +203,7 @@ func testGpuHelpers() {
         s.frame[66] = sec
         return 68 * 4
     }
-    let image = browser.Object.{ width: 4, height: 2, format: "rgba8unorm" }
+    let image = browser.Object.{ width: 4, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.COPY_SRC + env.GPUTextureUsage.RENDER_ATTACHMENT }
     let context = browser.Object.{ getCurrentTexture: || image }
     let target = browser.Object.{ device: device, context: context, state: state, draw: draw, read: readAligned }
     let pixels = browser.Await(sk.capturePixels(target, 0.5))
@@ -209,16 +212,29 @@ func testGpuHelpers() {
     expect(pixels[16] == 5 && pixels[17] == 31 && pixels[18] == 128 && pixels[19] == 255, "row 1 pixel 0 stripped padding")
     expect(device.state.copies[0].dst.bytesPerRow == 256, "bytesPerRow aligned to 256")
     expect(device.state.maps == 1 && device.state.unmaps == 1 && !readAligned.mapped, "unmapped after capture")
+    // Odd-sized 513-byte buffer succeeds because mapAsync requests the 4-byte aligned 272-byte range.
+    let oddRead = device.createBuffer(browser.Object.{ size: 513, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
+    let oddTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: oddRead }
+    let oddPixels = browser.Await(sk.capturePixels(oddTarget, 0.6))
+    expect(oddPixels.length == 4 * 2 * 4 && !oddRead.mapped, "odd-sized buffer maps explicit 272-byte range")
+    expect(device.state.maps == 2 && device.state.unmaps == 2, "odd-sized buffer map/unmap balanced")
+    // Missing COPY_SRC on texture or COPY_DST on buffer rejects before draw/mapping.
+    let noCopySrc = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.RENDER_ATTACHMENT } }, state: state, draw: draw, read: readAligned }
+    browser.Await(expectRejects(sk.capturePixels(noCopySrc, 0.6), "missing COPY_SRC usage"))
+    let noCopyDstBuf = device.createBuffer(browser.Object.{ size: 272, usage: env.GPUBufferUsage.MAP_READ })
+    let noCopyDst = browser.Object.{ device: device, context: context, state: state, draw: draw, read: noCopyDstBuf }
+    browser.Await(expectRejects(sk.capturePixels(noCopyDst, 0.6), "missing COPY_DST usage"))
+    expect(device.state.maps == 2 && device.state.unmaps == 2, "no map/unmap on missing copy usage")
     // BGRA8 padded path swaps blue/red channels into RGBA8 order.
-    let bgraPadded = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "bgra8unorm" } }, state: state, draw: draw, read: readAligned }
+    let bgraPadded = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "bgra8unorm", usage: env.GPUTextureUsage.COPY_SRC + env.GPUTextureUsage.RENDER_ATTACHMENT } }, state: state, draw: draw, read: readAligned }
     let bgraPixels = browser.Await(sk.capturePixels(bgraPadded, 0.75))
     expect(bgraPixels[0] == 128 && bgraPixels[1] == 0 && bgraPixels[2] == 0 && bgraPixels[3] == 255, "bgra padded R/B swapped")
     expect(bgraPixels[16] == 128 && bgraPixels[17] == 31 && bgraPixels[18] == 5 && bgraPixels[19] == 255, "bgra padded row 1 R/B swapped")
-    expect(device.state.maps == 2 && device.state.unmaps == 2 && !readAligned.mapped, "bgra padded unmapped")
+    expect(device.state.maps == 3 && device.state.unmaps == 3 && !readAligned.mapped, "bgra padded unmapped")
     // Verify unmap() still runs if getMappedRange throws after mapAsync succeeds.
     device.state.failRange = true
     browser.Await(expectRejects(sk.capturePixels(target, 1.0), "getMappedRange failure propagates"))
-    expect(device.state.maps == 3 && device.state.unmaps == 3 && !readAligned.mapped, "unmap ran after failure")
+    expect(device.state.maps == 4 && device.state.unmaps == 4 && !readAligned.mapped, "unmap ran after failure")
     device.state.failRange = false
     // Replacing target.read during mapAsync must still read/unmap the original buffer.
     let originalRead = sk.createReadbackBuffer(device, 4, 2)
@@ -230,24 +246,24 @@ func testGpuHelpers() {
     let swappedPixels = browser.Await(sk.capturePixels(swapTarget, 1.25))
     device.state.onMap = null
     expect(swappedPixels.length == 4 * 2 * 4 && !originalRead.mapped && !replacementRead.mapped, "original buffer unmapped after target.read swap")
-    expect(device.state.maps == 4 && device.state.unmaps == 4, "swap readback map/unmap balanced")
+    expect(device.state.maps == 5 && device.state.unmaps == 5, "swap readback map/unmap balanced")
     // Unsupported format rejects before draw or mapping.
-    let badFormat = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba16float" } }, state: state, draw: draw, read: readAligned }
+    let badFormat = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 4, height: 2, format: "rgba16float", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readAligned }
     browser.Await(expectRejects(sk.capturePixels(badFormat, 1.0), "unsupported texture format"))
-    expect(device.state.maps == 4 && device.state.unmaps == 4, "no map/unmap on unsupported format")
+    expect(device.state.maps == 5 && device.state.unmaps == 5, "no map/unmap on unsupported format")
     // Undersized buffer rejects before mapping or unmapping.
     let tiny = device.createBuffer(browser.Object.{ size: 16, usage: env.GPUBufferUsage.COPY_DST + env.GPUBufferUsage.MAP_READ })
     let badTarget = browser.Object.{ device: device, context: context, state: state, draw: draw, read: tiny }
     browser.Await(expectRejects(sk.capturePixels(badTarget, 1.0), "undersized readback buffer"))
-    expect(device.state.maps == 4 && device.state.unmaps == 4, "no map/unmap on undersized buffer")
+    expect(device.state.maps == 5 && device.state.unmaps == 5, "no map/unmap on undersized buffer")
     // Exact aligned path (64x2) for both rgba8unorm and bgra8unorm.
-    let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "rgba8unorm" } }, state: state, draw: draw, read: readExact }
+    let alignedTarget = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "rgba8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
     let exactPixels = browser.Await(sk.capturePixels(alignedTarget, 1.5))
     expect(exactPixels.length == 64 * 2 * 4 && exactPixels[0] == 0 && exactPixels[2] == 128, "exact aligned rgba capture")
-    let alignedBgra = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "bgra8unorm" } }, state: state, draw: draw, read: readExact }
+    let alignedBgra = browser.Object.{ device: device, context: browser.Object.{ getCurrentTexture: || browser.Object.{ width: 64, height: 2, format: "bgra8unorm", usage: env.GPUTextureUsage.COPY_SRC } }, state: state, draw: draw, read: readExact }
     let exactBgraPixels = browser.Await(sk.capturePixels(alignedBgra, 1.75))
     expect(exactBgraPixels.length == 64 * 2 * 4 && exactBgraPixels[0] == 128 && exactBgraPixels[2] == 0, "exact aligned bgra R/B swapped")
-    expect(device.state.unmaps == 6 && !readExact.mapped, "exact aligned unmapped")
+    expect(device.state.unmaps == 7 && !readExact.mapped, "exact aligned unmapped")
 }
 
 func testTimingAndCadence() {
@@ -317,7 +333,8 @@ func testTimingAndCadence() {
     browser.Await(expectThrows(|| sk.recordFrame(timer, -0.5), "negative frame delta"))
 }
 
-func main() {
+@export("runAll")
+func runAll() {
     browser.Await(testMathAndVec3())
     browser.Await(testPrng())
     browser.Await(testCameraRig())

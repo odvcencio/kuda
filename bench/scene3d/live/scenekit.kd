@@ -48,6 +48,16 @@ func readbackRowStride(width: f64) -> f64 {
     return stride
 }
 
+func readbackBytes(width: f64, height: f64) -> f64 {
+    requireDimension(width, "readback width")
+    requireDimension(height, "readback height")
+    let rowBytes = width * 4
+    let bytesPerRow = readbackRowStride(width)
+    let size = bytesPerRow * (height - 1) + rowBytes
+    require(browser.Global().Number.isSafeInteger(size) && size > 0, "readback buffer size overflow")
+    return size
+}
+
 func normalizeSeed(seed: f64) -> f64 {
     let env = browser.Global()
     require(env.Number.isFinite(seed), "PRNG seed must be finite")
@@ -261,15 +271,12 @@ func createHdrTexture(device: browser.Value, width: f64, height: f64, levels: f6
 }
 
 // Allocate a 256-byte row-aligned MAP_READ | COPY_DST buffer for RGBA8 pixel readback.
+// Matches WebGPU's linear texture footprint: bytesPerRow * (height - 1) + width * 4.
 @export("createReadbackBuffer")
 func createReadbackBuffer(device: browser.Value, width: f64, height: f64) -> browser.Value {
     let env = browser.Global()
     require(device && device.createBuffer, "WebGPU device with createBuffer is required")
-    requireDimension(width, "readback width")
-    requireDimension(height, "readback height")
-    let bytesPerRow = readbackRowStride(width)
-    let size = bytesPerRow * height
-    require(env.Number.isSafeInteger(size) && size > 0, "readback buffer size overflow")
+    let size = readbackBytes(width, height)
     let usage = env.GPUBufferUsage
     require(usage, "GPUBufferUsage is required")
     return device.createBuffer(browser.Object.{ size: size, usage: usage.COPY_DST + usage.MAP_READ })
@@ -277,21 +284,25 @@ func createReadbackBuffer(device: browser.Value, width: f64, height: f64) -> bro
 
 // Draw target at `seconds`, copy the current swapchain texture into target.read,
 // and return a tightly packed RGBA8 Uint8Array copy (swapping B/R for BGRA8 formats).
-// Captures target references before awaiting and guarantees unmap() after mapAsync succeeds.
+// Validates texture/buffer copy usage flags and captures target references before awaiting.
 @export("capturePixels")
 func capturePixels(target: browser.Value, seconds: f64) -> browser.Value {
     let env = browser.Global()
     require(env.Number.isFinite(seconds), "capture time must be finite")
     require(target && target.device && target.context && target.state && target.draw && target.read, "invalid capture target")
-    require(env.GPUMapMode, "GPUMapMode is required")
+    let texUsage = env.GPUTextureUsage
+    let bufUsage = env.GPUBufferUsage
+    require(texUsage && bufUsage && env.GPUMapMode, "GPUTextureUsage, GPUBufferUsage and GPUMapMode are required")
     let device = target.device
     let context = target.context
     let state = target.state
     let draw = target.draw
     let read = target.read
     require(read.mapAsync && read.getMappedRange && read.unmap, "readback buffer must support mapAsync, getMappedRange and unmap")
+    require(env.Number.isFinite(read.usage) && (read.usage & bufUsage.COPY_DST) != 0 && (read.usage & bufUsage.MAP_READ) != 0, "readback buffer requires COPY_DST and MAP_READ usage")
     let image = context.getCurrentTexture()
     require(image, "missing current texture")
+    require(env.Number.isFinite(image.usage) && (image.usage & texUsage.COPY_SRC) != 0, "capture texture requires COPY_SRC usage")
     let width = image.width
     let height = image.height
     let format = image.format
@@ -302,15 +313,14 @@ func capturePixels(target: browser.Value, seconds: f64) -> browser.Value {
     requireDimension(height, "capture image height")
     let rowBytes = width * 4
     let bytesPerRow = readbackRowStride(width)
-    let requiredBytes = bytesPerRow * height
-    require(env.Number.isSafeInteger(requiredBytes) && requiredBytes > 0, "capture readback size overflow")
+    let requiredBytes = readbackBytes(width, height)
     require(env.Number.isFinite(read.size) && read.size >= requiredBytes, "readback buffer is smaller than capture region")
     let bytes = draw(state, env.Math.round(seconds * ReadbackStepHz), seconds)
     require(env.Number.isFinite(bytes) && bytes > 0 && state.frame && env.Number.isFinite(state.frame[ReadbackTimeSlot]) && env.Math.abs(state.frame[ReadbackTimeSlot] - seconds) < ReadbackTimeTolerance, "unexpected time or empty frame")
     let enc = device.createCommandEncoder()
     enc.copyTextureToBuffer(browser.Object.{ texture: image }, browser.Object.{ buffer: read, bytesPerRow: bytesPerRow }, [width, height])
     device.queue.submit([enc.finish()])
-    browser.Await(read.mapAsync(env.GPUMapMode.READ))
+    browser.Await(read.mapAsync(env.GPUMapMode.READ, 0, requiredBytes))
     defer read.unmap()
     let raw = read.getMappedRange(0, requiredBytes)
     require(raw && env.Number.isFinite(raw.byteLength) && raw.byteLength >= requiredBytes, "mapped readback range is smaller than capture region")
