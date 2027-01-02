@@ -90,14 +90,16 @@ All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_
 | `chacha20_poly1305_test.json` | `std.aead.{Seal, Open}` | 256 | 69 | 0 | 325 | 0 |
 | `x25519_test.json` | `std.x25519.Shared` | 264 | 0 | 254 | 518 | 0 |
 | `ecdsa_secp256r1_sha256_p1363_test.json` | `std.ec.{ValidKey, Verify}` | 173 | 89 | 0 | 262 | 0 |
-| `ecdh_secp256r1_test.json` | Strict RFC 5480 SPKI DER + `std.ec.{ValidKey, PublicKey}`¹ | 330 | 52 | 230 | 612 | 0 |
+| `ecdh_secp256r1_test.json` | Harness SPKI DER + `std.ec.{ValidKey, PublicKey}`¹ | 330 | 52 | 230 | 612 | 0 |
 | `hkdf_sha256_test.json` | `std.tls.{HkdfExtract, HkdfExpand}` | 83 | 3 | 0 | 86 | 0 |
 | `hmac_sha256_test.json` | `std.crypto.HmacSha256Into` | 66 | 108 | 0 | 174 | 0 |
 | **Total** | | **1,172** | **321** | **484** | **1,977** | **0** |
 
-¹ `std.ec` does not expose an arbitrary-point ECDH shared-secret API (Kuda key agreement uses `std.x25519` and `std.pqc`). For `ecdh_secp256r1_test.json`, the harness verifies strict RFC 5480 DER SPKI parsing and P-256 point/scalar validation (`ec.ValidKey` and `ec.PublicKey`) across all 612 vectors; it rejects all 52 `invalid` vectors and all 230 `acceptable` vectors (`InvalidAsn`, `CompressedPoint`, `UnnamedCurve`).
+¹ `std.ec` does not expose an arbitrary-point ECDH shared-secret API (Kuda key agreement uses `std.x25519` and `std.pqc`). For `ecdh_secp256r1_test.json`, the harness first validates strict RFC 5480 DER SPKI encoding (uncompressed P-256 only), then passes decoded points to `std.ec.ValidKey`, and calls `std.ec.PublicKey` on normalized private scalars for the 330 `valid` vectors only. Across non-`valid` vectors, 34 `invalid` and 229 `acceptable` cases are rejected by the harness SPKI parser, while 18 `invalid` and 1 `acceptable` case are rejected by `std.ec.ValidKey`.
 
-For `x25519_test.json`, `acceptable` vectors flagged `LowOrderPublic` or `ZeroSharedSecret` (31 vectors) must be rejected with an all-zero output buffer per RFC 8446 §7.4.2; the remaining 223 `acceptable` vectors (`Twist`, `NonCanonicalPublic`) must succeed and match the RFC 7748 shared secret byte-for-byte.
+For `x25519_test.json`, `acceptable` vectors flagged `LowOrderPublic` or `ZeroSharedSecret` (31 vectors) must be rejected per RFC 8446 §7.4.2; the harness additionally asserts Kuda's contract that `std.x25519.Shared` leaves the output buffer all-zero on rejection (RFC 8446 §7.4.2 requires aborting on an all-zero secret, without prescribing caller buffer contents). The remaining 223 `acceptable` vectors (`Twist`, `NonCanonicalPublic`) must succeed and match the RFC 7748 shared secret byte-for-byte.
+
+Both `scripts/test_kudac_wycheproof.kd` and `scripts/test_kudac_crypto_diff.kd` are standalone suites and are not yet registered in `scripts/run_suites.kd` or `scripts/package_selfhost_native.kd` (deferred to post-merge Wave B integration).
 
 ```sh
 kuda run scripts/test_kudac_wycheproof.kd

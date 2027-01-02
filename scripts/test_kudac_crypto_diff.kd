@@ -170,13 +170,38 @@ func formatU64(v: u64, mut dst: []mut u8) -> str {
     return str.from_bytes(dst[0..n])
 }
 
-func buildPath(mut dst: []mut u8, dir: str, name: str) -> str {
+func buildPath(mut dst: []mut u8, dir: str, name: str) -> ?str {
+    guard dir.len > 0 && dir.len + 1 + name.len <= dst.len else {
+        return none
+    }
     var n: usize
     n += copyInto(dst[n..dst.len], dir.bytes())
     dst[n] = 47
     n += 1
     n += copyInto(dst[n..dst.len], name.bytes())
-    return str.from_bytes(dst[0..n])
+    return some(str.from_bytes(dst[0..n]))
+}
+
+func hasBytes(haystack: []u8, needle: []u8) -> bool {
+    guard needle.len <= haystack.len else {
+        return false
+    }
+    let limit = haystack.len - needle.len
+    var i: usize
+    while i <= limit {
+        var matched = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+        i += 1
+    }
+    return false
 }
 
 func makeOptPrefix(prefix: str, hexBytes: []u8, mut dst: []mut u8) -> str {
@@ -641,8 +666,9 @@ func testX25519(pSkA: str, pPkA: str, pSkB: str, pPkB: str, pOut: str) -> i64 us
         return -1
     }
     let zeroDerArgs: [12]str = ["pkeyutl", "-derive", "-inkey", pSkA, "-keyform", "DER", "-peerkey", pPkB, "-peerform", "DER", "-out", pOut]
-    if runOpenssl(zeroDerArgs[..], b"") == 0 {
-        eprintln("FAIL x25519: OpenSSL unexpectedly accepted all-zero peer key")
+    let rZero = runOpenssl(zeroDerArgs[..], b"")
+    if rZero != 1 || !hasBytes(outBuf[0..outLen], b"Key derivation failed") {
+        eprintln("FAIL x25519: expected OpenSSL low-order derivation rejection (rc=1), got rc={}", rZero)
         return -1
     }
     count += 1
@@ -756,8 +782,9 @@ func testEcdsaP256(pEcSk: str, pEcPk: str, pIn: str, pSig: str) -> i64 uses /pro
         if !writeFileChecked(pIn, hash32[..]) {
             return -1
         }
-        if runOpenssl(verArgs[..], b"") == 0 {
-            eprintln("FAIL ecdsa_p256: OpenSSL accepted tampered hash")
+        let rcBadVer = runOpenssl(verArgs[..], b"")
+        if rcBadVer != 1 || !hasBytes(outBuf[0..outLen], b"Signature Verification Failure") {
+            eprintln("FAIL ecdsa_p256: expected OpenSSL signature verification failure (rc=1), got rc={}", rcBadVer)
             return -1
         }
         count += 1
@@ -814,7 +841,7 @@ func testEcdsaP256(pEcSk: str, pEcPk: str, pIn: str, pSig: str) -> i64 uses /pro
     return count
 }
 
-func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if !fs.exists(OPENSSL_BIN) {
         println("SKIP test_kudac_crypto_diff: {} not found", OPENSSL_BIN)
         return 0
@@ -822,31 +849,62 @@ func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:w
     let pid = os.pid()
     var pidTextBuf: [24]u8
     let pidStr = formatU64(pid as u64, pidTextBuf[..])
+    var randBytes: [8]u8
+    if os.random(randBytes[..]).err != 0 {
+        eprintln("FAIL test_kudac_crypto_diff: os.random failed")
+        return 1
+    }
+    var randHexBuf: [16]u8
+    let _rh = match hex.Encode(randBytes[..], randHexBuf[..]) {
+        Result.Ok(v) => v,
+        _ => {
+            eprintln("FAIL test_kudac_crypto_diff: hex encode random suffix failed")
+            return 1
+        },
+    }
     var root = os.env("TMPDIR") ?? "/tmp"
     if root.len == 0 {
         root = "/tmp"
+    }
+    let prefix = b"kuda_crypto_diff_"
+    let needDirLen = root.len + 1 + prefix.len + pidStr.len + 1 + 16
+    if needDirLen > tmpDirBuf.len {
+        eprintln("FAIL test_kudac_crypto_diff: TMPDIR too long ({} bytes)", root.len)
+        return 1
     }
     var n: usize
     n += copyInto(tmpDirBuf[n..tmpDirBuf.len], root.bytes())
     tmpDirBuf[n] = 47
     n += 1
-    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], b"kuda_crypto_diff_")
+    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], prefix)
     n += copyInto(tmpDirBuf[n..tmpDirBuf.len], pidStr.bytes())
+    tmpDirBuf[n] = 95
+    n += 1
+    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], randHexBuf[..])
     tmpDirLen = n
     let tmpDir = str.from_bytes(tmpDirBuf[0..tmpDirLen])
+    if fs.exists(tmpDir) {
+        eprintln("FAIL test_kudac_crypto_diff: temp dir already exists: {}", tmpDir)
+        return 1
+    }
     if fs.mkdir_all(tmpDir).err != 0 {
         eprintln("FAIL test_kudac_crypto_diff: cannot create {}", tmpDir)
         return 1
     }
-    let pSkA = buildPath(pathSkA[..], tmpDir, "x_ska.der")
-    let pPkA = buildPath(pathPkA[..], tmpDir, "x_pka.der")
-    let pSkB = buildPath(pathSkB[..], tmpDir, "x_skb.der")
-    let pPkB = buildPath(pathPkB[..], tmpDir, "x_pkb.der")
-    let pIn = buildPath(pathIn[..], tmpDir, "in.bin")
-    let pOut = buildPath(pathOut[..], tmpDir, "out.bin")
-    let pSig = buildPath(pathSig[..], tmpDir, "sig.der")
-    let pEcSk = buildPath(pathEcSk[..], tmpDir, "ec_sk.der")
-    let pEcPk = buildPath(pathEcPk[..], tmpDir, "ec_pk.der")
+    let pSkA = buildPath(pathSkA[..], tmpDir, "x_ska.der") ?? ""
+    let pPkA = buildPath(pathPkA[..], tmpDir, "x_pka.der") ?? ""
+    let pSkB = buildPath(pathSkB[..], tmpDir, "x_skb.der") ?? ""
+    let pPkB = buildPath(pathPkB[..], tmpDir, "x_pkb.der") ?? ""
+    let pIn = buildPath(pathIn[..], tmpDir, "in.bin") ?? ""
+    let pOut = buildPath(pathOut[..], tmpDir, "out.bin") ?? ""
+    let pSig = buildPath(pathSig[..], tmpDir, "sig.der") ?? ""
+    let pEcSk = buildPath(pathEcSk[..], tmpDir, "ec_sk.der") ?? ""
+    let pEcPk = buildPath(pathEcPk[..], tmpDir, "ec_pk.der") ?? ""
+    if pSkA.len == 0 || pPkA.len == 0 || pSkB.len == 0 || pPkB.len == 0 || pIn.len == 0 || pOut.len == 0 || pSig.len == 0 || pEcSk.len == 0 || pEcPk.len == 0 {
+        fs.rmdir(tmpDir)
+        eprintln("FAIL test_kudac_crypto_diff: temp file path overflow")
+        return 1
+    }
     defer {
         fs.unlink(pSkA)
         fs.unlink(pPkA)
