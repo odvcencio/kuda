@@ -97,6 +97,7 @@ For Linux and macOS, a default build then sends each function that it can expres
 | File | What it does |
 |---|---|
 | `ir.kd` | Tables of the intermediate form of this path, and passes over them |
+| `mir_core.kd` | Shared MIR opcode catalog, comparison relation codes, and pure integer / IEEE-754 folding helpers used by `kudac` and `kudac/standalone` |
 | `lower.kd` | Syntax tree to that form |
 | `wasm_link.kd` | Several packages in one WebAssembly module |
 | `emit_wasm32.kd` | WebAssembly |

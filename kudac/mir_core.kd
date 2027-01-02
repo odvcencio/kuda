@@ -1,0 +1,302 @@
+pkg kudac
+
+// Shared MIR opcode catalog, comparison relation codes, and pure integer /
+// IEEE-754 folding helpers used by both `kudac` and `kudac/standalone`.
+// Canonical MIR opcodes (matching kudac/standalone/mir.kd).
+const (
+    // Values
+    MirConst: usize = 1 // n
+    MirParam: usize = 2 // part n of the parameters
+    MirOut: usize = 3 // the argument block of the caller
+    MirPhi: usize = 4 // mirArgs[a..a+b], one for each edge in mirFrom
+    // Arithmetic
+    MirAdd: usize = 5
+    MirSub: usize = 6
+    MirMul: usize = 7
+    MirDiv: usize = 8
+    MirRem: usize = 9
+    MirAnd: usize = 10
+    MirOr: usize = 11
+    MirXor: usize = 12
+    MirShl: usize = 13
+    MirShr: usize = 14
+    MirNeg: usize = 15
+    MirNot: usize = 16
+    MirCmp: usize = 17 // a s b, integers
+    MirFcmp: usize = 18 // a s b, floats
+    MirConv: usize = 19 // the number a, read as a value of type s
+    MirBits: usize = 20 // the bits of a
+    MirPick: usize = 21 // a if c is not 0, or else b
+    // Addresses
+    MirFrame: usize = 22 // byte n of the slots
+    MirGlobal: usize = 23 // address n
+    MirText: usize = 24 // the bytes of literal n
+    MirAddr: usize = 25 // a + (b << s) + n
+    // Memory
+    MirLoad: usize = 26 // the value at a + (b << s) + n
+    MirStore: usize = 27 // c to the place a + (b << s) + n
+    MirCopy: usize = 28 // n bytes to a from b
+    MirZero: usize = 29 // n bytes at a
+    MirFill: usize = 30 // c to each of b elements of n bytes at a, b > 0
+    MirSame: usize = 31 // the c bytes at a and at b are equal
+    // Checks and calls
+    MirCheck: usize = 32 // fault s
+    MirCall: usize = 33 // function n with mirArgs[a..a+b], block at slot s-1
+    // Terminators
+    MirJump: usize = 34 // block n
+    MirBranch: usize = 35 // block n if a is not 0, or else block s
+    MirRet: usize = 36 // a, or nothing if a is 0
+    MirTrap: usize = 37 // the end of the program: status a, or fault s
+    MirMove: usize = 38 // copy c elements of n bytes to a from b (forward when overlapping, not memmove)
+    MirSum: usize = 39 // sum b elements of n bytes at a into ty
+    MirAtomic: usize = 40 // atomic op s (0=load,1=store,2=xchg,3=add,4=sub,5=cas,6=addu32) at a with b(, c)
+    MirResources: usize = 41 // address of embedded resource descriptor
+    MirFuncAddr: usize = 42 // address of function n, or lambda s-1 when s != 0
+    MirCallInd: usize = 43 // indirect call of fn ptr c (Callable type s) with mirArgs[a..a+b], block at slot n-1
+    MirSqrt: usize = 44 // floating-point square root of a
+    MirFma: usize = 45 // floating-point fused multiply-add: a * b + c
+    MirOps: usize = 46
+)
+
+// Comparison relation codes stored in MCmp.s and MFcmp.s.
+// Bit 0 pairs each relation with its inverse (rel ^ 1). For ordered integer
+// comparisons (`MCmp`), `rel ^ 1` is the logical complement; for floating-point
+// comparisons (`MFcmp`), NaN makes both `rel` and `rel ^ 1` false except eq/ne.
+const (
+    MirCmpUlt: usize = 2
+    MirCmpUge: usize = 3
+    MirCmpEq: usize = 4
+    MirCmpNe: usize = 5
+    MirCmpUle: usize = 6
+    MirCmpUgt: usize = 7
+    MirCmpSlt: usize = 12
+    MirCmpSge: usize = 13
+    MirCmpSle: usize = 14
+    MirCmpSgt: usize = 15
+)
+
+const (
+    mirF64MagMask: usize = 0x7fffffffffffffff
+    mirF32MagMask: usize = 0x7fffffff
+    mirF32BitsMask: usize = 0xffffffff
+    mirF64ExpMask: usize = 0x7ff
+    mirF32ExpMask: usize = 0xff
+)
+
+func MirOpName(op: usize) -> str {
+    guard op < MirOps else {
+        return "none"
+    }
+    let names: [MirOps]str = ["none", "const", "param", "out", "phi", "add", "sub", "mul", "div", "rem", "and", "or", "xor", "shl", "shr", "neg", "not", "cmp", "fcmp", "conv", "bits", "pick", "frame", "global", "text", "addr", "load", "store", "copy", "zero", "fill", "same", "check", "call", "jump", "branch", "ret", "trap", "move", "sum", "atomic", "resources", "funcaddr", "callind", "sqrt", "fma"]
+    return names[op]
+}
+
+// The inverse relation code (`rel ^ 1`). Valid as logical negation for
+// ordered integer comparisons (`MCmp`); not valid for `MFcmp` with NaN inputs.
+func MirOppositeCmp(rel: usize) -> usize {
+    return rel ^ 1
+}
+
+func MirHolds(rel: usize, x: usize, y: usize) -> bool {
+    return match rel {
+        MirCmpEq => x == y,
+        MirCmpNe => x != y,
+        MirCmpUlt => x < y,
+        MirCmpUgt => x > y,
+        MirCmpUle => x <= y,
+        MirCmpUge => x >= y,
+        MirCmpSlt => (x as i64) < (y as i64),
+        MirCmpSgt => (x as i64) > (y as i64),
+        MirCmpSle => (x as i64) <= (y as i64),
+        _ => (x as i64) >= (y as i64),
+    }
+}
+
+func MirUnsignedMax(bits: usize) -> usize {
+    if bits == 0 {
+        return 0
+    }
+    if bits >= 64 {
+        return 0 - 1
+    }
+    return ((1 as usize) << bits) - 1
+}
+
+// IEEE-754 finite constant checks. Non-finite results, -0.0 identities, and
+// divisions by zero stay on hardware so semantics match bit-for-bit.
+func MirFloatBitsFinite(isF64: bool, bits: usize) -> bool {
+    if isF64 {
+        return ((bits >> 52) & mirF64ExpMask) != mirF64ExpMask
+    }
+    return (((bits & mirF32BitsMask) >> 23) & mirF32ExpMask) != mirF32ExpMask
+}
+
+func MirFloatBitsZero(isF64: bool, bits: usize) -> bool {
+    if isF64 {
+        return (bits & mirF64MagMask) == 0
+    }
+    return (bits & mirF32MagMask) == 0
+}
+
+func MirFoldFloat(op: usize, isF64: bool, x: usize, y: usize, out: &mut usize) -> bool {
+    guard MirFloatBitsFinite(isF64, x) && MirFloatBitsFinite(isF64, y) else {
+        return false
+    }
+    guard !(op == MirDiv && MirFloatBitsZero(isF64, y)) else {
+        return false
+    }
+    if isF64 {
+        let a = math.f64_from_bits(x as u64)
+        let b = math.f64_from_bits(y as u64)
+        var r: f64
+        if op == MirAdd {
+            r = a + b
+        } else if op == MirSub {
+            r = a - b
+        } else if op == MirMul {
+            r = a * b
+        } else if op == MirDiv {
+            r = a / b
+        } else {
+            return false
+        }
+        let bits = math.f64_bits(r) as usize
+        guard MirFloatBitsFinite(true, bits) else {
+            return false
+        }
+        * out = bits
+        return true
+    }
+    let a = math.f32_from_bits((x & mirF32BitsMask) as u32)
+    let b = math.f32_from_bits((y & mirF32BitsMask) as u32)
+    var r: f32 = 0.0f32
+    if op == MirAdd {
+        r = a + b
+    } else if op == MirSub {
+        r = a - b
+    } else if op == MirMul {
+        r = a * b
+    } else if op == MirDiv {
+        r = a / b
+    } else {
+        return false
+    }
+    let bits = math.f32_bits(r) as usize
+    guard MirFloatBitsFinite(false, bits) else {
+        return false
+    }
+    * out = bits
+    return true
+}
+
+func MirFoldFloatCmp(rel: usize, isF64: bool, x: usize, y: usize, out: &mut usize) -> bool {
+    guard MirFloatBitsFinite(isF64, x) && MirFloatBitsFinite(isF64, y) else {
+        return false
+    }
+    if isF64 {
+        let a = math.f64_from_bits(x as u64)
+        let b = math.f64_from_bits(y as u64)
+        let ok = match rel {
+            MirCmpEq => a == b,
+            MirCmpNe => a != b,
+            MirCmpUlt => a < b,
+            MirCmpUgt => a > b,
+            MirCmpUle => a <= b,
+            _ => a >= b,
+        }
+        * out = 0
+        if ok {
+            *out = 1
+        }
+        return true
+    }
+    let a = math.f32_from_bits((x & mirF32BitsMask) as u32)
+    let b = math.f32_from_bits((y & mirF32BitsMask) as u32)
+    let ok = match rel {
+        MirCmpEq => a == b,
+        MirCmpNe => a != b,
+        MirCmpUlt => a < b,
+        MirCmpUgt => a > b,
+        MirCmpUle => a <= b,
+        _ => a >= b,
+    }
+    * out = 0
+    if ok {
+        *out = 1
+    }
+    return true
+}
+
+func mirNarrowInt(n: usize, bits: usize, signed: bool) -> usize {
+    if bits == 8 {
+        if signed {
+            return ((n as i8) as i64) as usize
+        }
+        return n & 255
+    }
+    if bits == 16 {
+        if signed {
+            return ((n as i16) as i64) as usize
+        }
+        return n & 65535
+    }
+    if bits == 32 {
+        if signed {
+            return ((n as i32) as i64) as usize
+        }
+        return n & mirF32BitsMask
+    }
+    return n
+}
+
+// Compute op on two integers into out. Division or remainder by zero returns
+// false without modifying out.
+func MirFoldInt(op: usize, bits: usize, signed: bool, x: usize, y: usize, out: &mut usize) -> bool {
+    var mask: usize = 63
+    if bits < 64 {
+        mask = 31
+    }
+    var n: usize
+    if op == MirAdd {
+        n = x + y
+    } else if op == MirSub {
+        n = x - y
+    } else if op == MirMul {
+        n = x * y
+    } else if op == MirAnd {
+        n = x & y
+    } else if op == MirOr {
+        n = x | y
+    } else if op == MirXor {
+        n = x ^ y
+    } else if op == MirShl {
+        n = x << (y & mask)
+    } else if op == MirShr {
+        if signed {
+            n = ((x as i64) >> ((y & mask) as i64)) as usize
+        } else {
+            n = x >> (y & mask)
+        }
+    } else if (op == MirDiv || op == MirRem) && y != 0 {
+        if !signed {
+            n = x / y
+            if op == MirRem {
+                n = x % y
+            }
+        } else if y == 0 - 1 {
+            n = 0
+            if op == MirDiv {
+                n = 0 - x
+            }
+        } else {
+            n = ((x as i64) / (y as i64)) as usize
+            if op == MirRem {
+                n = ((x as i64) % (y as i64)) as usize
+            }
+        }
+    } else {
+        return false
+    }
+    * out = mirNarrowInt(n, bits, signed)
+    return true
+}
