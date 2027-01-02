@@ -706,6 +706,15 @@ func submit(live: browser.Value, i: browser.Value) {
     let ex = live.ex
     let start = clock.now()
     var n = 0
+    if live.study {
+        if live.timer {
+            live.timer.armed = true
+        }
+        let t = live.poseTime ?? (i / 120)
+        let bytes = live.study.draw(live.scene, i, t)
+        check(bytes > 0 && (!live.timer || !live.timer.armed), "Missing study frame")
+        return
+    }
     if live.terrain {
         n = browser.Global().highPass.sample(live.terrain, i, live.poseTime)
     } else if live.market {
@@ -801,10 +810,12 @@ func loadPhysics() {
 }
 
 // Install camera input only in the interactive preview.
-func liveControls(s: browser.Value, params: browser.Value, terrain: bool) {
+func liveControls(s: browser.Value, params: browser.Value, terrain: bool, study: browser.Value) {
     let env = browser.Global()
     let doc = env.document
-    doc.title = if terrain {
+    doc.title = if study {
+        study.name + " · Kuda scene3d"
+    } else if terrain {
         "Meridian · High Pass · Kuda scene3d"
     } else {
         "Meridian · Dock 07 · Kuda scene3d"
@@ -814,7 +825,7 @@ func liveControls(s: browser.Value, params: browser.Value, terrain: bool) {
         doc.body.classList.add("hud")
     }
     let canvas = doc.querySelector("canvas")
-    if !terrain {
+    if !terrain && !study {
         operator.connect(s, canvas, params)
     }
     let fullscreen = |e: browser.Value| {
@@ -836,17 +847,36 @@ func liveControls(s: browser.Value, params: browser.Value, terrain: bool) {
     })
 }
 
+func chooseStudy(params: browser.Value) -> browser.Value {
+    var pick = null
+    if params.has("whitecaps") {
+        pick = browser.Object.{ key: "whitecaps", name: "Whitecaps", slug: "whitecaps", marker: "Whitecaps" }
+    }
+    if params.has("prism") {
+        check(!pick, "Choose one benchmark")
+        pick = browser.Object.{ key: "prism", name: "Cut Glass", slug: "cut-glass", marker: "CutGlass" }
+    }
+    if params.has("tidal") {
+        check(!pick, "Choose one benchmark")
+        pick = browser.Object.{ key: "tidal", name: "Tidal Lock", slug: "tidal-lock", marker: "TidalLock" }
+    }
+    return pick
+}
+
 func run() {
     let env = browser.Global()
     let canvas = env.document.querySelector("canvas")
     let params = browser.New(env.URLSearchParams, env.location.search)
-    let cutCheck = params.has("check") && params.has("terrain")
+    let study = chooseStudy(params)
+    let terrain = params.has("terrain")
+    let port = params.has("dock") || params.has("market")
+    check(!(terrain && port) && !(study && (port || terrain || params.has("field"))), "Choose one benchmark")
+    let cutCheck = params.has("check") && (terrain || study)
     if params.has("check") && !cutCheck {
         checkCadence()
         browser.Await(loadModule("./check.mjs", "Build the Dock 07 GPU checks first"))
         return browser.Await(env.dockChecks)
     }
-    let port = params.has("dock") || params.has("market")
     let play = params.has("live") && port
     if play && !params.has("clean") && params.has("story") {
         // Load the title, subtitle glyphs and shaded backing before the
@@ -854,7 +884,10 @@ func run() {
         env.document.body.classList.add("live", "preparing")
     }
     let progress = env.document.getElementById("progress")
-    if progress && params.has("terrain") && params.has("live") {
+    if progress && study && !cutCheck {
+        env.document.body.classList.add("live")
+        progress.textContent = "Preparing " + study.name + "…"
+    } else if progress && terrain && params.has("live") {
         env.document.body.classList.add("live")
         progress.textContent = "Preparing High Pass…"
     }
@@ -887,7 +920,7 @@ func run() {
     let options = browser.Object.{ device: device, format: "bgra8unorm", alphaMode: "opaque" }
     var staged = false
     var period = 0
-    let probe = params.has("live") && params.has("measure")
+    let probe = (params.has("live") || study) && params.has("measure")
     let refresh = |resolve: browser.Value| env.requestAnimationFrame(resolve)
     if probe || (play && !params.has("direct")) {
         let periods = []
@@ -914,11 +947,9 @@ func run() {
     }
     context.configure(options)
     let live = browser.Object.{ build: browser.Array(), copy: browser.Array(), replay: browser.Array(), cpu: browser.Array(), bytes: 0, measure: false }
-    let terrain = params.has("terrain")
-    check(!(terrain && port), "Choose either terrain or Dock 07")
     // The wave field is a separate Wasm workload. The dock owns its
     // mesh buffers and never has to boot a field client to draw a frame.
-    if !port && !terrain {
+    if !port && !terrain && !study {
         let source = browser.Await(env.fetch("client.wasm"))
         check(source.ok, "could not load the wave field")
         let module = browser.Await(env.WebAssembly.compile(browser.Await(source.arrayBuffer())))
@@ -933,7 +964,40 @@ func run() {
         }
     }
     device.pushErrorScope("validation")
-    if terrain {
+    if study {
+        browser.Await(loadModule("./" + study.key + ".mjs", "Could not load " + study.name))
+        let engine = env[study.key]
+        check(engine && engine.setup && engine.draw, "Missing study module")
+        let state = browser.Await(engine.setup(device, context, canvas))
+        if cutCheck || params.has("still") {
+            var result = browser.Object.{  }
+            if cutCheck {
+                checkCadence()
+                browser.Await(loadModule("./study_check.mjs", "Missing study checks"))
+                result = browser.Await(env.checkStudy(device, context, canvas, state, engine.draw))
+            } else {
+                let raw = params.get("still").trim()
+                let seconds = env.Number(raw)
+                check(raw.length > 0 && env.Number.isFinite(seconds) && seconds >= 0 && seconds <= 120, "Choose a time between 0 and 120 seconds")
+                let uploaded = engine.draw(state, env.Math.round(seconds * 120), seconds)
+                check(uploaded > 0, "Empty study frame")
+                browser.Await(device.queue.onSubmittedWorkDone())
+                result = browser.Object.{ name: study.name, seconds: seconds, workload: state.info }
+            }
+            let fault = browser.Await(device.popErrorScope())
+            if fault {
+                browser.Throw(fault.message)
+            }
+            check(!lost, "Device lost")
+            if progress {
+                progress.textContent = ""
+            }
+            return result
+        }
+        study.draw = engine.draw
+        live.study = study
+        live.scene = state
+    } else if terrain {
         browser.Await(loadModule("./terrain.mjs", "Start the preview with --terrain to build High Pass"))
         if cutCheck {
             let result = browser.Await(env.highPass.verify(device, context, canvas, params))
@@ -976,8 +1040,10 @@ func run() {
     }
     // Allocate and exercise the query pages before starting the clock.
     // Reuse the first page only after the warm-up queue has drained.
-    live.scene = live.market ?? live.terrain
-    let interactive = params.has("live") && live.scene
+    if !study {
+        live.scene = live.market ?? live.terrain
+    }
+    let interactive = (params.has("live") || study) && live.scene
     var meter = if interactive || terrain {
         null
     } else {
@@ -1028,13 +1094,15 @@ func run() {
         if validation {
             browser.Throw(validation.message)
         }
-        liveControls(live.scene, params, terrain)
+        liveControls(live.scene, params, terrain, study)
         let status = env.document.querySelector("pre")
         let pendingFrames = browser.Array()
         let budget = 1000 / 120
         let early = earlyLimit(period)
         let counts = browser.Object.{ submitted: 0, callbacks: 0, skipped: 0, gapSlots: 0, gaps: 0, time: 0, fps: 0, hz: 0 }
-        if terrain {
+        if study {
+            counts.study = browser.Object.{ name: study.name, slug: study.slug, info: live.scene.info }
+        } else if terrain {
             counts.terrain = live.terrain.info
         } else {
             counts.market = live.market.info
@@ -1043,7 +1111,9 @@ func run() {
         counts.interrupted = false
         env.liveStats = counts
         let measure = params.has("measure")
-        let marker = if terrain {
+        let marker = if study {
+            study.marker
+        } else if terrain {
             "HighPass"
         } else {
             "Dock07"
@@ -1112,7 +1182,7 @@ func run() {
             }
             let scene = live.scene
             // Update captions on the same callback as their picture.
-            if !terrain && (scene.paused || (staged && live.surface.ready)) {
+            if live.market && (scene.paused || (staged && live.surface.ready)) {
                 operator.update(scene)
             }
             if staged && live.surface.ready {
@@ -1167,7 +1237,7 @@ func run() {
             // advances animation without sending a burst of stale frames.
             let due = dueSlots(tick - next, budget, early, tick - last)
             if due > 0 {
-                if !terrain && !staged {
+                if live.market && !staged {
                     operator.update(scene)
                 }
                 let waitStart = if measure {
@@ -1295,7 +1365,7 @@ func run() {
                 }
                 if terrain {
                     browser.Await(env.highPass.settle(live.terrain))
-                } else if live.market.physics {
+                } else if live.market && live.market.physics {
                     browser.Await(env.marketPhysics.verify(live.market))
                 }
                 return counts
@@ -1318,13 +1388,17 @@ func run() {
                         "Measuring GPU time…\n"
                     }
                 }
-                let title = if terrain {
+                let title = if study {
+                    study.name
+                } else if terrain {
                     "High Pass"
                 } else {
                     "Dock 07"
                 }
                 var line = ""
-                if terrain {
+                if study {
+                    line = "F fullscreen    H hide"
+                } else if terrain {
                     let cache = scene.info.geometryPages
                     let state = if cache {
                         cache.resident + " / " + cache.capacity + " pages"
@@ -1335,7 +1409,7 @@ func run() {
                 } else {
                     line = live.market.info.actors + " couriers\n" + detailLine + "K camera guide    C reel    F fullscreen    H hide"
                 }
-                status.textContent = "Meridian · " + title + "   /   Kuda scene3d\n2560 × 1440   ·   " + counts.fps.toFixed(1) + " fps submitted\n" + counts.hz.toFixed(1) + " Hz callbacks   ·   " + counts.intervalMs.p99.toFixed(2) + " ms p99\n" + skips + " missed slots   ·   " + line
+                status.textContent = title + "   /   Kuda scene3d\n2560 × 1440   ·   " + counts.fps.toFixed(1) + " fps submitted\n" + counts.hz.toFixed(1) + " Hz callbacks   ·   " + counts.intervalMs.p99.toFixed(2) + " ms p99\n" + skips + " missed slots   ·   " + line
                 since = tick
                 draws = 0
                 ticks = 0
@@ -1627,12 +1701,16 @@ func showScore(r: browser.Value, json: str) {
         doc.getElementById("runTitle").focus()
         return
     }
-    let place = if r.terrain {
+    let place = if r.study {
+        r.study.name
+    } else if r.terrain {
         "High Pass"
     } else {
         "Dock 07"
     }
-    let file = if r.terrain {
+    let file = if r.study {
+        r.study.slug + ".json"
+    } else if r.terrain {
         "high-pass.json"
     } else {
         "dock-07.json"

@@ -1,6 +1,6 @@
 # WebGPU benchmarks at 1440p
 
-[Run Dock 07 and High Pass in the browser](https://kuda.m31labs.dev/benchmarks) or build them locally. Both scenes generate their geometry and materials on your device. The website runs without external checkpoints or texture files.
+[Run the five scenes in your browser](https://kuda.m31labs.dev/benchmarks) or build them locally. Each scene generates its geometry and materials on your device. The website runs without external checkpoints or texture files.
 
 Run the preview from the Kuda source root with a standalone compiler on your path.
 
@@ -59,6 +59,20 @@ Add `timings` to a live measurement to collect GPU timestamps where supported. T
 | `gpuLongIntervals` | Number of intervals longer than two 120 Hz periods (about 16.67 ms). Expect many of these on displays near 60 Hz. |
 
 For example, a GPU span of 5 ms followed by 12 ms before the next frame starts leaves room to investigate the browser schedule. Check `scheduledMs` and `deadlines` alongside the GPU times. An average of 120 submissions per second can include late completions.
+
+## Water, light and orbital motion
+
+The local preview includes three more scenes. Each link below warms up 60 frames and then measures six seconds at 2560 × 1440.
+
+| Run | What the GPU does |
+| --- | --- |
+| [Whitecaps](http://localhost:3131/?whitecaps&live&measure&timings&sample) | Combine three 256 × 256 wave spectra with an inverse Fourier transform. Draw 786,432 triangles with foam, spray and light scattered through the crests. |
+| [Cut Glass](http://localhost:3131/?prism&live&measure&timings&sample) | Trace seven wavelengths through three solids onto the surface below. Draw the glass and its reflection with four coverage samples per pixel. |
+| [Tidal Lock](http://localhost:3131/?tidal&live&measure&timings&sample) | Compute 3,145,728 particle trajectories around a planet with two moons. Accumulate their optical depth and scattered light before combining them with the planet. |
+
+Remove `sample` for 54 seconds or replace it with `soak` for two minutes. Choose **Watch scene** after a run to play without timing. Press **H** to toggle the counters. The downloaded JSON includes the scene name and its workload in `study.info`.
+
+To inspect one frame, open [Whitecaps at 17 seconds](http://localhost:3131/?whitecaps&still=17). Choose any time from 0 to 120 seconds. Replace `whitecaps` with `prism` or `tidal` to use the other scenes. The [GPU check](http://localhost:3131/?whitecaps&check) reads back frames at 0.5 and 17 seconds, checks their contrast and counts pixels that changed by at least eight levels in one color channel.
 
 ## Optional local inputs
 

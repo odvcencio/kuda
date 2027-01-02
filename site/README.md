@@ -153,10 +153,16 @@ the WebGPU browser checks.
 
 ## Run the WebGPU benchmarks
 
-Open `/benchmarks` in a WebGPU browser. Select **Watch scene** to play
-without a timer. Select 6 seconds for a quick check, 54 seconds for a full
-pass or 2 minutes to look for stalls. The two scenes render at 2560 × 1440
-at every window size. Save the JSON after a run to compare timings.
+Open `/benchmarks` in a WebGPU browser. Dock 07 follows a crowd through a
+port. High Pass streams terrain. Whitecaps simulates an ocean surface,
+Cut Glass traces colored light and Tidal Lock tracks particles in orbit.
+All five scenes render at 2560 × 1440 at every window size.
+
+Select **Watch scene** for untimed playback. Run 6 seconds for a quick
+check, 54 seconds for a longer sample or 2 minutes to look for stalls.
+Save the JSON after a run to compare timings. The
+[measurement guide](../bench/scene3d/live/README.md#check-frame-pacing)
+explains how to compare browser callbacks with GPU submissions.
 
 To serve just the benchmarks, run these commands from `site/` with
 `KUDA_BIN` set as above. Choose a directory that does not exist yet.

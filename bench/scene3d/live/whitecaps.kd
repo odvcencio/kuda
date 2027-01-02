@@ -1,0 +1,676 @@
+// Whitecaps. Resolve a directional sea in three overlapping frequency
+// bands. The camera and all deep-water modes close after two minutes.
+pkg whitecaps
+
+import (
+    "./camera.mjs" as camera
+    "./scene3d.mjs" as scene3d
+    "./water.mjs" as water
+    x.browser
+)
+
+const (
+    Side = 256
+    Bands = 3
+    Levels = 7
+    Across = 1024
+    Along = 384
+    SkyWidth = 1536
+    SkyHeight = 256
+    SpraySide = 160
+    Drops = 20
+    Period = 120
+    Seed = 73939
+)
+
+func random(rng: browser.Value) -> f64 {
+    rng.seed = (rng.seed * 1664525 + 1013904223) % 4294967296
+    return (rng.seed + 0.5) / 4294967296
+}
+
+// The inverse transform is unnormalized. Set the RMS steepness of
+// each octave here, including the conjugate partner of every mode.
+func spectrum(s: browser.Value, rng: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let m = env.Math
+    let data = browser.New(env.Float32Array, 4 * Side * Side * Bands)
+    let peaks = [89, 10.5, 1.25]
+    let slopes = [0.165, 0.128, 0.098]
+    let turns = [0.965, 0.671, 0.535]
+    for band in 0..Bands {
+        let base = band * Side * Side
+        let dk = 2 * m.PI / s.lengths[band]
+        let windX = m.sin(turns[band])
+        let windZ = m.cos(turns[band])
+        let peak = 2 * m.PI / peaks[band]
+        var energy = 0
+        for z in 0..Side {
+            let y = ((z + 128) % Side - 128) * dk
+            for x in 0..Side {
+                let u = ((x + 128) % Side - 128) * dk
+                let k2 = u * u + y * y
+                if k2 == 0 || k2 >= 126 * 126 * dk * dk {
+                    continue
+                }
+                let k = m.sqrt(k2)
+                let spread = m.max(0, (windX * u + windZ * y) / k)
+                let cross = m.max(0, (0.91 * y - 0.415 * u) / k)
+                let dir = 0.015 + spread * spread * spread * spread + 0.23 * cross * cross * cross * cross
+                let falloff = m.exp(-1.25 * peak * peak / k2 - k2 / (dk * dk * 2600))
+                let amplitude = m.sqrt(-2 * m.log(random(rng)) * dir * falloff) / k2
+                let phase = 2 * m.PI * random(rng)
+                let p = 4 * (base + z * Side + x)
+                data[p] = amplitude * m.cos(phase)
+                data[p + 1] = amplitude * m.sin(phase)
+                data[p + 2] = m.round(m.sqrt(9.81 * k) * Period / (2 * m.PI)) * (2 * m.PI / Period)
+                data[p + 3] = k
+                energy += 2 * amplitude * amplitude * k2
+            }
+        }
+        let gain = slopes[band] / m.sqrt(energy)
+        for i in base..(base + Side * Side) {
+            data[4 * i] *= gain
+            data[4 * i + 1] *= gain
+        }
+    }
+    return data
+}
+
+// Adjacent strips share a complete row. The GPU derives both surface
+// coordinates from the index, including the forward spacing of the grid.
+func strips() -> browser.Value {
+    let data = browser.New(browser.Global().Uint32Array, Along * (2 * (Across + 1) + 1))
+    var cursor = 0
+    for row in 0..Along {
+        for x in 0..(Across + 1) {
+            let i = row * (Across + 1) + x
+            data[cursor] = i
+            data[cursor + 1] = i + Across + 1
+            cursor += 2
+        }
+        data[cursor] = 4294967295
+        cursor += 1
+    }
+    return data
+}
+
+func buffer(s: browser.Value, size: f64, usage: browser.Value) -> browser.Value {
+    let result = s.device.createBuffer(browser.Object.{ size: size, usage: usage })
+    s.owned.push(result)
+    return result
+}
+
+func image(s: browser.Value, size: browser.Value, format: str, usage: browser.Value, levels: f64, dim: str) -> browser.Value {
+    let tex = s.device.createTexture(browser.Object.{ size: size, format: format, usage: usage, mipLevelCount: levels, dimension: dim })
+    s.owned.push(tex)
+    return tex
+}
+
+func block(index: f64, value: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: index, resource: browser.Object.{ buffer: value } }
+}
+
+func entry(index: f64, value: browser.Value) -> browser.Value {
+    return browser.Object.{ binding: index, resource: value }
+}
+
+func group(s: browser.Value, pipe: browser.Value, entries: browser.Value) -> browser.Value {
+    return s.device.createBindGroup(browser.Object.{ layout: pipe.getBindGroupLayout(0), entries: entries })
+}
+
+func compute(s: browser.Value, module: browser.Value, name: str) -> browser.Value {
+    let stage = browser.Object.{ module: module, entryPoint: name }
+    return s.device.createComputePipeline(browser.Object.{ label: name, layout: "auto", compute: stage })
+}
+
+func level(tex: browser.Value, i: f64) -> browser.Value {
+    return tex.createView(browser.Object.{ dimension: "2d-array", baseMipLevel: i, mipLevelCount: 1 })
+}
+
+func ocean(s: browser.Value, rng: browser.Value) {
+    let env = browser.Global()
+    let d = s.device
+    let t = env.GPUTextureUsage
+    let g = env.GPUBufferUsage
+    let sampled = t.STORAGE_BINDING + t.TEXTURE_BINDING
+    let dims = [Side, Side, Bands]
+    let seeds = spectrum(s, rng)
+    let waves = buffer(s, seeds.byteLength, g.STORAGE + g.COPY_DST)
+    let rows = buffer(s, seeds.byteLength, g.STORAGE)
+    d.queue.writeBuffer(waves, 0, seeds)
+    let field = image(s, dims, "rgba16float", sampled, 1, "2d")
+    let slopes = image(s, dims, "rgba16float", sampled, Levels, "2d")
+    s.displacement = field.createView()
+    s.slopes = slopes.createView()
+    let module = d.createShaderModule(browser.Object.{ label: "Directional waves", code: waveCode() })
+    s.rows = compute(s, module, "fftRows")
+    s.rowInputs = group(s, s.rows, [block(0, s.uniform), block(1, waves), block(2, rows)])
+    s.columns = compute(s, module, "fftColumns")
+    s.columnInputs = group(s, s.columns, [block(2, rows), entry(3, s.displacement)])
+    s.derivatives = compute(s, module, "slopes")
+    s.derivativeInputs = group(s, s.derivatives, [block(0, s.uniform), entry(4, s.displacement), entry(5, level(slopes, 0))])
+    s.reduce = compute(s, module, "downsample")
+    s.mips = []
+    var size = Side
+    for i in 1..Levels {
+        size /= 2
+        let entries = [entry(4, level(slopes, i - 1)), entry(5, level(slopes, i))]
+        s.mips.push(browser.Object.{ group: group(s, s.reduce, entries), tiles: env.Math.ceil(size / 8) })
+    }
+    let volume = image(s, [64, 64, 64], "rgba8unorm", t.TEXTURE_BINDING + t.COPY_DST, 1, "3d")
+    let bytes = browser.New(env.Uint8Array, 64 * 64 * 64 * 4)
+    for i in 0..bytes.length {
+        bytes[i] = random(rng) * 256
+    }
+    d.queue.writeTexture(browser.Object.{ texture: volume }, bytes, browser.Object.{ bytesPerRow: 256, rowsPerImage: 64 }, [64, 64, 64])
+    s.noise = volume.createView()
+    s.linear = d.createSampler(browser.Object.{ addressModeU: "repeat", addressModeV: "repeat", addressModeW: "repeat", magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" })
+    s.sky = image(s, [SkyWidth, SkyHeight], "rgba16float", sampled, 1, "2d").createView()
+    let sky = d.createShaderModule(browser.Object.{ label: "Marine cloud deck", code: skyCode() })
+    s.atmosphere = compute(s, sky, "atmosphere")
+    s.cloudInputs = group(s, s.atmosphere, [block(0, s.uniform), entry(1, s.noise), entry(2, s.linear), entry(3, s.sky)])
+    let indices = strips()
+    s.indices = buffer(s, indices.byteLength, g.INDEX + g.COPY_DST)
+    s.count = indices.length
+    d.queue.writeBuffer(s.indices, 0, indices)
+    s.info.initialUploadBytes = indices.byteLength + seeds.byteLength + bytes.byteLength
+}
+
+func optics(s: browser.Value) {
+    let env = browser.Global()
+    let d = s.device
+    let t = env.GPUTextureUsage
+    let size = [s.width, s.height]
+    let usage = t.RENDER_ATTACHMENT + t.TEXTURE_BINDING
+    let color = image(s, size, "rgba16float", usage, 1, "2d").createView()
+    let depth = image(s, size, "depth24plus", usage, 1, "2d").createView()
+    let target = browser.Object.{ view: color, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }
+    let z = browser.Object.{ view: depth, depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" }
+    s.pass = browser.Object.{ label: "Whitecaps", colorAttachments: [target], depthStencilAttachment: z }
+    let module = d.createShaderModule(browser.Object.{ label: "Ocean radiance", code: lightCode() })
+    let surfaces = [browser.Object.{ format: "rgba16float" }]
+    let skySampler = d.createSampler(browser.Object.{ addressModeU: "repeat", magFilter: "linear", minFilter: "linear" })
+    let vertex = browser.Object.{ module: module, entryPoint: "project" }
+    let shade = browser.Object.{ module: module, entryPoint: "water", targets: surfaces }
+    let strip = browser.Object.{ topology: "triangle-strip", stripIndexFormat: "uint32" }
+    let solid = browser.Object.{ format: "depth24plus", depthWriteEnabled: true, depthCompare: "less" }
+    let plane = browser.Object.{ format: "depth24plus", depthWriteEnabled: false, depthCompare: "less-equal" }
+    s.water = d.createRenderPipeline(browser.Object.{ label: "Wave field", layout: "auto", vertex: vertex, fragment: shade, primitive: strip, depthStencil: solid })
+    let horizon = browser.Object.{ module: module, entryPoint: "horizon" }
+    let air = browser.Object.{ module: module, entryPoint: "above", targets: surfaces }
+    s.air = d.createRenderPipeline(browser.Object.{ label: "Daylight", layout: "auto", vertex: horizon, fragment: air, depthStencil: plane })
+    let sky = [block(0, s.uniform), entry(1, s.sky), entry(2, skySampler)]
+    s.airInputs = group(s, s.air, sky)
+    let material = sky.slice()
+    material.push(entry(3, s.linear), entry(4, s.displacement), entry(5, s.slopes), entry(6, s.noise), entry(7, s.spray.view))
+    s.waterInputs = group(s, s.water, material)
+    let blend = browser.Object.{ srcFactor: "one", dstFactor: "one-minus-src-alpha" }
+    let drops = browser.Object.{ format: "rgba16float", blend: browser.Object.{ color: blend, alpha: blend } }
+    let lift = browser.Object.{ module: module, entryPoint: "lift" }
+    let mist = browser.Object.{ module: module, entryPoint: "mist", targets: [drops] }
+    let quad = browser.Object.{ topology: "triangle-strip" }
+    s.spindrift = d.createRenderPipeline(browser.Object.{ label: "Wind spray", layout: "auto", vertex: lift, fragment: mist, primitive: quad, depthStencil: plane })
+    s.sprayInputs = group(s, s.spindrift, [block(0, s.uniform), entry(3, s.linear), entry(4, s.displacement), entry(5, s.slopes), entry(6, s.noise)])
+    let film = browser.Object.{ exposure: -0.24, bloom: 0.14, diffusion: 0.18, halation: 0.12, vignette: 0.19, saturation: 1.035, grain: 0.003, occlusion: 0 }
+    s.film = scene3d.createFilm(browser.Object.{ device: d, width: s.width, height: s.height, color: color, depth: depth, format: "bgra8unorm", owned: s.owned, options: film })
+}
+
+func setup(device: browser.Value, context: browser.Value, canvas: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let start = env.performance.now()
+    let frame = browser.New(env.Float32Array, 68)
+    let lengths = [480, 73, 10.5]
+    frame.set(lengths, 32)
+    frame.set([1.45, 1.55, 1.26], 36)
+    frame.set([0.225, 0.115, -0.96754, 4.6], 48)
+    frame.set([0.42, 0.49, 0.59, 0.00076, 0.18, 14000, 0, 1], 56)
+    frame[64] = canvas.width
+    frame[65] = canvas.height
+    let cfg = browser.Object.{ eye: [0, 5, 0], target: [0, 3, -20], lens: 28, aspect: canvas.width / canvas.height, stop: 8, near: frame[60], far: frame[61] }
+    let rig = browser.Await(camera.createCamera(cfg))
+    let info = browser.Object.{ seed: Seed, loopSeconds: Period, triangles: 2 * Across * Along, vertices: (Across + 1) * (Along + 1), spectrumSide: Side, patchMeters: lengths, fftLayers: Bands, fftButterflies: Bands * Side * Side * 8, slopeLevels: Levels, skySamples: SkyWidth * SkyHeight, rippleCells: 384 * 384, impacts: Drops, hdr: true }
+    info.spraySeeds = SpraySide * SpraySide
+    info.cloudSteps = 16
+    let s = browser.Object.{ device: device, context: context, width: canvas.width, height: canvas.height, lengths: lengths, frame: frame, projection: frame.subarray(16, 32), rig: rig, owned: [], info: info }
+    let g = env.GPUBufferUsage
+    s.uniform = buffer(s, frame.byteLength, g.UNIFORM + g.COPY_DST)
+    s.pending = browser.New(env.Float32Array, Drops * 4)
+    s.spray = water.create(device, browser.Object.{ width: 384, height: 384, cell: 0.048, depth: 0.074, damping: 2.6, hz: 120 })
+    s.rng = browser.Object.{ seed: Seed }
+    ocean(s, s.rng)
+    optics(s)
+    info.setupMs = env.performance.now() - start
+    return s
+}
+
+func view(s: browser.Value, seconds: f64) {
+    let m = browser.Global().Math
+    let r = s.rig
+    let t = seconds % Period
+    let a = t * (2 * m.PI / Period)
+    let lift = 0.5 - 0.5 * m.cos(3 * a)
+    let rise = lift * lift
+    let yaw = 0.47 * m.sin(2 * a) + 0.31 * m.sin(3 * a) - 0.035
+    let down = 0.099 + 0.282 * rise + 0.029 * m.sin(5 * a)
+    let x = 36 * m.sin(2 * a) + 16 * m.sin(3 * a)
+    let y = 5.25 + 27 * rise + 0.67 * m.sin(11 * a) + 0.23 * m.sin(23 * a)
+    let z = 81 * m.cos(a) - 40 * m.sin(2 * a) + 10 * m.cos(4 * a)
+    r.eye[0] = x
+    r.eye[1] = y
+    r.eye[2] = z
+    r.target[0] = x + 30 * m.sin(yaw)
+    r.target[1] = y - 30 * down
+    r.target[2] = z - 30 * m.cos(yaw)
+    r.lens = 28.5 + 3 * m.sin(a) + 6 * lift
+    r.roll = 0.012 * m.sin(3 * a) + 0.009 * m.sin(7 * a)
+    camera.applyCamera(r, s.frame)
+    s.frame[66] = seconds
+    s.frame[67] = t
+}
+
+func draw(s: browser.Value, step: f64, t: f64) -> f64 {
+    view(s, t)
+    let d = s.device
+    let enc = d.createCommandEncoder()
+    d.queue.writeBuffer(s.uniform, 0, s.frame)
+    s.rng.seed = (Seed + 104729 * (step % 14400)) % 4294967296
+    for i in 0..Drops {
+        let p = 4 * i
+        s.pending[p] = random(s.rng) * s.spray.bounds[2]
+        s.pending[p + 1] = random(s.rng) * s.spray.bounds[3]
+        s.pending[p + 2] = 0.09 + 0.091 * random(s.rng)
+        s.pending[p + 3] = 0.0035 + 0.008 * random(s.rng)
+    }
+    water.step(s.spray, enc, s.pending)
+    let pass = enc.beginComputePass()
+    pass.setPipeline(s.rows)
+    pass.setBindGroup(0, s.rowInputs)
+    pass.dispatchWorkgroups(Side, Bands)
+    pass.setPipeline(s.columns)
+    pass.setBindGroup(0, s.columnInputs)
+    pass.dispatchWorkgroups(Side, Bands)
+    pass.setPipeline(s.derivatives)
+    pass.setBindGroup(0, s.derivativeInputs)
+    pass.dispatchWorkgroups(Side / 8, Side / 8, Bands)
+    pass.setPipeline(s.reduce)
+    for mip in s.mips {
+        pass.setBindGroup(0, mip.group)
+        pass.dispatchWorkgroups(mip.tiles, mip.tiles, Bands)
+    }
+    pass.setPipeline(s.atmosphere)
+    pass.setBindGroup(0, s.cloudInputs)
+    pass.dispatchWorkgroups(SkyWidth / 8, SkyHeight / 8)
+    pass.end()
+    let surface = enc.beginRenderPass(s.pass)
+    surface.setPipeline(s.water)
+    surface.setBindGroup(0, s.waterInputs)
+    surface.setIndexBuffer(s.indices, "uint32")
+    surface.drawIndexed(s.count)
+    surface.setPipeline(s.air)
+    surface.setBindGroup(0, s.airInputs)
+    surface.draw(3)
+    surface.setPipeline(s.spindrift)
+    surface.setBindGroup(0, s.sprayInputs)
+    surface.draw(4, SpraySide * SpraySide)
+    surface.end()
+    scene3d.renderFilm(s.film, enc, s.context.getCurrentTexture().createView(), s.projection)
+    d.queue.submit([enc.finish()])
+    return s.frame.byteLength + s.pending.byteLength + s.film.values.byteLength
+}
+
+func uniforms() -> str {
+    var code = ""
+    code += "struct Frame \x7b\n"
+    code += "    view:mat4x4f, projection:mat4x4f,\n"
+    code += "    lengths:vec4f, chop:vec4f, pad0:vec4f, pad1:vec4f,\n"
+    code += "    sun:vec4f, eye:vec4f, haze:vec4f, depth:vec4f, clock:vec4f\n"
+    code += "}\n"
+    code += "@group(0) @binding(0) var<uniform> f:Frame;\n"
+    code += "const pi=3.14159265359;\n"
+    return code
+}
+
+// Pack four real fields into two complex transforms. The first pair
+// carries height and lateral motion, the second longitudinal motion
+// and compression a fraction of a wave period behind the crest.
+func waveCode() -> str {
+    var code = uniforms()
+    code += "@group(0) @binding(1) var<storage,read> seeds:array<vec4f>;\n"
+    code += "@group(0) @binding(2) var<storage,read_write> rows:array<vec4f>;\n"
+    code += "@group(0) @binding(3) var field:texture_storage_2d_array<rgba16float,write>;\n"
+    code += "@group(0) @binding(4) var src:texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(5) var dst:texture_storage_2d_array<rgba16float,write>;\n"
+    code += "var<workgroup> line:array<vec4f,256>;\n"
+    code += "fn evolve(p:vec2u, band:u32) -> vec4f \x7b\n"
+    code += "    let offset=band*65536u;\n"
+    code += "    let other=(vec2u(256u)-p)&vec2u(255u);\n"
+    code += "    let a=seeds[offset+256u*p.y+p.x];\n"
+    code += "    let b=seeds[offset+256u*other.y+other.x];\n"
+    code += "    let k=vec2f(vec2i((p+vec2u(128))&vec2u(255))-vec2i(128));\n"
+    code += "    let dir=k*inverseSqrt(max(1.,dot(k,k)));\n"
+    code += "    let phase=a.z*f.clock.w;\n"
+    code += "    let cs=cos(phase); let sn=sin(phase);\n"
+    code += "    let u=vec2f(a.x*cs+a.y*sn,a.y*cs-a.x*sn);\n"
+    code += "    let v=vec2f(b.x*cs+b.y*sn,b.x*sn-b.y*cs);\n"
+    code += "    let h=u+v;\n"
+    code += "    let wake=.622*h+.783*vec2f(v.y-u.y,u.x-v.x);\n"
+    code += "    let lambda=f.chop[band];\n"
+    code += "    let x=h*(1.-lambda*dir.x);\n"
+    code += "    let z=lambda*(dir.y*h+a.w*wake);\n"
+    code += "    return vec4f(x,-z.y,z.x);\n"
+    code += "}\n"
+    // Each lane owns a complete butterfly. Transpose between the two
+    // transforms to address a contiguous line in the second pass.
+    code += "fn transform(i:u32) \x7b\n"
+    code += "    workgroupBarrier();\n"
+    code += "    for (var span=1u; span<256u; span*=2u) \x7b\n"
+    code += "        let j=i&(span-1u);\n"
+    code += "        let a=2u*i-j; let b=a+span;\n"
+    code += "        let phase=pi*f32(j)/f32(span);\n"
+    code += "        let l=line[a]; let r=line[b];\n"
+    code += "        let x=cos(phase)*r+sin(phase)*r.yxwz*vec4f(-1,1,-1,1);\n"
+    code += "        line[a]=l+x; line[b]=l-x;\n"
+    code += "        workgroupBarrier();\n"
+    code += "    }\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(128) fn fftRows(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) i:u32) \x7b\n"
+    code += "    let start=65536u*g.y+g.x;\n"
+    code += "    let j=reverseBits(i)>>24u;\n"
+    code += "    line[j]=evolve(vec2u(i,g.x),g.y);\n"
+    code += "    line[j+1u]=evolve(vec2u(i+128u,g.x),g.y);\n"
+    code += "    transform(i);\n"
+    code += "    rows[start+256u*i]=line[i];\n"
+    code += "    rows[start+256u*(i+128u)]=line[i+128u];\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(128) fn fftColumns(@builtin(workgroup_id) g:vec3u, @builtin(local_invocation_index) i:u32) \x7b\n"
+    code += "    let start=65536u*g.y+256u*g.x+i;\n"
+    code += "    let j=reverseBits(i)>>24u;\n"
+    code += "    line[j]=rows[start]; line[j+1u]=rows[start+128u];\n"
+    code += "    transform(i);\n"
+    code += "    let p=vec2i(i32(g.x),i32(i));\n"
+    code += "    textureStore(field,p,i32(g.y),line[i].yxzw);\n"
+    code += "    textureStore(field,p+vec2i(0,128),i32(g.y),line[i+128u].yxzw);\n"
+    code += "}\n"
+    code += "fn at(p:vec2i, band:i32) -> vec4f \x7b\n"
+    code += "    return textureLoad(src,p&vec2i(255),band,0);\n"
+    code += "}\n"
+    // The displacement Jacobian measures crest compression. The
+    // inverse transpose gives the slope in displaced coordinates.
+    code += "@compute @workgroup_size(8,8) fn slopes(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let p=vec2i(id.xy); let b=i32(id.z);\n"
+    code += "    let scale=128./f.lengths[id.z];\n"
+    code += "    let dx=scale*(at(p+vec2i(1,0),b)-at(p-vec2i(1,0),b));\n"
+    code += "    let dz=scale*(at(p+vec2i(0,1),b)-at(p-vec2i(0,1),b));\n"
+    code += "    let jac=(1.+dx.x)*(1.+dz.z)-dx.z*dz.x;\n"
+    code += "    let grad=vec2f((1.+dz.z)*dx.y-dx.z*dz.y,(1.+dx.x)*dz.y-dz.x*dx.y);\n"
+    code += "    textureStore(dst,p,b,vec4f(grad/max(.34,jac),1.-jac,at(p,b).w));\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(8,8) fn downsample(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    if any(id.xy>=textureDimensions(dst)) \x7b return; }\n"
+    code += "    let p=vec2i(id.xy); let b=i32(id.z);\n"
+    code += "    let sum=at(2*p,b)+at(2*p+vec2i(1,0),b)+at(2*p+vec2i(0,1),b)+at(2*p+vec2i(1,1),b);\n"
+    code += "    textureStore(dst,p,b,.25*sum);\n"
+    code += "}\n"
+    return code
+}
+
+// March an elevated bank of clouds once per direction. Reflection and
+// background look through the same volume. Squaring elevation reserves
+// more of the map for rays close to the horizon.
+func skyCode() -> str {
+    var code = uniforms()
+    code += "@group(0) @binding(1) var noiseMap:texture_3d<f32>;\n"
+    code += "@group(0) @binding(2) var linear:sampler;\n"
+    code += "@group(0) @binding(3) var sky:texture_storage_2d<rgba16float,write>;\n"
+    code += "fn weather(p:vec3f) -> f32 \x7b\n"
+    code += "    let a=textureSampleLevel(noiseMap,linear,p/64.,0.).x;\n"
+    code += "    let b=textureSampleLevel(noiseMap,linear,p.zxy*(2.13/64.),0.).y;\n"
+    code += "    let c=textureSampleLevel(noiseMap,linear,p.yzx*(4.47/64.),0.).z;\n"
+    code += "    let d=textureSampleLevel(noiseMap,linear,p*(9.18/64.),0.).w;\n"
+    code += "    return dot(vec4f(a,b,c,d),vec4f(.55,.265,.125,.06));\n"
+    code += "}\n"
+    code += "@compute @workgroup_size(8,8) fn atmosphere(@builtin(global_invocation_id) id:vec3u) \x7b\n"
+    code += "    let uv=(vec2f(id.xy)+.5)/vec2f(textureDimensions(sky));\n"
+    code += "    let y=uv.y*uv.y; let phi=2.*pi*(uv.x-.5);\n"
+    code += "    let r=sqrt(1.-y*y);\n"
+    code += "    let dir=vec3f(r*sin(phi),y,-r*cos(phi));\n"
+    code += "    let sun=normalize(f.sun.xyz);\n"
+    code += "    let facing=saturate(dot(dir,sun));\n"
+    code += "    let glare=pow(facing,9.);\n"
+    code += "    let mist=mix(vec3f(.49,.69,.92),vec3f(2.15,1.08,.47),glare);\n"
+    code += "    let zenith=vec3f(.065,.145,.315)+vec3f(.16,.18,.22)*glare;\n"
+    code += "    let clear=mix(zenith,mist,exp(-4.8*y));\n"
+    code += "    let phase=f.clock.w*(2.*pi/120.);\n"
+    code += "    let wind=vec3f(cos(phase),0.,sin(phase))*.67;\n"
+    // A curved cloud base keeps the path changing at grazing incidence.
+    // Let the lower, humid layer obscure detail on the longest paths.
+    code += "    let track=dir*(2./(sqrt(y*y+.001)+y));\n"
+    code += "    let ds=.065*length(track);\n"
+    code += "    var transmit=1.; var radiance=vec3f(0);\n"
+    code += "    for (var k=0u; k<16u; k++) \x7b\n"
+    code += "        let h=(f32(k)+.5)/16.;\n"
+    code += "        let q=track*(1.05+1.04*h);\n"
+    code += "        let p=vec3f(q.x*.91+23.7,h*2.1+12.3,q.z*.83+9.1)+wind;\n"
+    code += "        let base=.473+.34*(h-.46)*(h-.46)+.16*pow(facing,120.);\n"
+    code += "        let humidity=weather(p);\n"
+    code += "        let density=max(0.,humidity-base);\n"
+    code += "        let opacity=1.-exp(-density*ds*5.8);\n"
+    code += "        let hot=textureSampleLevel(noiseMap,linear,(p+.43*sun)/64.,0.).x;\n"
+    code += "        let edge=saturate(.5+2.1*(humidity-hot)-2.4*density);\n"
+    code += "        let shade=mix(vec3f(.12,.156,.216),vec3f(.44,.52,.65),h*h);\n"
+    code += "        let lining=vec3f(1.45,.745,.309)*edge*(.18+1.46*glare);\n"
+    code += "        radiance+=transmit*opacity*(shade+lining);\n"
+    code += "        transmit*=1.-opacity;\n"
+    code += "    }\n"
+    code += "    let air=exp(-.033*length(track));\n"
+    code += "    let marine=mix(vec3f(.396,.545,.746),vec3f(1.475,.84,.467),glare);\n"
+    code += "    let rgb=mix(marine,mix(mist,radiance+clear*transmit,air),smoothstep(.012,.091,y));\n"
+    code += "    textureStore(sky,vec2i(id.xy),vec4f(rgb,transmit));\n"
+    code += "}\n"
+    return code
+}
+
+func lightCode() -> str {
+    var code = uniforms()
+    code += "@group(0) @binding(1) var daylight:texture_2d<f32>;\n"
+    code += "@group(0) @binding(2) var horizonSampler:sampler;\n"
+    code += "@group(0) @binding(3) var repeatSampler:sampler;\n"
+    code += "@group(0) @binding(4) var field:texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(5) var gradients:texture_2d_array<f32>;\n"
+    code += "@group(0) @binding(6) var noiseMap:texture_3d<f32>;\n"
+    code += "@group(0) @binding(7) var spray:texture_2d<f32>;\n"
+    code += "fn skyAt(d:vec3f) -> vec4f \x7b\n"
+    code += "    let uv=vec2f(.5+atan2(d.x,-d.z)/(2.*pi),sqrt(saturate(d.y)));\n"
+    code += "    return textureSampleLevel(daylight,horizonSampler,uv,0.);\n"
+    code += "}\n"
+    code += "struct Air \x7b @builtin(position) clip:vec4f, @location(0) dir:vec3f }\n"
+    code += "@vertex fn horizon(@builtin(vertex_index) i:u32) -> Air \x7b\n"
+    code += "    let xy=vec2f(f32((i<<1u)&2u),f32(i&2u))*2.-1.;\n"
+    code += "    let axis=transpose(mat3x3f(f.view[0].xyz,f.view[1].xyz,f.view[2].xyz));\n"
+    code += "    let ray=axis*vec3f(xy.x/f.projection[0].x,xy.y/f.projection[1].y,-1.);\n"
+    code += "    return Air(vec4f(xy,1.,1.),ray);\n"
+    code += "}\n"
+    code += "@fragment fn above(p:Air) -> @location(0) vec4f \x7b\n"
+    code += "    let ray=normalize(p.dir);\n"
+    code += "    let sky=skyAt(ray);\n"
+    code += "    let angle=length(ray-normalize(f.sun.xyz));\n"
+    code += "    let disc=1.-smoothstep(.0064,.0074,angle);\n"
+    code += "    let halo=3.8*exp(-angle*24.)+.53*exp(-angle*4.);\n"
+    code += "    let radiance=vec3f(1.,.647,.31)*(.17+.83*sky.w)*(26.*disc+halo);\n"
+    code += "    return vec4f(sky.rgb+radiance,1.);\n"
+    code += "}\n"
+    code += "struct Surface \x7b\n"
+    code += "    @builtin(position) clip:vec4f, @location(0) world:vec3f,\n"
+    code += "    @location(1) rest:vec2f, @location(2) crest:vec2f\n"
+    code += "}\n"
+    code += "fn offset(q:vec2f, band:i32) -> vec3f \x7b\n"
+    code += "    let uv=q/f.lengths[band]+.5/256.;\n"
+    code += "    return textureSampleLevel(field,repeatSampler,uv,band,0.).xyz;\n"
+    code += "}\n"
+    // Geometric waves fade into filtered slopes as the projected grid
+    // widens. Test six distances for self-shadowing along the solar ray.
+    code += "@vertex fn project(@builtin(vertex_index) i:u32) -> Surface \x7b\n"
+    code += "    let u=f32(i%1025u)/512.-1.; let v=f32(i/1025u)/384.;\n"
+    code += "    let forward=normalize(-vec2f(f.view[0].z,f.view[2].z));\n"
+    code += "    let right=vec2f(-forward.y,forward.x);\n"
+    code += "    let near=.46*f.eye.y;\n"
+    code += "    let d=near*exp2(log2(8400./near)*v)-.3;\n"
+    code += "    let width=(1.14*d+.6*f.eye.y+2.4)/f.projection[0].x;\n"
+    code += "    let q=f.eye.xz+forward*d+right*(u*width);\n"
+    code += "    let fade=vec3f(1)-smoothstep(.62*f.lengths.xyz,2.45*f.lengths.xyz,vec3f(d));\n"
+    code += "    let shift=fade.x*offset(q,0)+fade.y*offset(q,1)+fade.z*offset(q,2);\n"
+    code += "    let p=vec3f(q.x,-7.85e-8*d*d,q.y)+shift;\n"
+    code += "    let sun=normalize(f.sun.xyz);\n"
+    code += "    var visible=1.;\n"
+    code += "    if d<500. \x7b\n"
+    code += "        var travel=1.28;\n"
+    code += "        for (var k=0u; k<6u; k++) \x7b\n"
+    code += "            let r=q+sun.xz*travel;\n"
+    code += "            let top=offset(r,0).y+offset(r,1).y;\n"
+    code += "            let gap=top-shift.y-sun.y*travel;\n"
+    code += "            let blur=.072+.018*travel;\n"
+    code += "            visible=min(visible,1.-smoothstep(-blur,blur,gap));\n"
+    code += "            travel*=2.08;\n"
+    code += "        }\n"
+    code += "    }\n"
+    code += "    let clip=f.projection*f.view*vec4f(p,1.);\n"
+    code += "    return Surface(clip,p,q,vec2f(shift.y,mix(visible,1.,smoothstep(260.,500.,d))));\n"
+    code += "}\n"
+    code += "fn swell(uv:vec2f, band:i32) -> vec4f \x7b\n"
+    code += "    return textureSampleGrad(gradients,repeatSampler,uv+.5/256.,band,dpdx(uv),dpdy(uv));\n"
+    code += "}\n"
+    code += "fn fresnel(x:f32) -> f32 \x7b\n"
+    code += "    let q=1.-saturate(x);\n"
+    code += "    return .0204+.9796*q*q*q*q*q;\n"
+    code += "}\n"
+    // GGX with height-correlated masking. Unresolved normal variance
+    // broadens the reflected sun as the pixel footprint grows.
+    code += "fn glint(n:vec3f, v:vec3f, s:vec3f, a:f32) -> f32 \x7b\n"
+    code += "    let h=normalize(v+s);\n"
+    code += "    let nh=saturate(dot(n,h)); let nv=saturate(dot(n,v));\n"
+    code += "    let nl=saturate(dot(n,s)); let a2=a*a;\n"
+    code += "    let q=nh*nh*(a2-1.)+1.;\n"
+    code += "    let d=a2/(pi*q*q);\n"
+    code += "    let g=nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2);\n"
+    code += "    return nl*fresnel(dot(v,h))*d*.5/max(.0001,g);\n"
+    code += "}\n"
+    code += "@fragment fn water(p:Surface) -> @location(0) vec4f \x7b\n"
+    code += "    let q=p.rest; let eye=f.eye.xyz-p.world;\n"
+    code += "    let distanceToEye=length(eye); let v=eye/distanceToEye;\n"
+    code += "    let sun=normalize(f.sun.xyz);\n"
+    code += "    let footprint=max(length(dpdx(q)),length(dpdy(q)));\n"
+    code += "    let broad=swell(q/f.lengths.x,0);\n"
+    code += "    let sea=swell(q/f.lengths.y,1);\n"
+    code += "    let chop=swell(q/f.lengths.z,2);\n"
+    code += "    let rot=mat2x2f(.8,.6,-.6,.8);\n"
+    code += "    let fine=swell(rot*q*.421,2);\n"
+    code += "    let sprayUV=q/18.432;\n"
+    code += "    let edge=.5-abs(fract(sprayUV)-.5);\n"
+    code += "    let fade=smoothstep(.0,.065,min(edge.x,edge.y))*(1.-smoothstep(.04,.21,footprint));\n"
+    code += "    let drops=textureSampleLevel(spray,repeatSampler,sprayUV,0.).xy;\n"
+    code += "    let detail=.43*(transpose(rot)*fine.xy)+.51*fade*drops;\n"
+    code += "    let slope=broad.xy+sea.xy+chop.xy+detail;\n"
+    code += "    let normal=normalize(vec3f(-slope.x,1.,-slope.y));\n"
+    code += "    let n=normalize(normal+v*max(0.,.045-dot(normal,v)));\n"
+    code += "    let reflected=reflect(-v,n);\n"
+    code += "    let envLight=skyAt(reflected);\n"
+    code += "    let sunLight=skyAt(sun);\n"
+    code += "    let window=.24+.76*sunLight.w;\n"
+    code += "    let shadow=p.crest.y*window;\n"
+    code += "    let facing=saturate(dot(-v,sun));\n"
+    code += "    let rim=exp(-7.*(1.-facing));\n"
+    code += "    let skyMask=smoothstep(-.11,.16,reflected.y);\n"
+    code += "    let sheen=envLight.rgb*(.18+.82*skyMask)+vec3f(.78,.397,.14)*window*exp(-14.*length(reflected-sun));\n"
+    code += "    let compression=broad.z+sea.z+.69*chop.z;\n"
+    code += "    let trail=broad.w+sea.w+.58*chop.w;\n"
+    code += "    let height=smoothstep(-.77,1.7,p.crest.x);\n"
+    code += "    let through=saturate(.19+.77*height+.61*compression)*(.32+.68*rim);\n"
+    code += "    let scattered=vec3f(.004,.031,.049)+vec3f(.013,.175,.174)*through*(.31+.69*shadow);\n"
+    code += "    let rough=.033+.036*smoothstep(.02,.5,footprint)+.072*smoothstep(.38,5.,footprint);\n"
+    code += "    let dx=dpdx(slope); let dy=dpdy(slope);\n"
+    code += "    let variance=min(.0021,(dot(dx,dx)+dot(dy,dy))*.052);\n"
+    code += "    let sunbeam=glint(n,v,sun,sqrt(rough*rough+variance))*shadow*f.sun.w;\n"
+    code += "    let silver=vec3f(1.,.678,.382)*sunbeam/(1.+sunbeam*.035);\n"
+    code += "    var color=mix(scattered,sheen,fresnel(dot(n,v)))+silver;\n"
+    // Shape the edge and bubbles in material coordinates. The delayed
+    // compression broadens the lacy trail behind a moving crest.
+    code += "    let flow=rot*q;\n"
+    code += "    let time=f.clock.w*(2.*pi/120.);\n"
+    code += "    let seed=vec3f(flow*vec2f(2.1,.97),p.crest.x*.84+cos(time));\n"
+    code += "    let eddies=textureSampleLevel(noiseMap,repeatSampler,seed/64.,0.);\n"
+    code += "    let grains=textureSampleLevel(noiseMap,repeatSampler,(seed*5.13+eddies.xyz)/64.,0.);\n"
+    code += "    let coarse=(eddies.x-.5)*.31+(grains.y-.5)*.42*(1.-smoothstep(.021,.15,footprint));\n"
+    // Stretch foam in the wind direction. Each detail field advects
+    // through a whole number of texture periods over the camera loop.
+    code += "    let drift=f.clock.w*(64./120.);\n"
+    code += "    let rills=vec3f(flow*vec2f(20.7,7.8)+2.3*grains.zx,1.74*p.crest.x+grains.w);\n"
+    code += "    let threads=textureSampleLevel(noiseMap,repeatSampler,(rills-vec3f(0,4.*drift,0))/64.,0.);\n"
+    code += "    let film=rills*vec3f(2.3,2.8,1.35)+threads.yzx*1.3-vec3f(0,11.*drift,0);\n"
+    code += "    let cells=textureSampleLevel(noiseMap,repeatSampler,film/64.,0.);\n"
+    code += "    let strand=1.-smoothstep(.014,.057,footprint);\n"
+    code += "    let micro=1.-smoothstep(.005,.024,footprint);\n"
+    code += "    let lace=coarse+strand*((threads.x-.5)*.57+micro*(cells.x-.5)*.46);\n"
+    code += "    let froth=smoothstep(.48,.84,compression+.21*trail+lace);\n"
+    code += "    let wake=smoothstep(.42,.92,trail+lace)*(.32+.39*eddies.z);\n"
+    code += "    let pores=threads.y+.63*(cells.z-.5)*micro;\n"
+    code += "    let holes=smoothstep(.56,.75,pores)*strand;\n"
+    code += "    let coverage=saturate(froth+.66*wake)*(1.-.65*holes)*(1.-smoothstep(.6,3.5,footprint));\n"
+    code += "    let bubbles=vec3f(.39,.53,.61)+vec3f(1.28,.862,.47)*shadow*(.34+.66*saturate(n.y));\n"
+    code += "    let luster=.76+.42*grains.w+strand*((threads.z-.5)*.46+micro*(cells.y-.5)*.59);\n"
+    code += "    color=mix(color,bubbles*luster,coverage);\n"
+    code += "    let air=skyAt(-v).rgb;\n"
+    code += "    let fog=1.-exp(-distanceToEye*f.haze.w*(1.+.56*rim));\n"
+    code += "    return vec4f(mix(color,air,fog),1.);\n"
+    code += "}\n"
+    return code + sprayCode()
+}
+
+// Emit short ballistic arcs from the most compressed wave tips. The
+// grid is fixed in wave coordinates and fades before its edge moves.
+func sprayCode() -> str {
+    var code = ""
+    code += "struct Drop \x7b @builtin(position) clip:vec4f, @location(0) uv:vec2f, @location(1) tint:vec4f }\n"
+    code += "fn tip(q:vec2f, band:i32) -> vec2f \x7b\n"
+    code += "    let uv=q/f.lengths[band]+.5/256.;\n"
+    code += "    return textureSampleLevel(gradients,repeatSampler,uv,band,0.).zw;\n"
+    code += "}\n"
+    code += "@vertex fn lift(@builtin(instance_index) id:u32, @builtin(vertex_index) i:u32) -> Drop \x7b\n"
+    code += "    let forward=normalize(-vec2f(f.view[0].z,f.view[2].z));\n"
+    code += "    let center=f.eye.xz+9.*forward;\n"
+    code += "    let cell=vec2i(floor(center/.235))+vec2i(vec2u(id%160u,id/160u))-vec2i(80);\n"
+    code += "    let tile=vec2i(floor(vec2f(cell)/64.));\n"
+    code += "    let seed=textureLoad(noiseMap,vec3i(cell,tile.x+17*tile.y)&vec3i(63),0);\n"
+    code += "    let q=(vec2f(cell)+seed.xy)*.235;\n"
+    code += "    let burst=tip(q,0)+tip(q,1)+.69*tip(q,2);\n"
+    code += "    let weight=smoothstep(.48,.83,burst.x+.19*burst.y);\n"
+    code += "    let fade=1.-smoothstep(11.,18.,length(q-center));\n"
+    code += "    let cycles=305.+floor(seed.w*171.);\n"
+    code += "    let age=fract(f.clock.w*(cycles/120.)+seed.z);\n"
+    code += "    let strength=weight*fade*(1.-smoothstep(11.,20.,f.eye.y))*smoothstep(0.,.17,age)*(1.-smoothstep(.55,1.,age));\n"
+    code += "    if strength<.001 \x7b return Drop(vec4f(2,2,2,1),vec2f(0),vec4f(0)); }\n"
+    code += "    let duration=120./cycles; let elapsed=age*duration;\n"
+    code += "    let wind=vec2f(.47+.46*seed.x,.64+.55*seed.y);\n"
+    code += "    let travel=vec3f(wind.x,4.905*(duration-elapsed),wind.y)*elapsed;\n"
+    code += "    let shift=offset(q,0)+offset(q,1)+offset(q,2);\n"
+    code += "    let p=vec3f(q.x,0.,q.y)+shift+travel;\n"
+    code += "    let motion=f.view*vec4f(wind.x,4.905*(duration-2.*elapsed),wind.y,0.);\n"
+    code += "    let uv=vec2f(f32(i&1u),f32(i>>1u))*2.-1.;\n"
+    code += "    let radius=(.009+.017*seed.y)*(.65+.6*age);\n"
+    code += "    let side=motion.xy*inverseSqrt(max(1e-5,dot(motion.xy,motion.xy)));\n"
+    code += "    let delta=radius*(uv.x*vec2f(side.y,-side.x)+uv.y*side)+.009*uv.y*motion.xy;\n"
+    code += "    let clip=f.projection*(f.view*vec4f(p,1.)+vec4f(delta,0,0));\n"
+    code += "    let sun=pow(saturate(dot(normalize(p-f.eye.xyz),f.sun.xyz)),9.);\n"
+    code += "    let color=vec3f(.55,.68,.77)+vec3f(1.85,1.15,.64)*sun;\n"
+    code += "    return Drop(clip,uv,vec4f(color,.36*strength));\n"
+    code += "}\n"
+    code += "@fragment fn mist(p:Drop) -> @location(0) vec4f \x7b\n"
+    code += "    let a=saturate(1.-dot(p.uv,p.uv));\n"
+    code += "    let alpha=p.tint.a*a*a;\n"
+    code += "    return vec4f(p.tint.rgb*alpha,alpha);\n"
+    code += "}\n"
+    return code
+}
+
+func main() {
+    browser.Global().whitecaps = browser.Object.{ setup: setup, draw: draw }
+}
