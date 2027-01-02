@@ -157,7 +157,7 @@ For targeted edits, `kuda entity` also supports declaration-level queries and at
 - `kuda entity delete [--in-place|-i] [-o <out.kd>] [--json] [--expect-digest <hex>] <file.kd|-> <id>` — removes `<id>` with optional CAS verification and re-parse validation.
 - `kuda entity apply [--in-place|-i] [-o <out.kd>] [--json] [--allow-cap-widening] <file.kd|-> <patch.json|->` — applies a strict JSON patch array (`[...]` or `{"ops":[...]}`) of `replace`, `insert`, and `delete` operations atomically in memory before writing any bytes.
 
-Passing `-` reads from standard input (rejecting empty or oversized input). In-place edits (`-i`) serialize concurrent writers on the same file with a sibling lockfile and atomic rename.
+Passing `-` reads from standard input (rejecting empty or oversized input). In-place edits (`-i`) serialize concurrent `kuda entity` writers on the same file with a sibling lockfile, revalidate the target content SHA-256 immediately before rename (catching external unlocked writers), and use Linux `/proc/self/fd` identity checks for atomic replacement (`-i` and `-o` require symlink inspection and `/proc/self/fd` verification).
 
 ## Record a run and repeat it
 

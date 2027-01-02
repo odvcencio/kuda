@@ -4081,38 +4081,87 @@ func cli_ent_acquire_lock(lock_path: str) -> bool uses /fs:rw {
     return false
 }
 
-func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool) -> bool uses /fs:rw {
-    if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
+func cli_ent_sha256(data: []u8, out: []mut u8) {
+    pkg_sha256_compute(data)
+    for j in 0u32..8u32 {
+        let w = pkg_sha_word(j)
+        let o = (j as usize) * 4
+        out[o] = ((w >> 24) & 255u32) as u8
+        out[o + 1] = ((w >> 16) & 255u32) as u8
+        out[o + 2] = ((w >> 8) & 255u32) as u8
+        out[o + 3] = (w & 255u32) as u8
+    }
+}
+
+func cli_ent_hash_matches(path: str, expected_len: usize, expected_hash: []u8) -> bool uses /fs:rw {
+    let fd = fs.open_ro(path)
+    if fd.err != 0 {
         return false
+    }
+    defer fs.close(fd.val)
+    let sz = fs.fsize(fd.val)
+    if sz.err != 0 || (sz.val as usize) != expected_len || expected_len > g_ent_work_next.len {
+        return false
+    }
+    var got: usize
+    while got < expected_len {
+        let r = fs.pread(fd.val, got as u64, g_ent_work_next[got..expected_len])
+        if r.err != 0 || r.val == 0 {
+            return false
+        }
+        got += r.val
+    }
+    var tail: [1]u8
+    let tr = fs.pread(fd.val, expected_len as u64, tail[..])
+    if tr.err != 0 || tr.val != 0 {
+        return false
+    }
+    var cur_hash: [32]u8
+    cli_ent_sha256(g_ent_work_next[0..expected_len], cur_hash[..])
+    var diff: u8
+    for i in 0..32 {
+        diff |= cur_hash[i] ^ expected_hash[i]
+    }
+    return diff == 0
+}
+
+func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool, has_expected: bool, expected_len: usize, expected_hash: []u8) -> i32 uses /fs:rw {
+    if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
+        return 1
     }
     var orig_canon: [4096]u8
     var orig_canon_len: usize
     let orig_res = cli_ent_resolve_path(out_path, orig_canon[..], &mut orig_canon_len)
     if must_exist && orig_res != 0 {
-        return false
+        return 1
     }
     if !must_exist && orig_res == -1 {
-        return false
+        return 1
     }
     var mode: usize = 420
     let old_mode = fs.mode(out_path)
     if old_mode.err == 0 {
         if (old_mode.val & 0o170000) != 0o100000 {
-            return false
+            return 1
         }
         mode = old_mode.val & 511
     } else if must_exist || old_mode.err != 2 {
-        return false
+        return 1
     }
     var tmp_buf: [4096]u8
     var dir_len: usize
     var _base: usize
     if !cli_ent_split_dir_base(out_path, tmp_buf[..], &mut dir_len, &mut _base) {
-        return false
+        return 1
     }
     var base_len = dir_len
     if !cli_ent_append_str(tmp_buf[..], &mut base_len, ".kuda-enttmp-") || !cli_ent_append_dec(tmp_buf[..], &mut base_len, os.pid()) || !cli_ent_append_str(tmp_buf[..], &mut base_len, "-") {
-        return false
+        return 1
+    }
+    let create_mode = if old_mode.err == 0 {
+        mode
+    } else {
+        384
     }
     var fd: i32 = -1
     var tmp_len: usize
@@ -4120,91 +4169,114 @@ func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool) -> bool u
     while attempt < 64 {
         var pos = base_len
         if !cli_ent_append_dec(tmp_buf[..], &mut pos, attempt) {
-            return false
+            return 1
         }
         let candidate = tmp_buf[0..pos].as_str()
-        let opened = fs.open_excl(candidate, 384)
+        let opened = fs.open_excl(candidate, create_mode)
         if opened.err == 0 {
             fd = opened.val
             tmp_len = pos
             break
         }
         if opened.err != 17 {
-            return false
+            return 1
         }
         attempt += 1
     }
     if fd < 0 {
-        return false
+        return 1
     }
     let tmp_path = tmp_buf[0..tmp_len].as_str()
     let tmp_base = cli_ent_basename(tmp_path)
-    if !cli_ent_write_atomic_inner(fd, tmp_path, tmp_base, out_path, data, must_exist, old_mode.err == 0, mode, orig_res == 0, orig_canon[0..orig_canon_len]) {
-        return false
+    let rc = cli_ent_write_atomic_inner(fd, tmp_path, tmp_base, out_path, data, must_exist, old_mode.err == 0, mode, orig_res == 0, orig_canon[0..orig_canon_len], has_expected, expected_len, expected_hash)
+    if rc != 0 {
+        return rc
     }
-    let _ds = fs.sync_dir(cli_ent_parent_dir(out_path))
-    return true
+    let ds = fs.sync_dir(cli_ent_parent_dir(out_path))
+    if ds.err != 0 {
+        return 3
+    }
+    return 0
 }
 
-func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path: str, data: []u8, must_exist: bool, has_old_mode: bool, mode: usize, has_orig_canon: bool, orig_canon: []u8) -> bool uses /fs:rw {
+// Returns 0 on success, 1 on atomic write/symlink error, 2 on concurrent content change.
+func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path: str, data: []u8, must_exist: bool, has_old_mode: bool, mode: usize, has_orig_canon: bool, orig_canon: []u8, has_expected: bool, expected_len: usize, expected_hash: []u8) -> i32 uses /fs:rw {
     defer fs.close(fd)
     var written: usize
     while written < data.len {
         let wr = fs.write_fd(fd, data[written..data.len])
         if wr.err != 0 || wr.val == 0 {
             let _rm = fs.unlink_checked(tmp_path)
-            return false
+            return 1
         }
         written += wr.val
     }
-    // Keep fd open through chmod + fsync + identity verification before rename
-    // so the inode cannot be replaced or recycled under the temp pathname.
+    // Keep fd open through mode check, chmod (if umask cleared bits), fsync,
+    // and identity verification before rename so the inode cannot be recycled.
     var tmp_canon: [4096]u8
     var tmp_canon_len: usize
     if cli_ent_resolve_fd(fd, tmp_canon[..], &mut tmp_canon_len) != 0 || cli_ent_basename(tmp_canon[0..tmp_canon_len].as_str()) != tmp_base {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
     if !cli_ent_is_regular_non_symlink(tmp_path, true) {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
     if has_old_mode {
-        let ch = fs.chmod(tmp_path, mode)
-        if ch.err != 0 {
+        let tm = fs.mode(tmp_path)
+        if tm.err != 0 || (tm.val & 0o170000) != 0o100000 {
             let _rm = fs.unlink_checked(tmp_path)
-            return false
+            return 1
+        }
+        if (tm.val & 511) != mode {
+            let ch = fs.chmod(tmp_path, mode)
+            if ch.err != 0 {
+                let _rm = fs.unlink_checked(tmp_path)
+                return 1
+            }
+            let tm2 = fs.mode(tmp_path)
+            if tm2.err != 0 || (tm2.val & 0o170000) != 0o100000 || (tm2.val & 511) != mode {
+                let _rm = fs.unlink_checked(tmp_path)
+                return 1
+            }
         }
     }
     let synced = fs.fsync(fd)
     if synced.err != 0 {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
     var tmp_canon2: [4096]u8
     var tmp_canon2_len: usize
     if cli_ent_resolve_fd(fd, tmp_canon2[..], &mut tmp_canon2_len) != 0 || !cli_ent_same_canonical(tmp_canon[0..tmp_canon_len], tmp_canon2[0..tmp_canon2_len]) {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
     if !cli_ent_is_regular_non_symlink(out_path, must_exist) {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
     if has_orig_canon {
         var cur_canon: [4096]u8
         var cur_canon_len: usize
         if cli_ent_resolve_path(out_path, cur_canon[..], &mut cur_canon_len) != 0 || !cli_ent_same_canonical(orig_canon, cur_canon[0..cur_canon_len]) {
             let _rm = fs.unlink_checked(tmp_path)
-            return false
+            return 1
         }
+    }
+    // Revalidate target content digest immediately before rename so external
+    // unlocked writers cannot be silently overwritten.
+    if has_expected && !cli_ent_hash_matches(out_path, expected_len, expected_hash) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return 2
     }
     let renamed = fs.rename(tmp_path, out_path)
     if renamed.err != 0 {
         let _rm = fs.unlink_checked(tmp_path)
-        return false
+        return 1
     }
-    return true
+    return 0
 }
 
 func cli_ent_is_grammar_arg(s: str) -> bool {
@@ -4479,6 +4551,10 @@ func cli_ent_mutate_exec(blob: []u8, file_path: str, out_path: str, id: str, sec
         cli_entity_error(file_path, false)
         return 1
     }
+    var expected_hash: [32]u8
+    if in_place {
+        cli_ent_sha256(initial, expected_hash[..])
+    }
     var out_len: usize
     var res_key: u32
     var ok = false
@@ -4503,7 +4579,16 @@ func cli_ent_mutate_exec(blob: []u8, file_path: str, out_path: str, id: str, sec
         out_path
     }
     if write_file {
-        if !cli_ent_write_atomic(target, result, in_place) {
+        let wrc = cli_ent_write_atomic(target, result, in_place, in_place, init_len, expected_hash[..])
+        if wrc == 2 {
+            eprintln("{}: {}: target file changed concurrently before rename", cli_program(), target)
+            return 1
+        }
+        if wrc == 3 {
+            eprintln("{}: {}: rename completed, but directory sync failed (durability not confirmed)", cli_program(), target)
+            return 1
+        }
+        if wrc != 0 {
             eprintln("{}: {}: cannot write file atomically (target may be a symlink or non-regular file)", cli_program(), target)
             return 1
         }
