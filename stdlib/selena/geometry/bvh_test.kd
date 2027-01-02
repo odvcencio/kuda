@@ -1,6 +1,9 @@
 pkg std.selena
 
-import std.wire
+import (
+    std.math as numeric
+    std.wire
+)
 
 func bvhBrute(points: []Vec3, indices: []u32, ray: BVHRay) -> BVHHit {
     var best: BVHHit
@@ -279,4 +282,238 @@ test "BVH handles power-law spacing, collapsed faces, and extreme units" {
         let hit = ClosestBVH(p[..], faces[..], nodes[..used], order[..], shot)
         assert(hit.valid && hit.face == 0 && hit.triangleTests <= 4)
     }
+}
+
+func bvhRefTrace(points: []Vec3, indices: []u32, nodes: []BVHNode, order: []u32, ray: BVHRay) -> BVHHit {
+    if nodes.len == 0 || (nodes[0].skip as usize) != nodes.len || indices.len % 3 != 0 || indices.len / 3 != order.len || !vecFinite(ray.origin) || !vecFinite(ray.direction) || (ray.direction.x == 0 && ray.direction.y == 0 && ray.direction.z == 0) || !numeric.IsFiniteF64(ray.tMin) || !(ray.tMin >= 0 && ray.tMax >= ray.tMin) {
+        return BVHHit.{  }
+    }
+    var result: BVHHit
+    var limit = ray.tMax
+    var i: usize
+    while i < nodes.len {
+        let node = nodes[i]
+        let next = node.skip as usize
+        if next <= i || next > nodes.len {
+            return BVHHit.{  }
+        }
+        result.nodeTests += 1
+        if !bvhVisible(&node, &ray, limit) {
+            i = next
+            continue
+        }
+        i += 1
+        let count = node.count as usize
+        if count == 0 {
+            continue
+        }
+        let first = node.first as usize
+        if count > 4 || first > order.len || count > order.len - first {
+            return BVHHit.{  }
+        }
+        for slot in first..(first + count) {
+            let face = order[slot] as usize
+            if face >= order.len {
+                return BVHHit.{  }
+            }
+            let a = indices[3 * face] as usize
+            let b = indices[3 * face + 1] as usize
+            let c = indices[3 * face + 2] as usize
+            if a >= points.len || b >= points.len || c >= points.len {
+                return BVHHit.{  }
+            }
+            result.triangleTests += 1
+            let hit = RayTriangle(ray.origin, ray.direction, points[a], points[b], points[c])
+            if !hit.valid || hit.t < ray.tMin || hit.t > limit {
+                continue
+            }
+            if result.valid && hit.t == limit && face >= result.face {
+                continue
+            }
+            result.valid = true
+            result.face = face
+            result.t = hit.t
+            result.weights = hit.weights
+            limit = hit.t
+        }
+    }
+    return result
+}
+
+func assertHitsEqual(a: BVHHit, b: BVHHit) {
+    assert(a.valid == b.valid)
+    if a.valid {
+        assert(a.face == b.face && a.t == b.t)
+        assert(a.weights.x == b.weights.x && a.weights.y == b.weights.y && a.weights.z == b.weights.z)
+    }
+}
+
+test "BVH stack traversal and TracePacket4BVH match reference on edge cases" {
+    // 1. Identical overlapping faces across multiple leaves to verify exact
+    // cross-leaf equal-t tie-breaking (lowest input face ID always wins).
+    var p: [33]Vec3
+    var faces: [30]u32
+    var order: [10]u32
+    var nodes: [19]BVHNode
+    p[0] = Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+    p[1] = Vec3.{ x: 2.0, y: 0.0, z: 0.0 }
+    p[2] = Vec3.{ x: 0.0, y: 2.0, z: 0.0 }
+    for i in 0..10 {
+        faces[3 * i] = 0u32
+        faces[3 * i + 1] = 1u32
+        faces[3 * i + 2] = 2u32
+    }
+    let nTie = BuildBVH(p[..], faces[..], nodes[..], order[..])
+    assert(nTie > 1)
+    // Reverse order inside the tree so face 0 sits last in leaf traversal.
+    for i in 0..5 {
+        let tmp = order[i]
+        order[i] = order[9 - i]
+        order[9 - i] = tmp
+    }
+    let tieRays = [BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: -3.0 }, direction: Vec3.{ z: 1.0 }, tMin: 0.0, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 1.0e-310 }, direction: Vec3.{ z: -1.0e-310 }, tMin: 0.0, tMax: 2.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{ x: 0.0, y: 0.0, z: -1.0 }, tMin: 3.0, tMax: 3.0 }]
+    let tiePack = TracePacket4BVH(p[..], faces[..], nodes[..nTie], order[..], tieRays)
+    for k in 0..4 {
+        let refHit = bvhRefTrace(p[..], faces[..], nodes[..nTie], order[..], tieRays[k])
+        let fastHit = ClosestBVH(p[..], faces[..], nodes[..nTie], order[..], tieRays[k])
+        assertHitsEqual(fastHit, refHit)
+        assertHitsEqual(tiePack[k], refHit)
+        assert(fastHit.valid && fastHit.face == 0)
+    }
+    // 2. Mixed valid and invalid rays in one TracePacket4BVH call.
+    let mixed = [BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{  }, tMin: 0.0, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{ z: -1.0 }, tMin: -0.5, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 0.5, y: 0.5, z: 3.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: math.f64_from_bits(0x7ff8000000000000) }]
+    let mixedRes = TracePacket4BVH(p[..], faces[..], nodes[..nTie], order[..], mixed)
+    assert(mixedRes[0].valid && mixedRes[0].face == 0)
+    assert(!mixedRes[1].valid && !mixedRes[2].valid && !mixedRes[3].valid)
+    // 3. Large coordinates, zero-axis rays, and divergent packet on a grid.
+    var gp: [81]Vec3
+    var gfaces: [384]u32
+    var gnodes: [255]BVHNode
+    var gorder: [128]u32
+    let shift = 1.0e12
+    for i in 0..81 {
+        gp[i] = Vec3.{ x: shift + (i % 9) as f64, y: shift + (i / 9) as f64, z: shift + ((i * 13) % 17) as f64 * 0.03125 }
+    }
+    for i in 0..64 {
+        let a = (i % 8 + 9 * (i / 8)) as u32
+        let corners = [a, a + 1, a + 9, a + 10, a + 9, a + 1]
+        for j in 0..6 {
+            gfaces[6 * i + j] = corners[j]
+        }
+    }
+    let gn = BuildBVH(gp[..], gfaces[..], gnodes[..], gorder[..])
+    assert(gn >= 63)
+    var batch: [4]BVHRay
+    for i in 0..64 {
+        let x = shift + (i % 8) as f64 + 0.3
+        let y = shift + (i / 8) as f64 + 0.4
+        let k = i % 4
+        if k == 0 {
+            batch[k] = BVHRay.{ origin: Vec3.{ x: x, y: y, z: shift + 5.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 10.0 }
+        } else if k == 1 {
+            batch[k] = BVHRay.{ origin: Vec3.{ x: shift - 2.0, y: y, z: shift + 0.2 }, direction: Vec3.{ x: 1.0, y: 0.0, z: 0.0 }, tMin: 0.0, tMax: 15.0 }
+        } else if k == 2 {
+            batch[k] = BVHRay.{ origin: Vec3.{ x: x, y: shift + 12.0, z: shift + 0.2 }, direction: Vec3.{ x: 0.1, y: -1.0, z: 0.0 }, tMin: 0.0, tMax: 20.0 }
+        } else {
+            batch[k] = BVHRay.{ origin: Vec3.{ x: shift + 20.0, y: y, z: shift + 5.0 }, direction: Vec3.{ x: 1.0, y: 0.5, z: -0.2 }, tMin: 0.0, tMax: 50.0 }
+            let pr = TracePacket4BVH(gp[..], gfaces[..], gnodes[..gn], gorder[..], batch)
+            for lane in 0..4 {
+                let refHit = bvhRefTrace(gp[..], gfaces[..], gnodes[..gn], gorder[..], batch[lane])
+                let fastHit = ClosestBVH(gp[..], gfaces[..], gnodes[..gn], gorder[..], batch[lane])
+                assertHitsEqual(fastHit, refHit)
+                assertHitsEqual(pr[lane], refHit)
+                assert(AnyBVH(gp[..], gfaces[..], gnodes[..gn], gorder[..], batch[lane]) == refHit.valid)
+            }
+        }
+    }
+}
+
+test "BVH handles subnormal tie-breaking, deep stack fallback, and bad packet leaf" {
+    // 1. Subnormal triangle z = 5u where RayTriangle rounds t below widened near.
+    let u = math.f64_from_bits(1)
+    let z = 5.0 * u
+    var sp = [Vec3.{ x: 0.0, y: 0.0, z: z }, Vec3.{ x: 4.0, y: 0.0, z: z }, Vec3.{ x: 0.0, y: 4.0, z: z }, Vec3.{ x: 10.0, y: 0.0, z: 0.0 }, Vec3.{ x: 11.0, y: 0.0, z: 0.0 }, Vec3.{ x: 10.0, y: 1.0, z: 0.0 }]
+    var sf = [0u32, 1, 2, 0, 1, 2, 3, 4, 5]
+    var so = [0u32, 1, 2]
+    // Face 0 (left leaf) has tight z=5u box; face 1 (right subtree) shares z=0..5u box with dummy face 2.
+    var sn: [5]BVHNode
+    sn[0] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 11.0, y: 4.0, z: z }, skip: 5 }
+    sn[1] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: z }, hi: Vec3.{ x: 4.0, y: 4.0, z: z }, skip: 2, first: 0, count: 1 }
+    sn[2] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 11.0, y: 4.0, z: z }, skip: 5 }
+    sn[3] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: z }, hi: Vec3.{ x: 4.0, y: 4.0, z: z }, skip: 4, first: 1, count: 1 }
+    sn[4] = BVHNode.{ lo: Vec3.{ x: 10.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 11.0, y: 1.0, z: 0.0 }, skip: 5, first: 2, count: 1 }
+    let sRay = BVHRay.{ origin: Vec3.{ x: 1.0, y: 2.0, z: 0.0 }, direction: Vec3.{ z: z }, tMin: 0.0, tMax: 10.0 }
+    let sComp = BVHRay.{ origin: Vec3.{ x: 1.0, y: 2.0, z: z }, direction: Vec3.{ z: -z }, tMin: 0.0, tMax: 10.0 }
+    let sRef = bvhRefTrace(sp[..], sf[..], sn[..], so[..], sRay)
+    let sFast = ClosestBVH(sp[..], sf[..], sn[..], so[..], sRay)
+    assertHitsEqual(sFast, sRef)
+    assert(sFast.valid && sFast.face == 0)
+    let sPack = TracePacket4BVH(sp[..], sf[..], sn[..], so[..], [sRay, sComp, sRay, sComp])
+    assertHitsEqual(sPack[0], sRef)
+    assert(sPack[0].valid && sPack[0].face == 0)
+    // Also verify order=[1,0,2] where higher-ID triangle is visited before lower-ID tight box.
+    // Our subnormal-safe traversal finds face 0 even though the legacy bvhVisible reference
+    // prunes face 0's tight slab after hitting face 1 at rounded t=0.8.
+    var soRev = [1u32, 0, 2]
+    let sFastRev = ClosestBVH(sp[..], sf[..], sn[..], soRev[..], sRay)
+    assert(sFastRev.valid && sFastRev.face == 0)
+    let sPackRev = TracePacket4BVH(sp[..], sf[..], sn[..], soRev[..], [sRay, sComp, sRay, sComp])
+    assertHitsEqual(sPackRev[0], sFastRev)
+    assert(sPackRev[0].valid && sPackRev[0].face == 0)
+    // 2. Malformed right leaf visited by lane 1 must not drop lane 0's valid left-leaf hit.
+    var badOrder = [0u32, 99, 2]
+    let mixedPack = TracePacket4BVH(sp[..], sf[..], sn[..], badOrder[..], [BVHRay.{ origin: Vec3.{ x: 1.0, y: 2.0, z: 0.0 }, direction: Vec3.{ z: z }, tMin: 0.0, tMax: 10.0 }, BVHRay.{ origin: Vec3.{ x: 10.2, y: 0.2, z: 2.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 10.0 }, sRay, sRay])
+    // Note: lane 0 traverses root -> visits both children since z=0..5u box contains sRay,
+    // so test a ray that hits ONLY the clean left leaf vs a ray that hits ONLY the bad right leaf.
+    var splitNodes: [3]BVHNode
+    var splitPts = [Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, Vec3.{ x: 1.0, y: 0.0, z: 0.0 }, Vec3.{ x: 0.0, y: 1.0, z: 0.0 }, Vec3.{ x: 10.0, y: 0.0, z: 0.0 }, Vec3.{ x: 11.0, y: 0.0, z: 0.0 }, Vec3.{ x: 10.0, y: 1.0, z: 0.0 }]
+    var splitFaces = [0u32, 1, 2, 3, 4, 5]
+    var splitOrder = [0u32, 99]
+    splitNodes[0] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 11.0, y: 1.0, z: 0.0 }, skip: 3 }
+    splitNodes[1] = BVHNode.{ lo: Vec3.{ x: 0.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 1.0, y: 1.0, z: 0.0 }, skip: 2, first: 0, count: 1 }
+    splitNodes[2] = BVHNode.{ lo: Vec3.{ x: 10.0, y: 0.0, z: 0.0 }, hi: Vec3.{ x: 11.0, y: 1.0, z: 0.0 }, skip: 3, first: 1, count: 1 }
+    let rGood = BVHRay.{ origin: Vec3.{ x: 0.2, y: 0.2, z: 2.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 5.0 }
+    let rBad = BVHRay.{ origin: Vec3.{ x: 10.2, y: 0.2, z: 2.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 5.0 }
+    let pBad = TracePacket4BVH(splitPts[..], splitFaces[..], splitNodes[..], splitOrder[..], [rGood, rBad, rGood, rBad])
+    let cGood = ClosestBVH(splitPts[..], splitFaces[..], splitNodes[..], splitOrder[..], rGood)
+    let cBad = ClosestBVH(splitPts[..], splitFaces[..], splitNodes[..], splitOrder[..], rBad)
+    assert(cGood.valid && cGood.face == 0 && !cBad.valid)
+    assertHitsEqual(pBad[0], cGood)
+    assertHitsEqual(pBad[1], cBad)
+    assertHitsEqual(pBad[2], cGood)
+    assertHitsEqual(pBad[3], cBad)
+    let _ = mixedPack
+    // 3. Manually constructed deep left-spine tree (68 levels => peak stack > bvhStackCap=64)
+    // because left child is the deeper subtree and right child is the single leaf pushed first.
+    var dp: [3]Vec3
+    dp[0] = Vec3.{ x: 0.0, y: 0.0, z: 0.0 }
+    dp[1] = Vec3.{ x: 1.0, y: 0.0, z: 0.0 }
+    dp[2] = Vec3.{ x: 0.0, y: 1.0, z: 0.0 }
+    var df: [207]u32
+    var do_arr: [69]u32
+    var dn: [137]BVHNode
+    for i in 0..69 {
+        df[3 * i] = 0u32
+        df[3 * i + 1] = 1u32
+        df[3 * i + 2] = 2u32
+        do_arr[i] = i as u32
+    }
+    // Preorder layout: internal node d at index d, left child at d+1, right leaf at 136-d.
+    for d in 0..68 {
+        dn[d] = BVHNode.{ lo: Vec3.{  }, hi: Vec3.{ x: 1.0, y: 1.0 }, skip: (137 - d) as u32 }
+        dn[136 - d] = BVHNode.{ lo: Vec3.{  }, hi: Vec3.{ x: 1.0, y: 1.0 }, skip: (137 - d) as u32, first: (68 - d) as u32, count: 1 }
+    }
+    dn[68] = BVHNode.{ lo: Vec3.{  }, hi: Vec3.{ x: 1.0, y: 1.0 }, skip: 69, first: 0, count: 1 }
+    let dRay = BVHRay.{ origin: Vec3.{ x: 0.25, y: 0.25, z: 2.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 5.0 }
+    let dHit = ClosestBVH(dp[..], df[..], dn[..], do_arr[..], dRay)
+    assert(dHit.valid && dHit.face == 0 && dHit.t == 2.0)
+    // Mixed-depth packet exercising packet overflow fallback to independent scalar ClosestBVH.
+    let dMiss = BVHRay.{ origin: Vec3.{ x: 5.0, y: 5.0, z: 2.0 }, direction: Vec3.{ z: -1.0 }, tMin: 0.0, tMax: 5.0 }
+    let dPack = TracePacket4BVH(dp[..], df[..], dn[..], do_arr[..], [dRay, dMiss, dRay, dMiss])
+    assertHitsEqual(dPack[0], dHit)
+    assert(!dPack[1].valid && !dPack[3].valid)
+    // Corrupt the deepest leaf's skip link so bvhSlots rejects the tree on fallback.
+    dn[68].skip = 70
+    let dBad = ClosestBVH(dp[..], df[..], dn[..], do_arr[..], dRay)
+    assert(!dBad.valid)
 }
