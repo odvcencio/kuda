@@ -45,6 +45,14 @@ const (
     VecI64And: usize = 15
     VecI64Or: usize = 16
     VecI64Xor: usize = 17
+    VecF32Div: usize = 18
+    VecF64Div: usize = 19
+    VecF32Min: usize = 20
+    VecF32Max: usize = 21
+    VecF64Min: usize = 22
+    VecF64Max: usize = 23
+    VecF32Axpy: usize = 24
+    VecF64Axpy: usize = 25
 )
 
 const MirHoists: usize = 6 // values that a loop may keep in registers for it
@@ -379,7 +387,9 @@ func mirLoops() {
                     mirWide[mirWides] = blocks[h].body
                     mirWides += 1
                 } else if !mirSumLoop(h, entry) && !mirDotLoop(h, entry) {
-                    mirVecLoop(h, entry)
+                    if !mirVecLoop(h, entry) && !mirVecMinMaxLoop(h, entry) {
+                        mirAxpyLoop(h, entry)
+                    }
                 }
             }
         }
@@ -1027,6 +1037,7 @@ func mirVecTag(op: usize, ty: usize) -> usize {
             MAdd => VecF32Add,
             MSub => VecF32Sub,
             MMul => VecF32Mul,
+            MDiv => VecF32Div,
             _ => 0,
         }
     }
@@ -1035,6 +1046,7 @@ func mirVecTag(op: usize, ty: usize) -> usize {
             MAdd => VecF64Add,
             MSub => VecF64Sub,
             MMul => VecF64Mul,
+            MDiv => VecF64Div,
             _ => 0,
         }
     }
@@ -1103,6 +1115,160 @@ func mirVecLoop(h: usize, before: usize) -> bool {
     mirRemove(phi)
     mirRemove(load0)
     mirRemove(load1)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Single-block loop: dst[i] = if a[i] < b[i] { a[i] } else { b[i] } (or >).
+// Matches exact IEEE-754 minss/maxss/minsd/maxsd operand ordering (returning
+// the second operand on ties and NaN).
+func mirVecMinMaxLoop(h: usize, before: usize) -> bool {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    guard mirIsSelfLoop(h, end) else {
+        return false
+    }
+    let load0 = insts[phi].next
+    let load1 = insts[load0].next
+    let cmp = insts[load1].next
+    let pick = insts[cmp].next
+    let store = insts[pick].next
+    let next = insts[store].next
+    let test = insts[next].next
+    guard insts[phi].op == MPhi && insts[load0].op == MLoad && insts[load1].op == MLoad && insts[cmp].op == MFcmp && insts[pick].op == MPick && insts[store].op == MStore && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
+        return false
+    }
+    let ty = insts[store].ty
+    let rel = insts[cmp].s
+    guard (ty == F32 || ty == F64) && (rel == CmpUlt || rel == CmpUgt) && insts[pick].c == cmp && insts[store].c == pick else {
+        return false
+    }
+    guard mirMatchPair(cmp, load0, load1) && mirMatchPair(pick, load0, load1) else {
+        return false
+    }
+    let loadA = insts[pick].a
+    let loadB = insts[pick].b
+    let bytes = mirBytes(ty)
+    guard insts[loadA].ty == ty && insts[loadB].ty == ty && insts[pick].ty == ty else {
+        return false
+    }
+    guard mirIndexedBy(loadA, phi, bytes, h) && mirIndexedBy(loadB, phi, bytes, h) && mirIndexedBy(store, phi, bytes, h) else {
+        return false
+    }
+    guard mirUseCount[phi] == 4 && mirUseCount[loadA] == 2 && mirUseCount[loadB] == 2 && mirUseCount[cmp] == 1 && mirUseCount[pick] == 1 && insts[phi].b == 2 else {
+        return false
+    }
+    var c: MirCounted
+    guard mirMatchCounted(h, before, phi, next, test, 16, bytes, &mut c) else {
+        return false
+    }
+    let isMin = (insts[cmp].a == loadA && rel == CmpUlt) || (insts[cmp].a == loadB && rel == CmpUgt)
+    let tag = if ty == F32 {
+        if isMin {
+            VecF32Min
+        } else {
+            VecF32Max
+        }
+    } else if isMin {
+        VecF64Min
+    } else {
+        VecF64Max
+    }
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let dst = mirHoistBase(before, store, c.start)
+    let srcA = mirHoistBase(before, loadA, c.start)
+    let srcB = mirHoistBase(before, loadB, c.start)
+    guard !mirHalted else {
+        return false
+    }
+    mirSetInst(pick, MFill, Void, dst, srcB, count, tag, bytes)
+    mirSetInst(store, MMove, Void, dst, srcA, count, tag, bytes)
+    mirCollapseLoop(h, end)
+    mirRemove(phi)
+    mirRemove(load0)
+    mirRemove(load1)
+    mirRemove(cmp)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Single-block loop: dst[i] = dst[i] + a[i] * s (in-place saxpy/daxpy).
+// Passes loop-invariant scalar s in MFill.b (stashed in xmm2/v2).
+func mirAxpyLoop(h: usize, before: usize) -> bool {
+    let phi = blocks[h].first
+    let end = blocks[h].last
+    guard mirIsSelfLoop(h, end) else {
+        return false
+    }
+    let load0 = insts[phi].next
+    let load1 = insts[load0].next
+    let mul = insts[load1].next
+    let add = insts[mul].next
+    let store = insts[add].next
+    let next = insts[store].next
+    let test = insts[next].next
+    guard insts[phi].op == MPhi && insts[load0].op == MLoad && insts[load1].op == MLoad && insts[mul].op == MMul && insts[add].op == MAdd && insts[store].op == MStore && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
+        return false
+    }
+    let ty = insts[store].ty
+    guard (ty == F32 || ty == F64) && insts[load0].ty == ty && insts[load1].ty == ty && insts[mul].ty == ty && insts[add].ty == ty && insts[store].c == add else {
+        return false
+    }
+    // Preserve exact IEEE-754 NaN payload operand order for both mul and add:
+    // match dst[i] = dst[i] + a[i] * s strictly.
+    var loadA: usize
+    var scalar: usize
+    if (insts[mul].a == load0 || insts[mul].a == load1) && mirSteady(insts[mul].b, h) {
+        loadA = insts[mul].a
+        scalar = mirReal(insts[mul].b)
+    } else {
+        return false
+    }
+    let loadDst = if loadA == load0 {
+        load1
+    } else {
+        load0
+    }
+    // Preserve exact IEEE-754 NaN payload operand order: dst[i] must be add.a.
+    guard insts[add].a == loadDst && insts[add].b == mul else {
+        return false
+    }
+    let bytes = mirBytes(ty)
+    guard mirIndexedBy(loadA, phi, bytes, h) && mirIndexedBy(loadDst, phi, bytes, h) && mirIndexedBy(store, phi, bytes, h) else {
+        return false
+    }
+    guard mirReal(insts[store].a) == mirReal(insts[loadDst].a) && insts[store].n == insts[loadDst].n else {
+        return false
+    }
+    guard mirUseCount[phi] == 4 && mirUseCount[loadA] == 1 && mirUseCount[loadDst] == 1 && mirUseCount[mul] == 1 && mirUseCount[add] == 1 && insts[phi].b == 2 else {
+        return false
+    }
+    var c: MirCounted
+    guard mirMatchCounted(h, before, phi, next, test, 16, bytes, &mut c) else {
+        return false
+    }
+    let tag = if ty == F32 {
+        VecF32Axpy
+    } else {
+        VecF64Axpy
+    }
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let dst = mirHoistBase(before, store, c.start)
+    let srcA = mirHoistBase(before, loadA, c.start)
+    guard !mirHalted else {
+        return false
+    }
+    mirSetInst(mul, MFill, Void, dst, scalar, count, tag, bytes)
+    mirSetInst(store, MMove, Void, dst, srcA, count, tag, bytes)
+    mirCollapseLoop(h, end)
+    mirRemove(phi)
+    mirRemove(load0)
+    mirRemove(load1)
+    mirRemove(add)
     mirRemove(next)
     mirRemove(test)
     mirEdges()
