@@ -20,7 +20,7 @@ Instead of eagerly type-checking every function in imported `std.*`/`x.*` librar
 
 ### 2. 4-target bit-exact `KDFN1`/`.kfc` cache and `--jobs=<N>` (`#669`, `#675`, `#718`, `#726`)
 
-Compiled MIR functions are cached in a single content-addressed index file (`$KUDA_CACHE/fn-v1/<project-hash>.kfc`, format `kuda-fn-cache-v3`). Each entry hashes the compiler SHA-256, target flags, whole-program layout, function signature/body, and transitive inlineable callees.
+Compiled MIR functions are cached in a single content-addressed index file (`$KUDA_CACHE/fn-v1/<project-hash>.kfc`, format `kuda-fn-cache-v4`). Each entry hashes the compiler SHA-256, target flags, whole-program layout, function signature/body, and transitive inlineable callees.
 
 Cache misses compile in parallel across forked workers via `--jobs=<N>`, `-j <N>`, or `KUDA_JOBS=<N>` (`1..16`, auto-defaulting to `min(ncpu, 4)` when `nfunc >= 64` on eligible Linux `amd64` builds). All four native targets share bit-exact parity (`--jobs=1` == `--jobs=4` == `--jobs=8`):
 

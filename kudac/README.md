@@ -109,7 +109,6 @@ For Linux and macOS, a default build then sends each function that it can expres
 | `native_machine.kd` | Its instructions for amd64 and arm64 |
 | `native_number.kd` | Its numbers and conversions |
 | `native_image.kd` | Its program file |
-| `emit_c23.kd`, `emit_abi.kd` | C source and a C header. No command of `kuda` uses them |
 | `ir_types_test.kd` | Test of the type tables |
 
 ## The native compiler
