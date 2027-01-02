@@ -24,6 +24,7 @@ const (
     DotI64: usize = 11
     DotF32: usize = 12
     DotF64: usize = 13
+    SadI32: usize = 14
 )
 
 // Elementwise vector tags stored in paired MFill.s / MMove.s.
@@ -386,7 +387,7 @@ func mirLoops() {
                 if mirFillLoop(h, entry) || mirCopyLoop(h, entry) {
                     mirWide[mirWides] = blocks[h].body
                     mirWides += 1
-                } else if !mirSumLoop(h, entry) && !mirDotLoop(h, entry) {
+                } else if !mirSumLoop(h, entry) && !mirDotLoop(h, entry) && !mirSadLoop(h, entry) {
                     if !mirVecLoop(h, entry) && !mirVecMinMaxLoop(h, entry) {
                         mirAxpyLoop(h, entry)
                     }
@@ -1013,6 +1014,91 @@ func mirDotLoop(h: usize, before: usize) -> bool {
     mirRemove(phi0)
     mirRemove(phi1)
     mirRemove(load0)
+    mirRemove(next)
+    mirRemove(test)
+    mirEdges()
+    return true
+}
+
+// Single-block loop: acc += abs(a[i] - b[i]) on i32 -> paired MFill + MSum (SadI32).
+func mirSadLoop(h: usize, before: usize) -> bool {
+    let phi0 = blocks[h].first
+    let phi1 = insts[phi0].next
+    let end = blocks[h].last
+    guard mirIsSelfLoop(h, end) else {
+        return false
+    }
+    guard insts[phi0].op == MPhi && insts[phi1].op == MPhi && insts[phi0].b == 2 && insts[phi1].b == 2 else {
+        return false
+    }
+    let load0 = insts[phi1].next
+    let load1 = insts[load0].next
+    let diff = insts[load1].next
+    let neg = insts[diff].next
+    let cmp = insts[neg].next
+    let pick = insts[cmp].next
+    let add = insts[pick].next
+    let next = insts[add].next
+    let test = insts[next].next
+    guard insts[load0].op == MLoad && insts[load1].op == MLoad && insts[diff].op == MSub else {
+        return false
+    }
+    guard insts[pick].op == MPick && insts[add].op == MAdd && insts[next].op == MAdd && insts[test].op == MCmp && insts[test].next == end else {
+        return false
+    }
+    // Accept neg(diff) or sub(0, diff).
+    let isNeg = (insts[neg].op == MNeg && insts[neg].a == diff) || (insts[neg].op == MSub && mirIs(insts[neg].a, 0) && insts[neg].b == diff)
+    guard isNeg && insts[cmp].op == MCmp && insts[cmp].a == diff && mirIs(insts[cmp].b, 0) else {
+        return false
+    }
+    let sltPick = insts[cmp].s == 12 && insts[pick].a == neg && insts[pick].b == diff && insts[pick].c == cmp
+    let sgePick = insts[cmp].s == 13 && insts[pick].a == diff && insts[pick].b == neg && insts[pick].c == cmp
+    guard sltPick || sgePick else {
+        return false
+    }
+    var r: MirReduce
+    guard mirMatchReducePhis(h, before, phi0, phi1, next, add, &mut r) else {
+        return false
+    }
+    let ty = insts[r.accPhi].ty
+    guard ty == I32 && insts[diff].ty == I32 && insts[neg].ty == I32 && insts[pick].ty == I32 else {
+        return false
+    }
+    guard mirMatchPair(diff, load0, load1) && mirMatchPair(add, r.accPhi, pick) else {
+        return false
+    }
+    let loadA = insts[diff].a
+    let loadB = insts[diff].b
+    guard insts[loadA].ty == I32 && insts[loadB].ty == I32 else {
+        return false
+    }
+    guard mirIndexedBy(loadA, r.idxPhi, 4, h) && mirIndexedBy(loadB, r.idxPhi, 4, h) else {
+        return false
+    }
+    guard mirUseCount[r.idxPhi] == 3 && mirUseCount[loadA] == 1 && mirUseCount[loadB] == 1 && mirUseCount[diff] == 3 && mirUseCount[neg] == 1 && mirUseCount[cmp] == 1 && mirUseCount[pick] == 1 else {
+        return false
+    }
+    var c: MirCounted
+    guard mirMatchCounted(h, before, r.idxPhi, next, test, 0, 4, &mut c) else {
+        return false
+    }
+    let count = mirAtEnd(before, MSub, U64, c.limit, c.start)
+    let srcA = mirHoistBase(before, loadA, c.start)
+    let srcB = mirHoistBase(before, loadB, c.start)
+    guard !mirHalted else {
+        return false
+    }
+    // Rewrite cmp -> MFill immediately before pick -> MSum.
+    mirSetInst(cmp, MFill, Void, srcA, srcB, count, SadI32, 4)
+    mirSetInst(pick, MSum, ty, srcA, count, 0, SadI32, 4)
+    mirSetInst(add, MAdd, ty, r.init, pick, 0, 0, 0)
+    mirCollapseLoop(h, end)
+    mirRemove(phi0)
+    mirRemove(phi1)
+    mirRemove(load0)
+    mirRemove(load1)
+    mirRemove(diff)
+    mirRemove(neg)
     mirRemove(next)
     mirRemove(test)
     mirEdges()
