@@ -58,6 +58,7 @@ struct EntCap {
     mode: u32,
     member: u32,
     is_callback: bool,
+    cb_ordinal: u32,
 }
 
 var g_ent_pool: [ENT_MAX_POOL]u8
@@ -1056,7 +1057,7 @@ func ent_mode_name(mode: u32) -> str {
     return "none"
 }
 
-func ent_cap_ex(src: []u8, member: u32, is_callback: bool) {
+func ent_cap_ex(src: []u8, member: u32, is_callback: bool, cb_ordinal: u32) {
     if g_ent_ncaps >= ENT_MAX_CAPS {
         ent_full(ENT_OF_CAPS, ENT_MAX_CAPS, ENT_MAX_CAPS + 1)
         return
@@ -1078,12 +1079,12 @@ func ent_cap_ex(src: []u8, member: u32, is_callback: bool) {
         g_ent_error = ENT_FORM
         return
     }
-    g_ent_caps[g_ent_ncaps] = EntCap.{ path: ent_source(path.st, path.en), mode: mode, member: member, is_callback: is_callback }
+    g_ent_caps[g_ent_ncaps] = EntCap.{ path: ent_source(path.st, path.en), mode: mode, member: member, is_callback: is_callback, cb_ordinal: cb_ordinal }
     g_ent_ncaps += 1
 }
 
 func ent_cap(src: []u8, member: u32) {
-    ent_cap_ex(src, member, false)
+    ent_cap_ex(src, member, false, 0)
 }
 
 // The first entry from position i of the version fresh that no entry of the
@@ -1099,7 +1100,7 @@ func ent_gain(old: EntValue, fresh: EntValue, from: u32) -> u32 {
         for j in old.cap_start..old.cap_end {
             let have = g_ent_caps[j]
             let h = g_ent_spans[have.path]
-            if need.member == have.member && need.is_callback == have.is_callback && sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
+            if need.member == have.member && need.is_callback == have.is_callback && need.cb_ordinal == have.cb_ordinal && sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
                 covered = true
                 break
             }
@@ -1208,6 +1209,7 @@ func ent_members(src: []u8, key: u32, di: u32, st: u32) {
     let kind = ast_kind[di]
     let nd = ast_cst_node[di]
     var member: u32
+    var cb_ordinal: u32
     walk_begin(nd, sema_compute_cst_decl_start(di))
     while walk_next() {
         let node = walk_node()
@@ -1219,15 +1221,26 @@ func ent_members(src: []u8, key: u32, di: u32, st: u32) {
                 let idx = member * 3 + g_ent_side
                 g_ent_values[idx].cap_end = g_ent_ncaps
                 member = 0
+                cb_ordinal = 0
             }
             continue
         }
+        if sym == g_ent_ssym_param {
+            cb_ordinal += 1
+        }
         if sym == g_ssym_uses_entry {
-            ent_cap_ex(src, member, false)
+            ent_cap_ex(src, member, false, 0)
         } else if sym == g_ent_ssym_func_row {
             // Only type aliases own their func_row directly; callback parameter
-            // func_rows must not grant rights to an enclosing function.
-            ent_cap_ex(src, member, kind != AST_DECL_ALIAS)
+            // func_rows must not grant rights to an enclosing function and are
+            // scoped to their parameter ordinal.
+            let is_cb = kind != AST_DECL_ALIAS
+            let ord = if is_cb {
+                cb_ordinal
+            } else {
+                0u32
+            }
+            ent_cap_ex(src, member, is_cb, ord)
         }
         if !field && !method {
             continue
@@ -1576,7 +1589,7 @@ func ent_extract(src: []u8, di: u32, lead: u32) {
     ent_prefix(lead, attrs, derives)
     ent_emit(ent_source(st, end))
     ent_record(key, EntValue.{ full: ent_capture(mark), doc: lead, attrs: attrs, derives: derives, head: head, body: body, signature: signature, cap_start: cap_start, cap_end: g_ent_ncaps, wire: (ast_flags[di] & AST_FLAG_WIRE) != 0 })
-    if kind == AST_DECL_FN || kind == AST_DECL_IMPL || kind == AST_DECL_EXTERN || kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
+    if kind == AST_DECL_FN || kind == AST_DECL_IMPL || kind == AST_DECL_TRAIT || kind == AST_DECL_EXTERN || kind == AST_DECL_VERIFY || kind == AST_DECL_TEST {
         ent_scan_fn_effects(src, key, di, g_ent_side)
     }
     let rng = EntRange.{ decl_start: g_ent_cur_decl_start, decl_end: g_ent_cur_decl_end, spec_start: g_ent_cur_decl_start, spec_end: g_ent_cur_decl_end, grouped: false, present: true }
@@ -2213,7 +2226,7 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
     if path == "/net/udp" {
         return ent_eff_from_sema_bits(sema_network_grant("udp", mode))
     }
-    if path == "/factotum" || path.starts_with("/factotum/") {
+    if path == "/factotum" {
         if mode == SEMA_MODE_CTL {
             return EFF_FACTOTUM_RO | EFF_FACTOTUM | EFF_FACTOTUM_CTL
         }
@@ -2418,11 +2431,41 @@ func ent_add_eff_pcap(owner: u32, side: u32, path: u32, mode: u32) -> bool {
 
 var g_ent_ssym_param: u32
 
-func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) {
-    // Collect callback parameter func_rows strictly from the signature header
-    // (before `{`) so invoking `cb(...)` propagates `cb`'s declared effects.
+func ent_add_alias_cb_caps(alias_name: str, param_name: u32, side: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) -> bool {
+    var k = g_ent_keys[0].child
+    while k != 0 {
+        let ke = g_ent_keys[k]
+        if ke.kind == AST_DECL_ALIAS {
+            let full = ent_text(ke.name)
+            let need = 8 + alias_name.len
+            if full.len > need && str.slice(full, full.len - alias_name.len, full.len) == alias_name && str.slice(full, full.len - need, full.len - alias_name.len) == "::type::" {
+                var v = g_ent_values[k * 3 + side]
+                if v.full == 0 && side == ENT_THEIRS {
+                    v = g_ent_values[k * 3 + ENT_OURS]
+                }
+                for ci in v.cap_start..v.cap_end {
+                    let row = g_ent_caps[ci]
+                    guard *n_cbs < cbs.len else {
+                        ent_full(ENT_OF_CAPS, cbs.len as u32, (cbs.len + 1) as u32)
+                        return false
+                    }
+                    cbs[*n_cbs] = EntCbCap.{ name: param_name, path: row.path, mode: row.mode }
+                    * n_cbs += 1
+                }
+                return true
+            }
+        }
+        k = ke.next
+    }
+    return true
+}
+
+func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, side: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) {
+    // Collect callback parameter func_rows and named type aliases strictly from
+    // the signature header (before `{`) so invoking `cb(...)` propagates effects.
     var cur_param_name: u32
     var param_sym_seen = false
+    var param_after_colon = false
     walk_begin(nd, decl_start)
     while walk_next() {
         let node = walk_node()
@@ -2431,10 +2474,11 @@ func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, mut cbs: []mu
             if sym == g_ent_ssym_param {
                 cur_param_name = 0
                 param_sym_seen = false
+                param_after_colon = false
             }
             continue
         }
-        if sym == g_sym_identifier && !param_sym_seen {
+        if sym == g_sym_identifier {
             let st = walk_start()
             let en = st + cst_size[node]
             if en > st && (en as usize) <= src.len && st > decl_start {
@@ -2449,8 +2493,16 @@ func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, mut cbs: []mu
                     q += 1
                 }
                 if seen_lparen {
-                    cur_param_name = ent_source(st, en)
-                    param_sym_seen = true
+                    if !param_sym_seen {
+                        cur_param_name = ent_source(st, en)
+                        param_sym_seen = true
+                    } else if !param_after_colon && cur_param_name != 0 {
+                        param_after_colon = true
+                        let tname = src[(st as usize)..(en as usize)].as_str()
+                        if !ent_add_alias_cb_caps(tname, cur_param_name, side, cbs, n_cbs) {
+                            return
+                        }
+                    }
                 }
             }
         }
@@ -2464,7 +2516,11 @@ func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, mut cbs: []mu
                     mode = ENT_EXEC
                 }
             }
-            if path.en > path.st && *n_cbs < cbs.len {
+            if path.en > path.st {
+                guard *n_cbs < cbs.len else {
+                    ent_full(ENT_OF_CAPS, cbs.len as u32, (cbs.len + 1) as u32)
+                    return
+                }
                 cbs[*n_cbs] = EntCbCap.{ name: cur_param_name, path: ent_source(path.st, path.en), mode: mode }
                 * n_cbs += 1
             }
@@ -2477,7 +2533,6 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
     let v = g_ent_values[key * 3 + side]
     for i in v.cap_start..v.cap_end {
         let row = g_ent_caps[i]
-        // Callback parameter func_rows must never grant rights to the enclosing function.
         if row.is_callback {
             continue
         }
@@ -2494,12 +2549,17 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
     }
     var cbs: [64]EntCbCap
     var n_cbs: usize
+    let is_container = ast_kind[di] == AST_DECL_IMPL || ast_kind[di] == AST_DECL_TRAIT
     if ast_kind[di] == AST_DECL_FN {
-        ent_collect_fn_cb_params(src, nd, sema_compute_cst_decl_start(di), cbs[..], &mut n_cbs)
+        ent_collect_fn_cb_params(src, nd, sema_compute_cst_decl_start(di), side, cbs[..], &mut n_cbs)
+        if g_ent_error != 0 {
+            return
+        }
     }
     var mask: u64
     var cur_method: u32
-    let is_impl = ast_kind[di] == AST_DECL_IMPL
+    var method_cbs: [64]EntCbCap
+    var n_method_cbs: usize
     walk_begin(nd, sema_compute_cst_decl_start(di))
     while walk_next() {
         let node = walk_node()
@@ -2507,13 +2567,38 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         if walk_leaving {
             if sym == g_ent_impl_method || sym == g_ent_trait_method {
                 cur_method = 0
+                n_method_cbs = 0
             }
             continue
         }
-        if is_impl && sym == g_ent_impl_method {
+        if is_container && (sym == g_ent_impl_method || sym == g_ent_trait_method) {
             let mname = ent_member_name(sym)
             if mname != 0 {
                 cur_method = ent_key(key, ENT_METHOD, mname)
+                n_method_cbs = 0
+                let m_nd = node as u32
+                let m_st = g_ast_stk_off[walk_depth]
+                var save_nd: [WALK_MAX]u32
+                var save_off: [WALK_MAX]u32
+                var save_pair: [WALK_MAX]u64
+                let save_depth = walk_depth
+                let save_leaving = walk_leaving
+                for wi in 0..save_depth + 1 {
+                    save_nd[wi] = g_ast_stk_nd[wi]
+                    save_off[wi] = g_ast_stk_off[wi]
+                    save_pair[wi] = g_top_stk_pair[wi]
+                }
+                ent_collect_fn_cb_params(src, m_nd, m_st, side, method_cbs[..], &mut n_method_cbs)
+                for wi in 0..save_depth + 1 {
+                    g_ast_stk_nd[wi] = save_nd[wi]
+                    g_ast_stk_off[wi] = save_off[wi]
+                    g_top_stk_pair[wi] = save_pair[wi]
+                }
+                walk_depth = save_depth
+                walk_leaving = save_leaving
+                if g_ent_error != 0 {
+                    return
+                }
             }
             continue
         }
@@ -2551,17 +2636,22 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         if callee.sym == g_sym_identifier {
             let ident_s = src[(id_st as usize)..(id_en as usize)].as_str()
             var matched_cb = false
-            for ci in 0..n_cbs {
-                if ent_text(cbs[ci].name) == ident_s {
+            let use_cbs = if cur_method != 0 {
+                method_cbs[0..n_method_cbs]
+            } else {
+                cbs[0..n_cbs]
+            }
+            for ci in 0..use_cbs.len {
+                if ent_text(use_cbs[ci].name) == ident_s {
                     matched_cb = true
-                    let cb_eff = ent_eff_from_path_mode(ent_text(cbs[ci].path), cbs[ci].mode)
+                    let cb_eff = ent_eff_from_path_mode(ent_text(use_cbs[ci].path), use_cbs[ci].mode)
                     let target_owner = if cur_method != 0 {
                         cur_method
                     } else {
                         key
                     }
                     g_ent_eff_mask[target_owner * 3 + side] |= cb_eff
-                    let _cb_pc = ent_add_eff_pcap(target_owner, side, cbs[ci].path, cbs[ci].mode)
+                    let _cb_pc = ent_add_eff_pcap(target_owner, side, use_cbs[ci].path, use_cbs[ci].mode)
                     if g_ent_error != 0 {
                         return
                     }
@@ -2601,7 +2691,7 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         g_ent_error = ENT_PARSER
         return
     }
-    if !is_impl {
+    if !is_container {
         g_ent_eff_mask[key * 3 + side] |= mask
     }
 }
