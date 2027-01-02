@@ -1,5 +1,5 @@
 <!-- topic: overview | What Kuda is, its targets, and where to look next. -->
-Kuda is a systems language without a garbage collector (`v0.26.0`).
+Kuda is a systems language without a garbage collector (`v0.26.1`).
 - Every non-hidden function (exported or private) and callback declares minimal
   `uses` rows, such as `func main() uses /fs:ro`. The compiler refuses any
   function that reaches more (`KD4201`). `@audited_unsafe` encapsulates `/unsafe/*`.

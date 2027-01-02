@@ -91,7 +91,7 @@ Release `v0.26.0` (`d92f08a8`) passed **110 / 110** release suites and **5 / 5**
 kuda run scripts/package_selfhost_native.kd -- "$KUDA_BIN" /tmp/kuda-out --all-platforms
 
 # Render deterministic Debian .deb, Homebrew, and WinGet 1.6 manifests
-kuda run scripts/package_dist.kd -- --version 0.26.0 --dist /tmp/kuda-out --out /tmp/kuda-pkg
+kuda run scripts/package_dist.kd -- --version 0.26.1 --dist /tmp/kuda-out --out /tmp/kuda-pkg
 ```
 
 | Format | Artifact / manifest | Notes |
@@ -99,7 +99,7 @@ kuda run scripts/package_dist.kd -- --version 0.26.0 --dist /tmp/kuda-out --out 
 | Linux tarballs | `kuda-selfhost-linux-{amd64,arm64}.tar.gz` | Static ELF compiler, zero libc dependency |
 | macOS tarball | `kuda-selfhost-darwin-arm64.tar.gz` | Apple Silicon native compiler |
 | Windows archive | `kuda-selfhost-windows-amd64.zip` (+ `.tar.gz`) | Pure-Kuda PKZIP writer (CRC & byte-for-byte verified) |
-| Debian / Ubuntu | `kuda_0.26.0_{amd64,arm64}.deb` | Deterministic pure-Kuda `ar` + POSIX `ustar` + RFC 1952 gzip |
+| Debian / Ubuntu | `kuda_0.26.1_{amd64,arm64}.deb` | Deterministic pure-Kuda `ar` + POSIX `ustar` + RFC 1952 gzip |
 | Homebrew | `packaging/homebrew/kuda.rb` | Formula template for macOS ARM64 & Linux `amd64`/`arm64` |
 | WinGet 1.6 | `packaging/winget/M31Labs.Kuda*.yaml` | `InstallerType: zip`, `NestedInstallerType: portable` |
 | Container | `packaging/docker/Dockerfile.scratch` | Minimal `FROM scratch` image (`/usr/bin/kuda`, UID `65534:65534`) |
