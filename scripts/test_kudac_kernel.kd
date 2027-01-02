@@ -1497,6 +1497,672 @@ func testEndToEnd3dCompute() uses /proc:exec, /fs:rw, /io/stdout:wo {
     runSpirvVal("e2e 3d spirv-val", spvOut)
 }
 
+func countSubstr(hay: str, needle: str) -> usize {
+    if needle.len == 0 || hay.len < needle.len {
+        return 0
+    }
+    var count: usize = 0
+    var i: usize = 0
+    while i + needle.len <= hay.len {
+        var matched = true
+        for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            count += 1
+            i += needle.len
+        } else {
+            i += 1
+        }
+    }
+    return count
+}
+
+func sliceSection(hay: str, startTok: str, endTok: str) -> str {
+    let hlen = hay.len
+    let slen = startTok.len
+    var start: usize = hlen
+    var i: usize = 0
+    while i + slen <= hlen {
+        var matched = true
+        for j in 0..slen {
+            if hay[i + j] != startTok[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            start = i
+            break
+        }
+        i += 1
+    }
+    if start == hlen {
+        return ""
+    }
+    var end: usize = hlen
+    let elen = endTok.len
+    i = start + slen
+    while i + elen <= hlen {
+        var matched = true
+        for j in 0..elen {
+            if hay[i + j] != endTok[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            end = i + elen
+            break
+        }
+        i += 1
+    }
+    return str.slice(hay, start, end)
+}
+
+func testKernelOptAndSafety() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let optSrc = writeSrc("opt_fold_alg.kd", """
+        pkg optk
+        @kernel
+        func fold_u32(x: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                let c = ((6u32 + 4u32) * 3u32 - 2u32) ^ (0x0fu32 & 0x33u32)
+                let id1 = (x + 0u32) - 0u32
+                let id2 = (id1 * 1u32) | 0u32
+                let id3 = (id2 ^ 0u32) << 0u32
+                let id4 = (id3 >> 0u32) | id3
+                let id5 = id4 & id4
+                let z1 = x * 0u32
+                let z2 = x & 0u32
+                let z3 = x ^ x
+                let sum = c + id5 + z1 + z2 + z3
+                out[i] = if sum > 0u32 { 1.0f32 } else { 0.0f32 }
+            }
+        }
+        @kernel
+        func fold_f32_sel(a: []f32, b: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let k = (2.0f32 + 3.0f32) * 4.0f32 - 5.0f32
+                let negk = -(-k)
+                let pick = if (1u32 < 2u32) && !(false) { a[i] * 1.0f32 } else { b[i] }
+                let m = math.min(pick, pick)
+                let mx = math.max(m, m)
+                out[i] = mx + negk
+            }
+        }
+        @kernel
+        func fold_u32_guards(a: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                let d0 = a + (10u32 / 0u32)
+                let m0 = d0 + (10u32 % 0u32)
+                let s32 = m0 + (1u32 << 32u32)
+                out[i] = if s32 != 0u32 { 1.0f32 } else { 0.0f32 }
+            }
+        }
+        @kernel
+        func fma_and_ieee(a: []f32, b: []f32, c: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let explicit = math.fma(a[i], b[i], c[i])
+                let sep = a[i] * b[i] + c[i]
+                out[i] = explicit + sep
+            }
+        }
+        @kernel
+        func dce_and_cse(x: []f32, y: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let vx = x[i]
+                let unused_exp = math.exp(vx) + vx * 3.0f32
+                let unused_div = i / 3u32
+                let s1 = math.sin(vx)
+                let s2 = math.sin(vx)
+                out[i] = (s1 + s2) + y[i]
+            }
+        }
+        @kernel
+        func dead_load_guard(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let unused = x[i]
+                out[i] = 1.0f32
+            }
+        }
+        @kernel
+        func scoped_cse(x: []f32, y: []f32, mode: u32, out: []mut f32) {
+            par for i in 0..out.len {
+                let vx = x[i]
+                out[i] = if mode != 0u32 {
+                    math.cos(vx) + vx
+                } else {
+                    math.cos(vx) + y[i]
+                }
+            }
+        }
+        @kernel
+        func ieee_mul0(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i] * 0.0f32
+            }
+        }
+        @kernel
+        func ieee_add0(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i] + 0.0f32
+            }
+        }
+        @kernel
+        func ieee_div0_neg0(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                out[i] = x[i] + (1.0f32 / 0.0f32) + (-0.0f32)
+            }
+        }
+        @kernel
+        func short_circuit_dead(x: []f32, out: []mut f32) {
+            par for i in 0..out.len {
+                let a = false && ((x[i] > 0.0f32) && false)
+                let b = true || ((x[i] > 0.0f32) || true)
+                out[i] = if a && b { 1.0f32 } else { 0.0f32 }
+            }
+        }
+        """)
+    let ptxOut = pathJoin(tmpDir, "opt.ptx")
+    let wgslOut = pathJoin(tmpDir, "opt.wgsl")
+    let metalOut = pathJoin(tmpDir, "opt.metal")
+    let spvOut = pathJoin(tmpDir, "opt.spv")
+    ok("opt ptx builds", runCmd(compiler, ["build", "--target=ptx", optSrc, ptxOut]) == 0, procText())
+    ok("opt wgsl builds", runCmd(compiler, ["build", "--target=wgsl", optSrc, wgslOut]) == 0, procText())
+    ok("opt metal builds", runCmd(compiler, ["build", "--target=metal", optSrc, metalOut]) == 0, procText())
+    ok("opt spirv builds", runCmd(compiler, ["build", "--target=spirv", optSrc, spvOut]) == 0, procText())
+    let ptx = readText(ptxOut)
+    let pFoldU = sliceSection(ptx, ".visible .entry fold_u32(", "\n}")
+    let pFoldF = sliceSection(ptx, ".visible .entry fold_f32_sel(", "\n}")
+    let pGuard = sliceSection(ptx, ".visible .entry fold_u32_guards(", "\n}")
+    let pFma = sliceSection(ptx, ".visible .entry fma_and_ieee(", "\n}")
+    let pDce = sliceSection(ptx, ".visible .entry dce_and_cse(", "\n}")
+    let pDeadLoad = sliceSection(ptx, ".visible .entry dead_load_guard(", "\n}")
+    let pScope = sliceSection(ptx, ".visible .entry scoped_cse(", "\n}")
+    let pMul0 = sliceSection(ptx, ".visible .entry ieee_mul0(", "\n}")
+    let pAdd0 = sliceSection(ptx, ".visible .entry ieee_add0(", "\n}")
+    let pDiv0 = sliceSection(ptx, ".visible .entry ieee_div0_neg0(", "\n}")
+    let pScDead = sliceSection(ptx, ".visible .entry short_circuit_dead(", "\n}")
+    ok("opt fold_u32 ptx folded 31 and dropped xor/shl/shr", pFoldU.contains(", 31;") && !pFoldU.contains("xor.b32") && !pFoldU.contains("shl.b32") && !pFoldU.contains("shr.u32"), pFoldU)
+    ok("opt fold_f32_sel ptx folded 15.0 and dropped dead branch", pFoldF.contains("0f41700000") && !pFoldF.contains("bra KSEL_ELSE_") && pFoldF.contains("mul.rn.f32") && !pFoldF.contains("min.f32") && !pFoldF.contains("max.f32"), pFoldF)
+    ok("opt fold_u32_guards keeps div/rem/shl safe", pGuard.contains("div.u32") && pGuard.contains("rem.u32") && pGuard.contains("shl.b32"), pGuard)
+    ok("opt fma ptx keeps a*b+c separate and emits explicit math.fma", pFma.contains("fma.rn.f32") && pFma.contains("mul.rn.f32") && countSubstr(pFma, "add.rn.f32") == 2, pFma)
+    ok("opt dce_and_cse ptx drops dead exp/div and CSEs sin", !pDce.contains("ex2.approx.f32") && !pDce.contains("div.u32") && countSubstr(pDce, "sin.approx.f32") == 1, pDce)
+    ok("opt dead_load_guard ptx preserves load", pDeadLoad.contains("ld.global.f32"), pDeadLoad)
+    ok("opt short_circuit_dead ptx eliminates unreachable loads", !pScDead.contains("ld.global.f32"), pScDead)
+    ok("opt scoped_cse ptx does not CSE shared vx across guards", countSubstr(pScope, "cos.approx.f32") == 2, pScope)
+    ok("opt ieee_mul0 ptx does not fold x*0.0", pMul0.contains("mul.rn.f32") && pMul0.contains("0f00000000"), pMul0)
+    ok("opt ieee_add0 ptx does not fold x+0.0", pAdd0.contains("add.rn.f32") && pAdd0.contains("0f00000000"), pAdd0)
+    ok("opt ieee_div0_neg0 ptx preserves div0 and -0.0", pDiv0.contains("div.rn.f32") && pDiv0.contains("0f80000000"), pDiv0)
+    let wgsl = readText(wgslOut)
+    let wFoldU = sliceSection(wgsl, "fn fold_u32(", "\n}")
+    let wFoldF = sliceSection(wgsl, "fn fold_f32_sel(", "\n}")
+    let wFma = sliceSection(wgsl, "fn fma_and_ieee(", "\n}")
+    let wDce = sliceSection(wgsl, "fn dce_and_cse(", "\n}")
+    let wDeadLoad = sliceSection(wgsl, "fn dead_load_guard(", "\n}")
+    let wScDead = sliceSection(wgsl, "fn short_circuit_dead(", "\n}")
+    let wMul0 = sliceSection(wgsl, "fn ieee_mul0(", "\n}")
+    let wAdd0 = sliceSection(wgsl, "fn ieee_add0(", "\n}")
+    ok("opt fold_u32 wgsl folded 31 and dropped dead bitwise", wFoldU.contains("31u;") && !wFoldU.contains(" ^ ") && !wFoldU.contains(" << ") && !wFoldU.contains(" >> "), wFoldU)
+    ok("opt fold_f32_sel wgsl folded 15.0 and dropped dead branch", wFoldF.contains("0x41700000u") && !wFoldF.contains("kuda_k1_b1["), wFoldF)
+    ok("opt fma wgsl keeps a*b+c separate and emits explicit math.fma", wFma.contains("fma(") && wFma.contains(" * v"), wFma)
+    ok("opt dce_and_cse wgsl drops dead exp and CSEs sin", !wDce.contains("exp(") && countSubstr(wDce, "sin(") == 1, wDce)
+    ok("opt dead_load_guard wgsl preserves bounds check", wDeadLoad.contains("arrayLength(&kuda_k5_b0)"), wDeadLoad)
+    ok("opt short_circuit_dead wgsl eliminates unreachable loads", !wScDead.contains("kuda_k10_b0["), wScDead)
+    ok("opt ieee wgsl preserves x*0.0 and x+0.0", wMul0.contains(" * v") && wAdd0.contains(" + v"), "wgsl folded float 0.0")
+    let metal = readText(metalOut)
+    let mFoldF = sliceSection(metal, "kernel void fold_f32_sel(", "\n}")
+    let mDce = sliceSection(metal, "kernel void dce_and_cse(", "\n}")
+    let mDeadLoad = sliceSection(metal, "kernel void dead_load_guard(", "\n}")
+    let mScDead = sliceSection(metal, "kernel void short_circuit_dead(", "\n}")
+    ok("opt fold_f32_sel metal folded 15.0 and dropped dead branch", mFoldF.contains("0x41700000u") && !mFoldF.contains("b1[gid]"), mFoldF)
+    ok("opt dce_and_cse metal drops dead exp and CSEs sin", !mDce.contains("exp(") && countSubstr(mDce, "sin(") == 1, mDce)
+    ok("opt dead_load_guard metal preserves bounds check", mDeadLoad.contains("if (gid >= n0)"), mDeadLoad)
+    ok("opt short_circuit_dead metal eliminates unreachable loads", !mScDead.contains("b0[gid]"), mScDead)
+    let spvLen = readBin(spvOut)
+    ok("opt spirv valid structure", validateSpirvEx(spvLen, 11, false, false), "invalid opt spirv")
+    // Verify NoContraction decoration (42) is emitted on strict float arithmetic.
+    var hasNoContraction = false
+    let sw = spvLen / 4
+    var sp: usize = 5
+    while sp < sw {
+        let inst = u32le(sp * 4)
+        let wc = (inst >> 16) as usize
+        if wc == 0 || sp + wc > sw {
+            break
+        }
+        if (inst & 0xffffu32) == 71u32 && wc >= 3 && u32le((sp + 2) * 4) == 42u32 {
+            hasNoContraction = true
+        }
+        sp += wc
+    }
+    ok("opt spirv emits NoContraction decoration", hasNoContraction && sp == sw, "missing NoContraction")
+    // Dead exp (GLSL id 27) must not appear in opt.spv.
+    ok("opt spirv DCE drops dead exp", !spirvHasGlsl(spvLen, 27u32), "dead exp remained in spirv")
+    runSpirvVal("opt spirv-val", spvOut)
+    let badSirStruct = writeSrc("bad_sir_struct.kd", """
+        pkg bad
+        @kernel
+        func SirStruct7(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved SirStruct7", runCmd(compiler, ["build", "--target=wgsl", badSirStruct, pathJoin(tmpDir, "bs.wgsl")]) == 1, "SirStruct7 accepted")
+    let badConstAssert = writeSrc("bad_const_assert.kd", """
+        pkg bad
+        @kernel
+        func const_assert(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved const_assert", runCmd(compiler, ["build", "--target=wgsl", badConstAssert, pathJoin(tmpDir, "bc.wgsl")]) == 1, "const_assert accepted")
+    let badOperator = writeSrc("bad_operator.kd", """
+        pkg bad
+        @kernel
+        func operator(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved operator", runCmd(compiler, ["build", "--target=metal", badOperator, pathJoin(tmpDir, "bo.metal")]) == 1, "operator accepted")
+    let badContinuing = writeSrc("bad_continuing.kd", """
+        pkg bad
+        @kernel
+        func continuing(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved continuing", runCmd(compiler, ["build", "--target=wgsl", badContinuing, pathJoin(tmpDir, "bcon.wgsl")]) == 1, "continuing accepted")
+    let badSigned = writeSrc("bad_signed.kd", """
+        pkg bad
+        @kernel
+        func signed(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved signed", runCmd(compiler, ["build", "--target=metal", badSigned, pathJoin(tmpDir, "bsig.metal")]) == 1, "signed accepted")
+    let badDo = writeSrc("bad_do.kd", """
+        pkg bad
+        @kernel
+        func do(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved do", runCmd(compiler, ["build", "--target=wgsl", badDo, pathJoin(tmpDir, "bdo.wgsl")]) == 1, "do accepted")
+    let badGoto = writeSrc("bad_goto.kd", """
+        pkg bad
+        @kernel
+        func goto(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved goto", runCmd(compiler, ["build", "--target=metal", badGoto, pathJoin(tmpDir, "bgoto.metal")]) == 1, "goto accepted")
+    let badThis = writeSrc("bad_this.kd", """
+        pkg bad
+        @kernel
+        func this(x: []f32, out: []mut f32) {
+            par for i in 0..out.len { out[i] = x[i] }
+        }
+        """)
+    ok("reject reserved this", runCmd(compiler, ["build", "--target=metal", badThis, pathJoin(tmpDir, "bthis.metal")]) == 1, "this accepted")
+    // Multi-kernel SPIR-V body capacity regression with signed-zero/NaN min/max (10 kernels x 6 min ops).
+    let mmCapSrc = writeSrc("mm_cap.kd", """
+        pkg mmcap
+        @kernel
+        func m0(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m1(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m2(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m3(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m4(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m5(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m6(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m7(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m8(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        @kernel
+        func m9(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { let a = x[i]; let b = y[i]; out[i] = math.min(a, b) + math.min(b, a) + math.min(a, 1.0f32) + math.min(b, 2.0f32) + math.min(a, -0.0f32) + math.min(b, 0.0f32) } }
+        """)
+    let mmCapSpv = pathJoin(tmpDir, "mm_cap.spv")
+    ok("mm_cap 10x6 spirv builds", runCmd(compiler, ["build", "--target=spirv", mmCapSrc, mmCapSpv]) == 0, procText())
+    runSpirvVal("mm_cap spirv-val", mmCapSpv)
+}
+
+func testSirBridge() uses /proc:exec, /fs:rw, /io/stdout:wo {
+    let driver = writeSrc("sir_bridge_test.kd", """
+        pkg main
+        import (
+            kudac
+            selena_compiler
+        )
+        var gSpv: [32768]u8
+        var gWgsl: [32768]u8
+        func checkWgsl(tmp: str, label: str, m: &selena_compiler.SirModule) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+            let res = selena_compiler.EmitWgsl(m, gWgsl[..])
+            let n = match res {
+                Result.Ok(v) => v,
+                _ => {
+                    println("FAIL {} wgsl emit", label)
+                    return false
+                },
+            }
+            if n == 0 {
+                println("FAIL {} empty wgsl", label)
+                return false
+            }
+            var pbuf: [256]u8
+            var plen: usize = 0
+            for i in 0..tmp.len {
+                pbuf[plen] = tmp[i]
+                plen += 1
+            }
+            let suf = "/sir_bridge.wgsl"
+            for i in 0..suf.len {
+                pbuf[plen] = suf[i]
+                plen += 1
+            }
+            let path = pbuf[0..plen].as_str()
+            let w = fs.write_file(path, gWgsl[0..n])
+            if w.err != 0 || w.val != n {
+                println("FAIL {} wgsl write err={} wrote={}/{}", label, w.err, w.val, n)
+                return false
+            }
+            return true
+        }
+        func checkSpv(tmp: str, label: str, m: &selena_compiler.SirModule) -> bool uses /fs:rw, /proc:exec, /io/stdout:wo {
+            let res = selena_compiler.EmitSpirvBytes(m, gSpv[..])
+            let n = match res {
+                Result.Ok(v) => v,
+                _ => {
+                    println("FAIL {} emit", label)
+                    return false
+                },
+            }
+            if n < 20 {
+                println("FAIL {} short spirv", label)
+                return false
+            }
+            var pbuf: [256]u8
+            var plen: usize = 0
+            for i in 0..tmp.len {
+                pbuf[plen] = tmp[i]
+                plen += 1
+            }
+            let suf = "/sir_bridge.spv"
+            for i in 0..suf.len {
+                pbuf[plen] = suf[i]
+                plen += 1
+            }
+            let path = pbuf[0..plen].as_str()
+            let w = fs.write_file(path, gSpv[0..n])
+            if w.err != 0 || w.val != n {
+                println("FAIL {} write err={} wrote={}/{}", label, w.err, w.val, n)
+                return false
+            }
+            if runTest("/usr/bin/test", ["-x", "/usr/bin/spirv-val"]) == 0 {
+                if runTest("/usr/bin/spirv-val", ["--target-env", "vulkan1.3", path]) != 0 {
+                    println("FAIL {} spirv-val", label)
+                    return false
+                }
+            }
+            return true
+        }
+        func runTest(bin: str, args: []str) -> i32 uses /proc:exec {
+            var out: [4096]u8
+            var n: usize = 0
+            let r = proc.run(bin, args, b"", out[..], &mut n, 30000)
+            if r.err != 0 {
+                return -1
+            }
+            return r.val
+        }
+        func dummyProj(s: str) -> str uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+            return s
+        }
+        func main() -> i32 uses /fs:rw, /proc:exec, /io/stdout:wo, /io/stderr:wo {
+            let tmp = os.argv(1)
+            kudac.LoadEmbeddedGrammar(dummyProj)
+            let blob = kudac.cli_builtin_grammar()
+            let okSrc = \"\"\"
+                pkg bridgek
+                @kernel
+                func saxpy_sir(x: []f32, y: []f32, a: f32, mode: u32, out: []mut f32) {
+                    par for i in 0..out.len {
+                        let v = (a * x[i] + y[i]) + math.sin(x[i])
+                        let c = if mode != 0u32 && x[i] > 0.0f32 { v } else { y[i] }
+                        let h = (i / 2u32) ^ (mode << 1u32)
+                        out[i] = c + (if h != 0u32 { 0.5f32 } else { 0.0f32 })
+                    }
+                }
+                @kernel
+                func strided_sir(rgba: []f32, out: []mut f32) {
+                    par for i in 0..out.len {
+                        out[i * 4 + 0] = math.clamp(rgba[i * 4 + 0], 0.0f32, 1.0f32)
+                    }
+                }
+                \"\"\"
+            guard kudac.KernelParseModule(blob, okSrc.bytes(), false) else {
+                println("FAIL KernelParseModule okSrc")
+                return 1
+            }
+            guard kudac.KernelCount() == 2u32 && kudac.KernelName(0) == "saxpy_sir" && kudac.KernelName(1) == "strided_sir" else {
+                println("FAIL KernelCount/KernelName")
+                return 1
+            }
+            guard kudac.KernelParamCount(0) == 5u32 && kudac.KernelParamKind(0, 0) == kudac.KParamF32RO && kudac.KernelParamKind(0, 4) == kudac.KParamF32Mut else {
+                println("FAIL KernelParamCount/Kind")
+                return 1
+            }
+            guard kudac.KernelNodeCount(0) > 0u32 && kudac.KernelStoreCount(0) == 1u32 && kudac.KernelStoreParam(0, 0) == 4u32 && kudac.KernelStoreVal(0, 0) < kudac.KernelNodeCount(0) else {
+                println("FAIL KernelNode/Store accessors")
+                return 1
+            }
+            var mod0: selena_compiler.SirModule
+            let d0 = selena_compiler.LowerKernelToSir(0, &mut mod0)
+            guard d0.ok else {
+                println("FAIL LowerKernelToSir(0): {}", d0.msg)
+                return 1
+            }
+            guard selena_compiler.SirVerify(&mod0).ok && checkSpv(tmp, "saxpy_sir", &mod0) else {
+                println("FAIL verify/spv saxpy_sir")
+                return 1
+            }
+            var mod1: selena_compiler.SirModule
+            let d1 = selena_compiler.LowerKernelToSir(1, &mut mod1)
+            guard d1.ok else {
+                println("FAIL LowerKernelToSir(1): {}", d1.msg)
+                return 1
+            }
+            guard selena_compiler.SirVerify(&mod1).ok && checkSpv(tmp, "strided_sir", &mod1) else {
+                println("FAIL verify/spv strided_sir")
+                return 1
+            }
+            // Fail closed on unsupported SIR ops: tanh, ceil, rsqrt, BF16.
+            var modFail: selena_compiler.SirModule
+            let tanhSrc = "pkg bk\\n@kernel\\nfunc k(x: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.tanh(x[i]) } }\\n"
+            guard kudac.KernelParseModule(blob, tanhSrc.bytes(), false) else {
+                println("FAIL parse tanh")
+                return 1
+            }
+            let dt = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !dt.ok && dt.msg.contains("tanh") else {
+                println("FAIL tanh should fail closed")
+                return 1
+            }
+            let ceilSrc = "pkg bk\\n@kernel\\nfunc k(x: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.ceil(x[i]) } }\\n"
+            guard kudac.KernelParseModule(blob, ceilSrc.bytes(), false) else {
+                println("FAIL parse ceil")
+                return 1
+            }
+            let dc = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !dc.ok && dc.msg.contains("ceil") else {
+                println("FAIL ceil should fail closed")
+                return 1
+            }
+            let rsqrtSrc = "pkg bk\\n@kernel\\nfunc k(x: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.rsqrt(x[i]) } }\\n"
+            guard kudac.KernelParseModule(blob, rsqrtSrc.bytes(), false) else {
+                println("FAIL parse rsqrt")
+                return 1
+            }
+            let dr = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !dr.ok && dr.msg.contains("rsqrt") else {
+                println("FAIL rsqrt should fail closed")
+                return 1
+            }
+            let bfSrc = "pkg bk\\n@kernel\\nfunc k(x: []u16, out: []mut u16) { par for i in 0..out.len { out[i] = math.bf16_bits(math.bf16_from_bits(x[i])) } }\\n"
+            guard kudac.KernelParseModule(blob, bfSrc.bytes(), true) else {
+                println("FAIL parse bf16")
+                return 1
+            }
+            let db = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !db.ok && db.msg.contains("BF16") else {
+                println("FAIL bf16 should fail closed")
+                return 1
+            }
+            // Kernel named `b0` must not collide with generated SIR globals (`kuda_k_b0`).
+            let b0Src = "pkg bk\\n@kernel\\nfunc b0(x: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = if x[i] != x[i] { 1.0f32 } else { 0.0f32 } } }\\n"
+            guard kudac.KernelParseModule(blob, b0Src.bytes(), false) else {
+                println("FAIL parse b0")
+                return 1
+            }
+            // Previous SirModule function name must remain owned after another parse.
+            guard mod0.funcs[0].name == "saxpy_sir" else {
+                println("FAIL mod0 name aliased: {}", mod0.funcs[0].name)
+                return 1
+            }
+            var modB0: selena_compiler.SirModule
+            let db0 = selena_compiler.LowerKernelToSir(0, &mut modB0)
+            guard db0.ok && selena_compiler.SirVerify(&modB0).ok && checkSpv(tmp, "b0_nan_ne", &modB0) && checkWgsl(tmp, "b0_nan_ne", &modB0) else {
+                println("FAIL LowerKernelToSir b0/nan_ne")
+                return 1
+            }
+            for gi in 0..modB0.globalCount as usize {
+                guard modB0.globals[gi].name != "b0" else {
+                    println("FAIL global name collided with b0")
+                    return 1
+                }
+            }
+            // Confirm f32 != lowered to Eq + Not (ordered equal negated) for NaN correctness.
+            var hasEq = false
+            var hasNot = false
+            for ii in 0..modB0.instCount as usize {
+                if modB0.insts[ii].op == selena_compiler.SirOp.Eq {
+                    hasEq = true
+                }
+                if modB0.insts[ii].op == selena_compiler.SirOp.Not {
+                    hasNot = true
+                }
+            }
+            guard hasEq && hasNot else {
+                println("FAIL f32 KENe did not lower to Eq+Not")
+                return 1
+            }
+            // Min/max NaN + signed-zero handling and unfolded 1.0/0.0 runtime materialization.
+            let mmDivSrc = "pkg bk\\n@kernel\\nfunc mm_div(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.min(x[i], y[i]) + math.max(x[i], y[i]) + (1.0f32 / 0.0f32) } }\\n"
+            guard kudac.KernelParseModule(blob, mmDivSrc.bytes(), false) else {
+                println("FAIL parse mm_div")
+                return 1
+            }
+            var modMm: selena_compiler.SirModule
+            let dmm = selena_compiler.LowerKernelToSir(0, &mut modMm)
+            guard dmm.ok && selena_compiler.SirVerify(&modMm).ok && checkSpv(tmp, "mm_div", &modMm) && checkWgsl(tmp, "mm_div", &modMm) else {
+                println("FAIL LowerKernelToSir mm_div")
+                return 1
+            }
+            var mmHasUniform = false
+            for gi in 0..modMm.globalCount as usize {
+                if modMm.globals[gi].storageKind == selena_compiler.SirStorageKind.Uniform {
+                    mmHasUniform = true
+                }
+            }
+            guard mmHasUniform else {
+                println("FAIL LowerKernelToSir omitted params.elements uniform for scalar-free kernel")
+                return 1
+            }
+            var modMmNoUni: selena_compiler.SirModule
+            let dmmNu = selena_compiler.LowerKernelToSirWithAbi(0, &mut modMmNoUni, false)
+            guard dmmNu.ok && selena_compiler.SirVerify(&modMmNoUni).ok && checkSpv(tmp, "mm_div_nouni", &modMmNoUni) else {
+                println("FAIL LowerKernelToSirWithAbi(false)")
+                return 1
+            }
+            for gi in 0..modMmNoUni.globalCount as usize {
+                guard modMmNoUni.globals[gi].storageKind != selena_compiler.SirStorageKind.Uniform else {
+                    println("FAIL scalar-free SIR mode unexpectedly emitted Uniform")
+                    return 1
+                }
+            }
+            var mmEqs: usize = 0
+            var mmBitcasts: usize = 0
+            var mmStrictAux: usize = 0
+            for ii in 0..modMm.instCount as usize {
+                let ins = modMm.insts[ii]
+                if ins.op == selena_compiler.SirOp.Eq {
+                    mmEqs += 1
+                }
+                if ins.op == selena_compiler.SirOp.Bitcast {
+                    mmBitcasts += 1
+                }
+                if (ins.op == selena_compiler.SirOp.Add || ins.op == selena_compiler.SirOp.Div) && ins.aux == 1u32 {
+                    mmStrictAux += 1
+                }
+            }
+            guard mmEqs >= 8 && mmBitcasts >= 8 && mmStrictAux >= 3 else {
+                println("FAIL mm_div missing NaN/signed-zero checks, Bitcast, or strict aux")
+                return 1
+            }
+            // Enforce portable 8 storage-buffer limit in SIR bridge.
+            let nineSrc = "pkg bk\\n@kernel\\nfunc s9(a: []f32, b: []f32, c: []f32, d: []f32, e: []f32, f: []f32, g: []f32, h: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i] + h[i] } }\\n"
+            guard kudac.KernelParseModule(blob, nineSrc.bytes(), false) else {
+                println("FAIL parse s9")
+                return 1
+            }
+            let d9 = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !d9.ok && d9.msg.contains("8 storage-buffer") else {
+                println("FAIL 9-buffer kernel should fail closed in SIR bridge")
+                return 1
+            }
+            // Repeated lowering deduplicates function name storage cleanly.
+            guard kudac.KernelParseModule(blob, mmDivSrc.bytes(), false) else {
+                println("FAIL re-parse mm_div")
+                return 1
+            }
+            for _r in 0..1000 {
+                let drp = selena_compiler.LowerKernelToSir(0, &mut modFail)
+                guard drp.ok && modFail.funcs[0].name == "mm_div" else {
+                    println("FAIL repeated lowering exhausted or mutated name")
+                    return 1
+                }
+            }
+            selena_compiler.SirResetKernelNames()
+            // Out-of-range kernel index fails closed.
+            let doob = selena_compiler.LowerKernelToSir(99, &mut modFail)
+            guard !doob.ok else {
+                println("FAIL oob kernel index should fail closed")
+                return 1
+            }
+            // Failed parse clears published kernels so stale entries cannot leak.
+            let badSrc = "pkg bk\\n@kernel\\nfunc bad(x: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.tan(x[i]) } }\\n"
+            guard !kudac.KernelParseModule(blob, badSrc.bytes(), false) && kudac.KernelCount() == 0u32 && kudac.KernelName(0) == "" else {
+                println("FAIL failed parse leaked stale kernels")
+                return 1
+            }
+            println("PASS sir_bridge_all")
+            return 0
+        }
+        """)
+    let bridgeBin = pathJoin(tmpDir, "sir_bridge_test")
+    ok("sir bridge build", runCmd(compiler, ["build", "--bundle", "kudac/standalone/native.libs", "-o", bridgeBin, driver]) == 0, procText())
+    ok("sir bridge run + SirVerify + spirv-val + fail-closed", runCmd(bridgeBin, [tmpDir]) == 0 && procText().contains("PASS sir_bridge_all"), procText())
+}
+
 func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     if os.argc() < 2 {
         eprintln("usage: test_kudac_kernel <path-to-kuda>")
@@ -1515,6 +2181,8 @@ func main() -> i32 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
     testStridedIndexing()
     testU32Ops()
     testEndToEnd3dCompute()
+    testKernelOptAndSafety()
+    testSirBridge()
     println("test_kudac_kernel: {} passed, {} failed", passed, failed)
     if failed != 0 {
         return 1
