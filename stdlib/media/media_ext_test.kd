@@ -1,0 +1,412 @@
+// std.media — unit tests for subs, mp4, hls, and h264enc.
+pkg std.media
+
+func ext_bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+test "SRT parse, sort, shift, write round-trip" {
+    let srt = b"1\r\n00:00:05,500 --> 00:00:07,250\r\nSecond line\r\n\r\n2\n00:00:01,000 --> 00:00:03,000\nFirst cue\nHello world\n\n"
+    var cues: [16]SubCue
+    let sc = ParseSrt(srt, cues[..])
+    assert(sc.err == 0)
+    assert(sc.val.format == SubFormat.Srt)
+    assert(sc.val.count == 2)
+    assert(cues[0].start_ms == 5500 && cues[0].end_ms == 7250)
+    assert(ext_bytes_eq(SpanSlice(srt, cues[0].text), b"Second line"))
+    assert(cues[1].start_ms == 1000 && cues[1].end_ms == 3000)
+    SortCues(cues[0..2])
+    assert(cues[0].start_ms == 1000)
+    assert(cues[1].start_ms == 5500)
+    let kept = ShiftCues(cues[0..2], -1500)
+    assert(kept.err == 0 && kept.val == 2)
+    assert(cues[0].start_ms == 0 && cues[0].end_ms == 1500)
+    assert(cues[1].start_ms == 4000 && cues[1].end_ms == 5750)
+    var out: [512]u8
+    let wn = WriteSrt(srt, cues[0..2], out[..])
+    assert(wn.err == 0 && wn.val > 0)
+    var cues2: [16]SubCue
+    let sc2 = ParseSrt(out[0..wn.val], cues2[..])
+    assert(sc2.err == 0 && sc2.val.count == 2)
+    assert(cues2[0].start_ms == 0 && cues2[0].end_ms == 1500)
+    assert(cues2[1].start_ms == 4000 && cues2[1].end_ms == 5750)
+}
+
+test "WebVTT parse, write, and reject non-WEBVTT" {
+    let bad = b"NOTVTT\n\n00:00.000 --> 00:01.000\nHi\n"
+    var cues: [8]SubCue
+    let rbad = ParseVtt(bad, cues[..])
+    assert(rbad.err != 0)
+    let vtt = b"\xEF\xBB\xBFWEBVTT - Sample\n\nNOTE ignore me\n\ncue-1\n00:01.250 --> 00:03.500 align:start\nHello WebVTT\n\n00:00:04.000 --> 00:00:06.000\nLine two\n"
+    let sc = ParseVtt(vtt, cues[..])
+    assert(sc.err == 0 && sc.val.count == 2)
+    assert(cues[0].start_ms == 1250 && cues[0].end_ms == 3500)
+    assert(ext_bytes_eq(SpanSlice(vtt, cues[0].id), b"cue-1"))
+    assert(ext_bytes_eq(SpanSlice(vtt, cues[0].settings), b"align:start"))
+    assert(ext_bytes_eq(SpanSlice(vtt, cues[0].text), b"Hello WebVTT"))
+    assert(cues[1].start_ms == 4000 && cues[1].end_ms == 6000)
+    var out: [512]u8
+    let wn = WriteVtt(vtt, cues[0..sc.val.count], out[..])
+    assert(wn.err == 0 && wn.val > 0)
+    assert(IsWebVtt(out[0..wn.val]))
+}
+
+test "ASS/SSA parse, write, and ConvertSubs" {
+    let ass = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.50,0:00:04.25,Default,,0,0,0,,Hello, world!\nComment: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Silent note\n"
+    var cues: [8]SubCue
+    let sc = ParseAss(ass, cues[..])
+    assert(sc.err == 0 && sc.val.format == SubFormat.Ass && sc.val.count == 2)
+    assert(cues[0].start_ms == 1500 && cues[0].end_ms == 4250 && !cues[0].silent)
+    assert(ext_bytes_eq(SpanSlice(ass, cues[0].text), b"Hello, world!"))
+    assert(cues[1].silent)
+    var out: [1024]u8
+    let wn = WriteAss(ass, cues[0..2], SubFormat.Ass, out[..])
+    assert(wn.err == 0 && wn.val > 0)
+    var cues2: [8]SubCue
+    let sc2 = ParseAss(out[0..wn.val], cues2[..])
+    assert(sc2.err == 0 && sc2.val.count == 2)
+    assert(cues2[0].start_ms == 1500 && cues2[0].end_ms == 4250)
+    let ssa = b"[V4 Styles]\n[Events]\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Old\n"
+    let sc3 = ParseAss(ssa, cues2[..])
+    assert(sc3.err == 0 && sc3.val.format == SubFormat.Ssa && sc3.val.count == 1)
+    let srt = b"1\n00:00:00,500 --> 00:00:02,000\nConverted cue\n\n"
+    var vtt_out: [256]u8
+    let vn = ConvertSubs(srt, SubFormat.Srt, SubFormat.Vtt, cues[..], vtt_out[..])
+    assert(vn.err == 0 && IsWebVtt(vtt_out[0..vn.val]))
+}
+
+test "MP4 box walker rejects malformed and looping boxes" {
+    // size < 8 (size=4)
+    let bad_small = b"\x00\x00\x00\x04moov"
+    assert(Mp4NextBox(bad_small, 0, bad_small.len).err != 0)
+    // size > parent boundary
+    let bad_big = b"\x00\x00\x01\x00moov"
+    assert(Mp4NextBox(bad_big, 0, bad_big.len).err != 0)
+    // size == 1 truncated extended size
+    let bad_ext = b"\x00\x00\x00\x01moov1234"
+    assert(Mp4NextBox(bad_ext, 0, bad_ext.len).err != 0)
+    // ProbeMp4 on empty / garbage fails closed
+    assert(ProbeMp4(b"").err != 0)
+    assert(ProbeMp4(b"\x00\x00\x00\x08free").err != 0)
+    // Compressed cmov rejected
+    let cmov = b"\x00\x00\x00\x10moov\x00\x00\x00\x08cmov"
+    assert(ProbeMp4(cmov).err != 0)
+}
+
+test "MP4 mux fast-start and fMP4 init/segment round-trip via ProbeMp4" {
+    let cfg_enc = H264EncConfig.{ width: 32, height: 32, fps_num: 15, fps_den: 1, qp: 24, gop_size: 4 }
+    var sps: [128]u8
+    var pps: [64]u8
+    let sps_len = H264WriteSps(cfg_enc, sps[..])
+    let pps_len = H264WritePps(pps[..])
+    assert(sps_len.err == 0 && sps[0] == 0x67 && sps[1] == 66)
+    assert(pps_len.err == 0 && pps[0] == 0x68)
+    var enc = H264EncoderNew(cfg_enc).val
+    var y: [1024]u8
+    var u: [256]u8
+    var v: [256]u8
+    var ry: [1024]u8
+    var ru: [256]u8
+    var rv: [256]u8
+    var py: [1024]u8
+    var pu: [256]u8
+    var pv: [256]u8
+    var nnz: [96]u8
+    var mvs: [8]i16
+    for i in 0..1024 {
+        y[i] = 120
+    }
+    for i in 0..256 {
+        u[i] = 128
+        v[i] = 128
+    }
+    var avcc: [16384]u8
+    var frames: [2]Mp4Frame
+    let r0 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], true, true, avcc[..])
+    assert(r0.err == 0 && r0.val.key && r0.val.bytes > 4)
+    frames[0] = Mp4Frame.{ offset: 0, len: r0.val.bytes, duration: 1, key: true }
+    let r1 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, avcc[r0.val.bytes..avcc.len])
+    assert(r1.err == 0 && !r1.val.key && r1.val.bytes > 4)
+    frames[1] = Mp4Frame.{ offset: r0.val.bytes, len: r1.val.bytes, duration: 1, key: false }
+    var mp4: [32768]u8
+    let mcfg = Mp4H264Config.{ width: 32, height: 32, timescale: 15 }
+    let mn = MuxMp4H264(sps[0..sps_len.val], pps[0..pps_len.val], frames[..], avcc[0..r0.val.bytes + r1.val.bytes], mcfg, mp4[..])
+    assert(mn.err == 0 && mn.val > 0)
+    let info = ProbeMp4(mp4[0..mn.val])
+    assert(info.err == 0)
+    assert(info.val.moov_before_mdat)
+    assert(info.val.timescale == 15 && info.val.duration == 2)
+    assert(info.val.track_count == 1)
+    assert(info.val.tracks[0].handler == HandlerVide)
+    assert(info.val.tracks[0].codec_fourcc == BoxAvc1)
+    assert(info.val.tracks[0].width == 32 && info.val.tracks[0].height == 32)
+    assert(info.val.tracks[0].sample_count == 2)
+    assert(info.val.tracks[0].sync_sample_count == 1)
+    // fMP4 init + segment
+    var init_buf: [2048]u8
+    let in_len = WriteFmp4Init(sps[0..sps_len.val], pps[0..pps_len.val], mcfg, init_buf[..])
+    assert(in_len.err == 0 && in_len.val > 0)
+    let iinfo = ProbeMp4(init_buf[0..in_len.val])
+    assert(iinfo.err == 0 && iinfo.val.fragmented && iinfo.val.track_count == 1)
+    var seg_buf: [32768]u8
+    let sn = WriteFmp4Segment(1, 0, frames[..], avcc[0..r0.val.bytes + r1.val.bytes], seg_buf[..])
+    assert(sn.err == 0 && sn.val > 0)
+    let b0 = Mp4NextBox(seg_buf[0..sn.val], 0, sn.val)
+    assert(b0.err == 0 && b0.val.kind == BoxMoof)
+    let b1 = Mp4NextBox(seg_buf[0..sn.val], b0.val.next_off, sn.val)
+    assert(b1.err == 0 && b1.val.kind == BoxMdat)
+}
+
+test "HLS master and media playlist write/parse and security checks" {
+    var m_entries: [2]HlsMasterEntry
+    m_entries[0] = HlsMasterEntry.{ uri: b"low/index.m3u8", bandwidth: 500000, width: 320, height: 180, codecs: b"avc1.42c015" }
+    m_entries[1] = HlsMasterEntry.{ uri: b"high/index.m3u8", bandwidth: 2000000, width: 1280, height: 720, codecs: b"avc1.42c01f" }
+    var mbuf: [1024]u8
+    let mlen = WriteHlsMaster(m_entries[..], mbuf[..])
+    assert(mlen.err == 0)
+    var segs: [8]HlsSegment
+    var vars: [8]HlsVariant
+    let mpl = ParseHlsPlaylist(mbuf[0..mlen.val], segs[..], vars[..])
+    assert(mpl.err == 0 && mpl.val.kind == HlsKind.Master && mpl.val.variant_count == 2)
+    assert(vars[0].bandwidth == 500000 && vars[0].width == 320 && vars[0].height == 180)
+    assert(ext_bytes_eq(SpanSlice(mbuf[0..mlen.val], vars[1].uri), b"high/index.m3u8"))
+    var s_entries: [2]HlsMediaEntry
+    s_entries[0] = HlsMediaEntry.{ uri: b"seg00000.m4s", duration_us: 2000000 }
+    s_entries[1] = HlsMediaEntry.{ uri: b"seg00001.m4s", duration_us: 1500000, discontinuity: true }
+    let scfg = HlsMediaConfig.{ target_duration: 2, media_sequence: 0, vod: true, end_list: true, independent: true, map_uri: b"init.mp4" }
+    var sbuf: [1024]u8
+    let slen = WriteHlsMedia(scfg, s_entries[..], sbuf[..])
+    assert(slen.err == 0)
+    let spl = ParseHlsPlaylist(sbuf[0..slen.val], segs[..], vars[..])
+    assert(spl.err == 0 && spl.val.kind == HlsKind.Media && spl.val.segment_count == 2)
+    assert(spl.val.has_map && ext_bytes_eq(SpanSlice(sbuf[0..slen.val], spl.val.map_uri), b"init.mp4"))
+    assert(spl.val.vod && spl.val.end_list && spl.val.independent)
+    assert(segs[0].duration_us == 2000000 && segs[1].discontinuity)
+    // Path traversal and remote URI rejected (with TARGETDURATION so URI checks are isolated)
+    let trav = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n../secret.ts\n#EXT-X-ENDLIST\n"
+    assert(ParseHlsPlaylist(trav, segs[..], vars[..]).err != 0)
+    let remote = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nhttp://evil.invalid/a.ts\n#EXT-X-ENDLIST\n"
+    assert(ParseHlsPlaylist(remote, segs[..], vars[..]).err != 0)
+    let enc_key = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:1.0,\na.ts\n"
+    assert(ParseHlsPlaylist(enc_key, segs[..], vars[..]).err != 0)
+    let enc_trav = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n%2e%2e/secret.ts\n#EXT-X-ENDLIST\n"
+    assert(ParseHlsPlaylist(enc_trav, segs[..], vars[..]).err != 0)
+    let enc_slash = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\na%2fb.ts\n#EXT-X-ENDLIST\n"
+    assert(ParseHlsPlaylist(enc_slash, segs[..], vars[..]).err != 0)
+}
+
+test "H264 QP>=30 chroma QP table, non-multiple-of-16 cropping, and buffer bounds" {
+    let cfg = H264EncConfig.{ width: 50, height: 36, fps_num: 15, fps_den: 1, qp: 36, gop_size: 4 }
+    var sps: [128]u8
+    var pps: [64]u8
+    let sps_len = H264WriteSps(cfg, sps[..])
+    let pps_len = H264WritePps(pps[..])
+    assert(sps_len.err == 0 && pps_len.err == 0)
+    // Reject fps_num that would overflow 2 * fps_num in VUI time_scale.
+    let bad_cfg = H264EncConfig.{ width: 32, height: 32, fps_num: 0x80000000u32, fps_den: 1, qp: 24, gop_size: 4 }
+    assert(H264WriteSps(bad_cfg, sps[..]).err != 0)
+    var enc = H264EncoderNew(cfg).val
+    // Input is exact 50x36 (1800 Y, 450 U/V); reference planes are padded 64x48 (3072 Y, 768 U/V).
+    var y: [1800]u8
+    var u: [450]u8
+    var v: [450]u8
+    var ry: [3072]u8
+    var ru: [768]u8
+    var rv: [768]u8
+    var py: [3072]u8
+    var pu: [768]u8
+    var pv: [768]u8
+    var nnz: [288]u8 // 4*3*24
+    var mvs: [24]i16 // 4*3*2
+    for i in 0..1800 {
+        y[i] = ((i * 7) & 255) as u8
+    }
+    for i in 0..450 {
+        u[i] = 100
+        v[i] = 180
+    }
+    var avcc: [16384]u8
+    let r0 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], true, true, avcc[..])
+    assert(r0.err == 0 && r0.val.key && r0.val.bytes > 4)
+    let r1 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, avcc[r0.val.bytes..avcc.len])
+    assert(r1.err == 0 && !r1.val.key && r1.val.bytes > 4)
+    var frames: [2]Mp4Frame
+    frames[0] = Mp4Frame.{ offset: 0, len: r0.val.bytes, duration: 1, key: true }
+    frames[1] = Mp4Frame.{ offset: r0.val.bytes, len: r1.val.bytes, duration: 1, key: false }
+    let mcfg = Mp4H264Config.{ width: 50, height: 36, timescale: 15 }
+    var tiny: [32]u8
+    assert(MuxMp4H264(sps[0..sps_len.val], pps[0..pps_len.val], frames[..], avcc[0..r0.val.bytes + r1.val.bytes], mcfg, tiny[..]).err != 0)
+    // SSA writer emits v4.00 header
+    let ssa = b"[V4 Styles]\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n"
+    var cues: [4]SubCue
+    let sc = ParseAss(ssa, cues[..])
+    assert(sc.err == 0 && sc.val.format == SubFormat.Ssa)
+    var sout: [512]u8
+    let sn = WriteAss(ssa, cues[0..sc.val.count], SubFormat.Ssa, sout[..])
+    assert(sn.err == 0 && sn.val > 0)
+    var cues2: [4]SubCue
+    let sc2 = ParseAss(sout[0..sn.val], cues2[..])
+    assert(sc2.err == 0 && sc2.val.format == SubFormat.Ssa && sc2.val.count == 1)
+}
+
+test "RgbToYuv420 and AnnexBToAvcc conversion" {
+    // 4x2 solid white RGB
+    var rgb: [24]u8
+    for i in 0..24 {
+        rgb[i] = 255
+    }
+    var y: [8]u8
+    var u: [2]u8
+    var v: [2]u8
+    let r = RgbToYuv420(rgb[..], 4, 2, 12, 3, y[..], u[..], v[..])
+    assert(r.err == 0)
+    assert(y[0] == 235 && u[0] == 128 && v[0] == 128)
+    let annexb = b"\x00\x00\x00\x01\x67\x42\xC0\x0A\x00\x00\x00\x00\x00\x01\x68\xCE\x00\x00"
+    var avcc: [64]u8
+    let an = AnnexBToAvcc(annexb, avcc[..])
+    assert(an.err == 0 && an.val == 14)
+    assert(avcc[3] == 4 && avcc[4] == 0x67)
+    assert(avcc[11] == 2 && avcc[12] == 0x68)
+    // No start code fails closed
+    assert(AnnexBToAvcc(b"\x67\x42\xC0\x0A", avcc[..]).err != 0)
+}
+
+test "Astra regressions: overflow, rollback, subs truncation/comments, HLS strictness" {
+    // 1. RgbToYuv420 integer overflow stride rejected
+    var tiny_rgb: [5]u8
+    var ty: [4]u8
+    var tu: [1]u8
+    var tv: [1]u8
+    assert(RgbToYuv420(tiny_rgb[..], 2, 2, 0xFFFFFFFFFFFFFFFFusize, 3, ty[..], tu[..], tv[..]).err != 0)
+    // 2. Failed H264EncodeFrame restores ref_* and frame_num so retry succeeds
+    let cfg = H264EncConfig.{ width: 16, height: 16, fps_num: 15, fps_den: 1, qp: 24, gop_size: 4 }
+    var enc = H264EncoderNew(cfg).val
+    var y: [256]u8
+    var u: [64]u8
+    var v: [64]u8
+    var ry: [256]u8
+    var ru: [64]u8
+    var rv: [64]u8
+    var py: [256]u8
+    var pu: [64]u8
+    var pv: [64]u8
+    var nnz: [24]u8
+    var mvs: [2]i16
+    for i in 0..256 {
+        y[i] = 100
+    }
+    for i in 0..64 {
+        u[i] = 128
+        v[i] = 128
+    }
+    var ok_out: [4096]u8
+    let r0 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], true, true, ok_out[..])
+    assert(r0.err == 0 && enc.frame_num == 1)
+    let saved_px = ry[0]
+    for i in 0..256 {
+        y[i] = 200
+    }
+    var tiny_out: [8]u8
+    let rf = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, tiny_out[..])
+    assert(rf.err != 0)
+    assert(enc.frame_num == 1 && ry[0] == saved_px)
+    let r1 = H264EncodeFrame(&mut enc, y[..], u[..], v[..], ry[..], ru[..], rv[..], py[..], pu[..], pv[..], nnz[..], mvs[..], false, true, ok_out[..])
+    assert(r1.err == 0 && enc.frame_num == 2)
+    // 3. ConvertSubs fails on truncated cue array instead of silently dropping cues
+    let srt2 = b"1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n\n"
+    var one_cue: [1]SubCue
+    var sout: [512]u8
+    assert(ConvertSubs(srt2, SubFormat.Srt, SubFormat.Vtt, one_cue[..], sout[..]).err != 0)
+    // 4. WriteSrt & WriteVtt skip silent ASS Comment cues and renumber consecutively
+    let ass_c = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nComment: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hidden\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Shown\n"
+    var acues: [4]SubCue
+    let asc = ParseAss(ass_c, acues[..])
+    assert(asc.err == 0 && asc.val.count == 2)
+    let wsrt = WriteSrt(ass_c, acues[0..2], sout[..])
+    assert(wsrt.err == 0 && sout[0] == 49 && sout[1] == 10) // starts with "1\n"
+    var rcues: [4]SubCue
+    let rsc = ParseSrt(sout[0..wsrt.val], rcues[..])
+    assert(rsc.err == 0 && rsc.val.count == 1)
+    assert(ext_bytes_eq(SpanSlice(sout[0..wsrt.val], rcues[0].text), b"Shown"))
+    // 5. Writer rejects out-of-range SubCue timestamps without i64 overflow (buffer > 537 B ASS header)
+    var big_sout: [1024]u8
+    var bad_cue: [1]SubCue
+    bad_cue[0] = SubCue.{ start_ms: 0x7FFFFFFFFFFFFFFFi64, end_ms: 0x7FFFFFFFFFFFFFFFi64 }
+    assert(WriteAss(b"", bad_cue[..], SubFormat.Ass, big_sout[..]).err != 0)
+    assert(WriteSrt(b"", bad_cue[..], big_sout[..]).err != 0)
+    // ASS \N hard newline decodes to LF when converting to SRT
+    let ass_ml = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\\NLine2\n"
+    var ml_cues: [4]SubCue
+    let ml_n = ConvertSubs(ass_ml, SubFormat.Ass, SubFormat.Srt, ml_cues[..], big_sout[..])
+    assert(ml_n.err == 0)
+    var ml_out: [4]SubCue
+    let ml_sc = ParseSrt(big_sout[0..ml_n.val], ml_out[..])
+    assert(ml_sc.err == 0 && ml_sc.val.count == 1)
+    assert(ext_bytes_eq(SpanSlice(big_sout[0..ml_n.val], ml_out[0].text), b"Line1\nLine2"))
+    // 6. HLS byte-range version=4, gap preservation, invalid duration/target rejection, mixed playlist rejection
+    var br_entries: [1]HlsMediaEntry
+    br_entries[0] = HlsMediaEntry.{ uri: b"all.ts", duration_us: 2000000, has_byte_range: true, byte_range_len: 100, byte_range_off: 0 }
+    let brcfg = HlsMediaConfig.{ target_duration: 2, end_list: true }
+    var hbuf: [512]u8
+    let hbn = WriteHlsMedia(brcfg, br_entries[..], hbuf[..])
+    assert(hbn.err == 0)
+    var hsegs: [4]HlsSegment
+    var hvars: [4]HlsVariant
+    let hpl = ParseHlsPlaylist(hbuf[0..hbn.val], hsegs[..], hvars[..])
+    assert(hpl.err == 0 && hpl.val.version == 4 && hpl.val.segment_count == 1)
+    let bad_td = HlsMediaConfig.{ target_duration: 1, end_list: true }
+    assert(WriteHlsMedia(bad_td, br_entries[..], hbuf[..]).err != 0)
+    let gap_m3u8 = b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-GAP\n#EXTINF:2.0,\ngap0.m4s\n#EXT-X-ENDLIST\n"
+    let gpl = ParseHlsPlaylist(gap_m3u8, hsegs[..], hvars[..])
+    assert(gpl.err == 0 && gpl.val.segment_count == 1 && hsegs[0].gap)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:abc,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXTINF:1.0,\nb.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\na.m3u8\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"a.mp4\"\n#EXT-X-MAP:URI=\"b.mp4\"\n#EXTINF:1.0,\ns.m4s\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXTINF:1.0,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    // Round-2/3 strictness checks
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\n#EXTINF:2.0,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\n#EXT-X-STREAM-INF:BANDWIDTH=200\na.m3u8\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXT-X-BYTERANGE:50@100\n#EXTINF:1.0,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100\n#EXTINF:1.0,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\na.ts\n#EXT-X-BYTERANGE:100\n#EXTINF:1.0,\na.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-BYTERANGE:100@0\n#EXTINF:1.0,\na.ts\n#EXT-X-BYTERANGE:100\n#EXTINF:1.0,\nb.ts\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"100@0\"\n#EXTINF:1.0,\na.m4s\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"\"\n#EXTINF:1.0,\na.m4s\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-PLAYLIST-TYPE:EVENT\n", hsegs[..], hvars[..]).err != 0)
+    assert(ParseHlsPlaylist(b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-KEY:METHOD=NONE\n", hsegs[..], hvars[..]).err != 0)
+    var zero_cues: [0]SubCue
+    assert(ParseSrt(b"1\n00:00:01,000 --> 00:00:02,000\nHi\n", zero_cues[..]).err != 0)
+    let ass_dbl = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A\\N\\NB\n"
+    var d_cues: [4]SubCue
+    let dn = ConvertSubs(ass_dbl, SubFormat.Ass, SubFormat.Vtt, d_cues[..], big_sout[..])
+    assert(dn.err == 0)
+    var d_out: [4]SubCue
+    let dsc = ParseVtt(big_sout[0..dn.val], d_out[..])
+    assert(dsc.err == 0 && dsc.val.count == 1 && ext_bytes_eq(SpanSlice(big_sout[0..dn.val], d_out[0].text), b"A\n B"))
+    var hash_entry: [1]HlsMediaEntry
+    hash_entry[0] = HlsMediaEntry.{ uri: b"#comment.ts", duration_us: 1000000 }
+    assert(WriteHlsMedia(brcfg, hash_entry[..], hbuf[..]).err != 0)
+    // All-keyframe MP4 (no stss box) reports sync_sample_count == sample_count
+    let kf_cfg = H264EncConfig.{ width: 16, height: 16, fps_num: 15, fps_den: 1, qp: 24, gop_size: 1 }
+    var ksps: [128]u8
+    var kpps: [64]u8
+    let ksps_n = H264WriteSps(kf_cfg, ksps[..])
+    let kpps_n = H264WritePps(kpps[..])
+    var kframes: [2]Mp4Frame
+    kframes[0] = Mp4Frame.{ offset: 0, len: r0.val.bytes, duration: 1, key: true }
+    kframes[1] = Mp4Frame.{ offset: 0, len: r0.val.bytes, duration: 1, key: true }
+    var kmp4: [16384]u8
+    let kmcfg = Mp4H264Config.{ width: 16, height: 16, timescale: 15 }
+    let kn = MuxMp4H264(ksps[0..ksps_n.val], kpps[0..kpps_n.val], kframes[..], ok_out[0..r0.val.bytes], kmcfg, kmp4[..])
+    let ki = ProbeMp4(kmp4[0..kn.val])
+    assert(kn.err == 0 && ki.err == 0 && ki.val.tracks[0].sample_count == 2 && ki.val.tracks[0].sync_sample_count == 2)
+}

@@ -96,7 +96,7 @@ To look something up:
 | `std.scene3d` | Standalone 3D scene packets (KSCN) and KGPU v2 WebGPU command stream encoding |
 | `std.selena` | Compiles shaders, builds solids and meshes, and runs [compute, draw and post passes on Metal](../docs/SELENA_GRAPHS.md#run-a-graph-on-metal). |
 | `std.textlayout` | OpenType/TrueType parsing, i18n/BiDi/Arabic shaping, grapheme/line breaking, paragraph presentation, hit-testing/caret geometry, SDF/MSDF glyph rasterization, shelf atlas, and `.kdfont` font authoring/TTF/WOFF1/WOFF2/Brotli codecs |
-| `std.media` | Zero-alloc audio/video bitstream readers, IMA ADPCM, SAD/YUV pixel helpers, audio ring indexing, and clamped PCM mixing |
+| `std.media` | Zero-alloc audio/video bitstream readers, IMA ADPCM, SAD/YUV pixel helpers, audio ring indexing, clamped PCM mixing, SRT/WebVTT/ASS/SSA subtitles, ISOBMFF/MP4 probe & fast-start/fMP4 muxer, HLS `.m3u8` playlists, and pure-Kuda H.264 Baseline encoder |
 | `std.space` | Positions and directions whose type names their space, so two spaces cannot be mixed |
 | `std.keyframes` | Values that change over time: straight lines between points, easing curves, springs, and conversions between milliseconds, frames and beats |
 | `std.task` | Checks the frames of task journals, and adds up slices as a tree |

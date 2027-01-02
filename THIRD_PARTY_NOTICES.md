@@ -8,6 +8,16 @@ following third-party projects and specifications.
 `stdlib/image/{scale,gif,jpeg,webp}.kd` are pure-Kuda, zero-allocation ports
 adapted from `https://github.com/alecharmon/smear` (`libs/{scale,gif,jpeg,webp}`).
 
+## `std.media` — `alecharmon/smear` (MIT License)
+
+`stdlib/media/{mp4,subs,hls,h264enc}.kd` are pure-Kuda, zero-allocation ports
+adapted from `https://github.com/alecharmon/smear`:
+
+- `libs/mp4`: ISOBMFF/MP4 box parsing, fast-start muxing, and fragmented MP4 init/segment layout
+- `libs/subs`: SRT, WebVTT, and ASS/SSA subtitle parsing, formatting, and timestamp handling
+- `libs/hls`: RFC 8216 HLS `.m3u8` master/media playlist parsing and writing
+- `libs/h264enc`: H.264 CAVLC entropy coding, quantization, and scaling tables
+
 ```text
 MIT License
 

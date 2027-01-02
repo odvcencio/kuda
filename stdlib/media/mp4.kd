@@ -1,0 +1,1130 @@
+// std.media — ISOBMFF/MP4 zero-alloc box parser/prober, fast-start H.264 MP4 muxer,
+// fragmented fMP4 init/media segment writer, and shared MediaErr/MediaSpan types.
+pkg std.media
+
+const (
+    Mp4MaxTracks: usize = 8
+    Mp4MaxBoxes: usize = 4096
+    // 100,000 hours in milliseconds (shared upper bound for subtitle timestamps).
+    SubMaxTimeMs: i64 = 360000000000
+)
+
+@derive(Eq, Debug)
+enum MediaErr : u8 {
+    InvalidInput,
+    Truncated,
+    BufferTooSmall,
+    MalformedBox,
+    Overflow,
+    Unsupported,
+    NotFound,
+}
+
+func MediaErrName(err: MediaErr) -> str {
+    return match err {
+        MediaErr.InvalidInput => "invalid input",
+        MediaErr.Truncated => "truncated input",
+        MediaErr.BufferTooSmall => "buffer too small",
+        MediaErr.MalformedBox => "malformed box",
+        MediaErr.Overflow => "integer overflow",
+        MediaErr.Unsupported => "unsupported feature",
+        MediaErr.NotFound => "not found",
+    }
+}
+
+@derive(Eq, Debug)
+struct MediaSpan {
+    start: usize,
+    end: usize,
+}
+
+func SpanLen(s: MediaSpan) -> usize {
+    if s.end <= s.start {
+        return 0
+    }
+    return s.end - s.start
+}
+
+func SpanSlice(src: []u8, s: MediaSpan) -> []u8 {
+    if s.start >= src.len || s.end <= s.start {
+        return src[0..0]
+    }
+    var end = s.end
+    if end > src.len {
+        end = src.len
+    }
+    return src[s.start..end]
+}
+
+// ── Big-endian helpers (bounds-checked, fail-closed) ─────────────────────────
+func FourCC(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    return ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32)
+}
+
+func Mp4Tag(name: str) -> u32 {
+    guard name.len == 4 else {
+        return 0
+    }
+    return FourCC(name[0], name[1], name[2], name[3])
+}
+
+func mp4_read_u16_be(data: []u8, pos: usize) -> u16 ! MediaErr {
+    guard pos <= data.len && data.len - pos >= 2 else {
+        fail MediaErr.Truncated
+    }
+    return ((data[pos] as u16) << 8) | (data[pos + 1] as u16)
+}
+
+func mp4_read_u32_be(data: []u8, pos: usize) -> u32 ! MediaErr {
+    guard pos <= data.len && data.len - pos >= 4 else {
+        fail MediaErr.Truncated
+    }
+    return ((data[pos] as u32) << 24) | ((data[pos + 1] as u32) << 16) | ((data[pos + 2] as u32) << 8) | (data[pos + 3] as u32)
+}
+
+func mp4_read_u64_be(data: []u8, pos: usize) -> u64 ! MediaErr {
+    guard pos <= data.len && data.len - pos >= 8 else {
+        fail MediaErr.Truncated
+    }
+    let hi: u64 = mp4_read_u32_be(data, pos)? as u64
+    let lo: u64 = mp4_read_u32_be(data, pos + 4)? as u64
+    return (hi << 32) | lo
+}
+
+func mp4_put_u8(mut out: []mut u8, pos: usize, v: u8) -> usize ! MediaErr {
+    guard pos < out.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    out[pos] = v
+    return pos + 1
+}
+
+func mp4_put_u16_be(mut out: []mut u8, pos: usize, v: u16) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= 2 else {
+        fail MediaErr.BufferTooSmall
+    }
+    out[pos] = (v >> 8) as u8
+    out[pos + 1] = v as u8
+    return pos + 2
+}
+
+func mp4_put_u32_be(mut out: []mut u8, pos: usize, v: u32) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= 4 else {
+        fail MediaErr.BufferTooSmall
+    }
+    out[pos] = (v >> 24) as u8
+    out[pos + 1] = (v >> 16) as u8
+    out[pos + 2] = (v >> 8) as u8
+    out[pos + 3] = v as u8
+    return pos + 4
+}
+
+func mp4_put_u64_be(mut out: []mut u8, pos: usize, v: u64) -> usize ! MediaErr {
+    var p = mp4_put_u32_be(out, pos, (v >> 32) as u32)?
+    p = mp4_put_u32_be(out, p, v as u32)?
+    return p
+}
+
+func mp4_put_zeros(mut out: []mut u8, pos: usize, count: usize) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= count else {
+        fail MediaErr.BufferTooSmall
+    }
+    for i in 0..count {
+        out[pos + i] = 0
+    }
+    return pos + count
+}
+
+func mp4_put_bytes(mut out: []mut u8, pos: usize, src: []u8) -> usize ! MediaErr {
+    guard pos <= out.len && out.len - pos >= src.len else {
+        fail MediaErr.BufferTooSmall
+    }
+    for i in 0..src.len {
+        out[pos + i] = src[i]
+    }
+    return pos + src.len
+}
+
+func mp4_put_fourcc(mut out: []mut u8, pos: usize, tag: u32) -> usize ! MediaErr {
+    return mp4_put_u32_be(out, pos, tag)
+}
+
+func mp4_patch_u32_be(mut out: []mut u8, pos: usize, v: u32) -> void ! MediaErr {
+    let _ = mp4_put_u32_be(out, pos, v)?
+}
+
+func mp4_open_box(mut out: []mut u8, pos: usize, tag: u32) -> usize ! MediaErr {
+    let p = mp4_put_u32_be(out, pos, 0)?
+    return mp4_put_u32_be(out, p, tag)?
+}
+
+func mp4_close_box(mut out: []mut u8, start: usize, end: usize) -> void ! MediaErr {
+    guard start <= end && end - start >= 8 && end - start <= 0xFFFFFFFFusize else {
+        fail MediaErr.Overflow
+    }
+    let sz: u32 = (end - start) as u32
+    mp4_patch_u32_be(out, start, sz)?
+}
+
+// ── Box types ────────────────────────────────────────────────────────────────
+const (
+    BoxFtyp: u32 = 0x66747970
+    BoxMoov: u32 = 0x6D6F6F76
+    BoxMvhd: u32 = 0x6D766864
+    BoxTrak: u32 = 0x7472616B
+    BoxTkhd: u32 = 0x746B6864
+    BoxMdia: u32 = 0x6D646961
+    BoxMdhd: u32 = 0x6D646864
+    BoxHdlr: u32 = 0x68646C72
+    BoxMinf: u32 = 0x6D696E66
+    BoxVmhd: u32 = 0x766D6864
+    BoxDinf: u32 = 0x64696E66
+    BoxDref: u32 = 0x64726566
+    BoxUrl: u32 = 0x75726C20
+    BoxStbl: u32 = 0x7374626C
+    BoxStsd: u32 = 0x73747364
+    BoxStts: u32 = 0x73747473
+    BoxStsc: u32 = 0x73747363
+    BoxStsz: u32 = 0x7374737A
+    BoxStco: u32 = 0x7374636F
+    BoxCo64: u32 = 0x636F3634
+    BoxStss: u32 = 0x73747373
+    BoxMvex: u32 = 0x6D766578
+    BoxTrex: u32 = 0x74726578
+    BoxMoof: u32 = 0x6D6F6F66
+    BoxMfhd: u32 = 0x6D666864
+    BoxTraf: u32 = 0x74726166
+    BoxTfhd: u32 = 0x74666864
+    BoxTfdt: u32 = 0x74666474
+    BoxTrun: u32 = 0x7472756E
+    BoxMdat: u32 = 0x6D646174
+    BoxCmov: u32 = 0x636D6F76
+    BoxAvc1: u32 = 0x61766331
+    BoxAvcC: u32 = 0x61766343
+    BoxMp4a: u32 = 0x6D703461
+    HandlerVide: u32 = 0x76696465
+    HandlerSoun: u32 = 0x736F756E
+    HandlerSbtl: u32 = 0x7362746C
+    BrandIsom: u32 = 0x69736F6D
+    BrandIso2: u32 = 0x69736F32
+    BrandIso6: u32 = 0x69736F36
+    BrandMp41: u32 = 0x6D703431
+)
+
+// ── ISOBMFF Box Walker & Prober ──────────────────────────────────────────────
+@derive(Eq, Debug)
+struct Mp4Box {
+    kind: u32,
+    body_start: usize,
+    body_len: usize,
+    next_off: usize,
+}
+
+// Parse one ISOBMFF box header inside [pos..end). Fails closed on impossible
+// lengths, truncated extended sizes, or sizes extending past parent boundary.
+// Post-condition: when valid, next_off > pos && next_off <= end.
+func Mp4NextBox(data: []u8, pos: usize, end: usize) -> Mp4Box ! MediaErr {
+    guard pos <= end && end <= data.len else {
+        fail MediaErr.MalformedBox
+    }
+    guard end - pos >= 8 else {
+        fail MediaErr.Truncated
+    }
+    let size32 = mp4_read_u32_be(data, pos)? as u64
+    let kind = mp4_read_u32_be(data, pos + 4)?
+    var hdr_len: u64 = 8
+    var size: u64 = size32
+    if size32 == 0 {
+        size = (end - pos) as u64
+    } else if size32 == 1 {
+        guard end - pos >= 16 else {
+            fail MediaErr.MalformedBox
+        }
+        size = mp4_read_u64_be(data, pos + 8)?
+        hdr_len = 16
+    }
+    let avail: u64 = (end - pos) as u64
+    guard size >= hdr_len && size <= avail else {
+        fail MediaErr.MalformedBox
+    }
+    let body_start: usize = pos + (hdr_len as usize)
+    let body_len: usize = (size - hdr_len) as usize
+    let next_off: usize = pos + (size as usize)
+    guard next_off > pos && next_off <= end else {
+        fail MediaErr.MalformedBox
+    }
+    return Mp4Box.{ kind: kind, body_start: body_start, body_len: body_len, next_off: next_off }
+}
+
+@derive(Eq, Debug)
+struct Mp4TrackInfo {
+    track_id: u32,
+    handler: u32,
+    codec_fourcc: u32,
+    timescale: u32,
+    duration: u64,
+    language: u16,
+    width: u16,
+    height: u16,
+    sample_rate: u32,
+    channels: u16,
+    sample_count: u32,
+    fixed_sample_size: u32,
+    sync_sample_count: u32,
+    chunk_count: u32,
+    chunk_offset_64: bool,
+    stts_entries: u32,
+    stsc_entries: u32,
+}
+
+@derive(Eq, Debug)
+struct Mp4Info {
+    brand: u32,
+    timescale: u32,
+    duration: u64,
+    fragmented: bool,
+    has_moof: bool,
+    moof_count: u32,
+    moov_before_mdat: bool,
+    track_count: usize,
+    tracks: [8]Mp4TrackInfo,
+}
+
+func mp4_span_u8(data: []u8, start: usize, len: usize, off: usize) -> u8 ! MediaErr {
+    guard start <= data.len && len <= data.len - start && off < len else {
+        fail MediaErr.Truncated
+    }
+    return data[start + off]
+}
+
+func mp4_span_u16_be(data: []u8, start: usize, len: usize, off: usize) -> u16 ! MediaErr {
+    guard start <= data.len && len <= data.len - start && len >= 2 && off <= len - 2 else {
+        fail MediaErr.Truncated
+    }
+    return mp4_read_u16_be(data, start + off)?
+}
+
+func mp4_span_u32_be(data: []u8, start: usize, len: usize, off: usize) -> u32 ! MediaErr {
+    guard start <= data.len && len <= data.len - start && len >= 4 && off <= len - 4 else {
+        fail MediaErr.Truncated
+    }
+    return mp4_read_u32_be(data, start + off)?
+}
+
+func mp4_span_u64_be(data: []u8, start: usize, len: usize, off: usize) -> u64 ! MediaErr {
+    guard start <= data.len && len <= data.len - start && len >= 8 && off <= len - 8 else {
+        fail MediaErr.Truncated
+    }
+    return mp4_read_u64_be(data, start + off)?
+}
+
+func mp4_check_table(body_len: usize, count_off: usize, entry_size: usize) -> u32 ! MediaErr {
+    // Caller must have read count from count_off (4 bytes).
+    guard count_off + 4 <= body_len && entry_size > 0 else {
+        fail MediaErr.MalformedBox
+    }
+    return ((body_len - (count_off + 4)) / entry_size) as u32
+}
+
+func mp4_parse_stsd(data: []u8, start: usize, len: usize, track: &mut Mp4TrackInfo) -> void ! MediaErr {
+    let count = mp4_span_u32_be(data, start, len, 4)?
+    guard count > 0 else {
+        return
+    }
+    let end = start + len
+    var cur = start + 8
+    guard cur <= end else {
+        fail MediaErr.MalformedBox
+    }
+    var seen: u32
+    while seen < count && seen < (Mp4MaxBoxes as u32) {
+        let entry = Mp4NextBox(data, cur, end)?
+        if seen == 0 {
+            track.codec_fourcc = entry.kind
+            if track.handler == HandlerVide {
+                if entry.body_len >= 28 {
+                    track.width = mp4_span_u16_be(data, entry.body_start, entry.body_len, 24)?
+                    track.height = mp4_span_u16_be(data, entry.body_start, entry.body_len, 26)?
+                }
+            } else if track.handler == HandlerSoun {
+                if entry.body_len >= 28 {
+                    track.channels = mp4_span_u16_be(data, entry.body_start, entry.body_len, 16)?
+                    let sr = mp4_span_u32_be(data, entry.body_start, entry.body_len, 24)?
+                    track.sample_rate = sr >> 16
+                }
+            }
+        }
+        cur = entry.next_off
+        seen += 1
+    }
+    guard seen == count else {
+        fail MediaErr.MalformedBox
+    }
+}
+
+func mp4_parse_stbl(data: []u8, start: usize, len: usize, track: &mut Mp4TrackInfo) -> void ! MediaErr {
+    guard start <= data.len && len <= data.len - start else {
+        fail MediaErr.MalformedBox
+    }
+    let end = start + len
+    var pos = start
+    var iters: usize
+    var has_stss = false
+    while pos < end {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if end - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, end)?
+        if b.kind == BoxStsd {
+            mp4_parse_stsd(data, b.body_start, b.body_len, track)?
+        } else if b.kind == BoxStts {
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let max_cnt = mp4_check_table(b.body_len, 4, 8)?
+            guard cnt <= max_cnt else {
+                fail MediaErr.MalformedBox
+            }
+            track.stts_entries = cnt
+        } else if b.kind == BoxStsc {
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let max_cnt = mp4_check_table(b.body_len, 4, 12)?
+            guard cnt <= max_cnt else {
+                fail MediaErr.MalformedBox
+            }
+            track.stsc_entries = cnt
+        } else if b.kind == BoxStsz {
+            let fixed = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 8)?
+            if fixed == 0 {
+                let max_cnt = mp4_check_table(b.body_len, 8, 4)?
+                guard cnt <= max_cnt else {
+                    fail MediaErr.MalformedBox
+                }
+            }
+            track.fixed_sample_size = fixed
+            track.sample_count = cnt
+        } else if b.kind == BoxStco {
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let max_cnt = mp4_check_table(b.body_len, 4, 4)?
+            guard cnt <= max_cnt else {
+                fail MediaErr.MalformedBox
+            }
+            track.chunk_count = cnt
+            track.chunk_offset_64 = false
+        } else if b.kind == BoxCo64 {
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let max_cnt = mp4_check_table(b.body_len, 4, 8)?
+            guard cnt <= max_cnt else {
+                fail MediaErr.MalformedBox
+            }
+            track.chunk_count = cnt
+            track.chunk_offset_64 = true
+        } else if b.kind == BoxStss {
+            let cnt = mp4_span_u32_be(data, b.body_start, b.body_len, 4)?
+            let max_cnt = mp4_check_table(b.body_len, 4, 4)?
+            guard cnt <= max_cnt else {
+                fail MediaErr.MalformedBox
+            }
+            track.sync_sample_count = cnt
+            has_stss = true
+        }
+        pos = b.next_off
+    }
+    if !has_stss {
+        track.sync_sample_count = track.sample_count
+    }
+}
+
+func mp4_parse_minf(data: []u8, start: usize, len: usize, track: &mut Mp4TrackInfo) -> void ! MediaErr {
+    guard start <= data.len && len <= data.len - start else {
+        fail MediaErr.MalformedBox
+    }
+    let end = start + len
+    var pos = start
+    var iters: usize
+    while pos < end {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if end - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, end)?
+        if b.kind == BoxStbl {
+            mp4_parse_stbl(data, b.body_start, b.body_len, track)?
+        }
+        pos = b.next_off
+    }
+}
+
+func mp4_parse_mdia(data: []u8, start: usize, len: usize, track: &mut Mp4TrackInfo) -> void ! MediaErr {
+    guard start <= data.len && len <= data.len - start else {
+        fail MediaErr.MalformedBox
+    }
+    let end = start + len
+    var pos = start
+    var minf_start: usize
+    var minf_len: usize
+    var iters: usize
+    while pos < end {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if end - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, end)?
+        if b.kind == BoxMdhd {
+            let ver = mp4_span_u8(data, b.body_start, b.body_len, 0)?
+            if ver == 1 {
+                track.timescale = mp4_span_u32_be(data, b.body_start, b.body_len, 20)?
+                track.duration = mp4_span_u64_be(data, b.body_start, b.body_len, 24)?
+                if b.body_len >= 34 {
+                    track.language = mp4_span_u16_be(data, b.body_start, b.body_len, 32)?
+                }
+            } else {
+                track.timescale = mp4_span_u32_be(data, b.body_start, b.body_len, 12)?
+                track.duration = mp4_span_u32_be(data, b.body_start, b.body_len, 16)? as u64
+                if b.body_len >= 22 {
+                    track.language = mp4_span_u16_be(data, b.body_start, b.body_len, 20)?
+                }
+            }
+        } else if b.kind == BoxHdlr {
+            track.handler = mp4_span_u32_be(data, b.body_start, b.body_len, 8)?
+        } else if b.kind == BoxMinf {
+            minf_start = b.body_start
+            minf_len = b.body_len
+        }
+        pos = b.next_off
+    }
+    if minf_len > 0 {
+        // Parse minf after hdlr so stsd knows whether track is video or audio.
+        mp4_parse_minf(data, minf_start, minf_len, track)?
+    }
+}
+
+func mp4_parse_trak(data: []u8, start: usize, len: usize) -> Mp4TrackInfo ! MediaErr {
+    guard start <= data.len && len <= data.len - start else {
+        fail MediaErr.MalformedBox
+    }
+    var track: Mp4TrackInfo
+    var has_tkhd = false
+    var has_mdia = false
+    let end = start + len
+    var pos = start
+    var iters: usize
+    while pos < end {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if end - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, end)?
+        if b.kind == BoxTkhd {
+            has_tkhd = true
+            let ver = mp4_span_u8(data, b.body_start, b.body_len, 0)?
+            if ver == 1 {
+                track.track_id = mp4_span_u32_be(data, b.body_start, b.body_len, 20)?
+                if b.body_len >= 96 {
+                    track.width = (mp4_span_u32_be(data, b.body_start, b.body_len, 88)? >> 16) as u16
+                    track.height = (mp4_span_u32_be(data, b.body_start, b.body_len, 92)? >> 16) as u16
+                }
+            } else {
+                track.track_id = mp4_span_u32_be(data, b.body_start, b.body_len, 12)?
+                if b.body_len >= 84 {
+                    track.width = (mp4_span_u32_be(data, b.body_start, b.body_len, 76)? >> 16) as u16
+                    track.height = (mp4_span_u32_be(data, b.body_start, b.body_len, 80)? >> 16) as u16
+                }
+            }
+        } else if b.kind == BoxMdia {
+            has_mdia = true
+            mp4_parse_mdia(data, b.body_start, b.body_len, &mut track)?
+        }
+        pos = b.next_off
+    }
+    guard has_tkhd && has_mdia && track.timescale > 0 else {
+        fail MediaErr.MalformedBox
+    }
+    return track
+}
+
+func mp4_parse_moov(data: []u8, start: usize, len: usize, info: &mut Mp4Info) -> void ! MediaErr {
+    guard start <= data.len && len <= data.len - start else {
+        fail MediaErr.MalformedBox
+    }
+    var has_mvhd = false
+    let end = start + len
+    var pos = start
+    var iters: usize
+    while pos < end {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if end - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, end)?
+        if b.kind == BoxMvhd {
+            has_mvhd = true
+            let ver = mp4_span_u8(data, b.body_start, b.body_len, 0)?
+            if ver == 1 {
+                info.timescale = mp4_span_u32_be(data, b.body_start, b.body_len, 20)?
+                info.duration = mp4_span_u64_be(data, b.body_start, b.body_len, 24)?
+            } else {
+                info.timescale = mp4_span_u32_be(data, b.body_start, b.body_len, 12)?
+                info.duration = mp4_span_u32_be(data, b.body_start, b.body_len, 16)? as u64
+            }
+        } else if b.kind == BoxTrak {
+            if info.track_count < Mp4MaxTracks {
+                let t = mp4_parse_trak(data, b.body_start, b.body_len)?
+                let idx = info.track_count
+                info.tracks[idx] = t
+                info.track_count = idx + 1
+            }
+        } else if b.kind == BoxMvex {
+            info.fragmented = true
+        } else if b.kind == BoxCmov {
+            fail MediaErr.Unsupported
+        }
+        pos = b.next_off
+    }
+    guard has_mvhd && info.timescale > 0 else {
+        fail MediaErr.MalformedBox
+    }
+}
+
+// Probe an ISOBMFF/MP4 buffer in zero allocations with strict bounds validation.
+func ProbeMp4(data: []u8) -> Mp4Info ! MediaErr {
+    guard data.len >= 8 else {
+        fail MediaErr.Truncated
+    }
+    var info: Mp4Info
+    var found_moov = false
+    var found_mdat = false
+    var pos: usize
+    var iters: usize
+    while pos < data.len {
+        guard iters < Mp4MaxBoxes else {
+            fail MediaErr.MalformedBox
+        }
+        iters += 1
+        if data.len - pos < 8 {
+            break
+        }
+        let b = Mp4NextBox(data, pos, data.len)?
+        if b.kind == BoxFtyp && pos == 0 {
+            if b.body_len >= 4 {
+                info.brand = mp4_span_u32_be(data, b.body_start, b.body_len, 0)?
+            }
+        } else if b.kind == BoxMoov && !found_moov {
+            found_moov = true
+            info.moov_before_mdat = !found_mdat
+            mp4_parse_moov(data, b.body_start, b.body_len, &mut info)?
+        } else if b.kind == BoxMdat {
+            found_mdat = true
+        } else if b.kind == BoxMoof {
+            info.has_moof = true
+            info.moof_count += 1
+        }
+        pos = b.next_off
+    }
+    guard found_moov else {
+        fail MediaErr.NotFound
+    }
+    return info
+}
+
+// ── Annex-B <-> AVCC helper ──────────────────────────────────────────────────
+// Convert an Annex-B H.264 byte stream (00 00 01 or 00 00 00 01 start codes)
+// into AVCC length-prefixed NAL units (4-byte BE length + NAL bytes).
+func AnnexBToAvcc(annexb: []u8, mut out: []mut u8) -> usize ! MediaErr {
+    var i: usize
+    var out_pos: usize
+    var found_any = false
+    while i < annexb.len {
+        // Find start code.
+        var sc_start = i
+        var sc_len: usize
+        while sc_start + 3 <= annexb.len {
+            if annexb[sc_start] == 0 && annexb[sc_start + 1] == 0 {
+                if annexb[sc_start + 2] == 1 {
+                    sc_len = 3
+                    break
+                }
+                if sc_start + 4 <= annexb.len && annexb[sc_start + 2] == 0 && annexb[sc_start + 3] == 1 {
+                    sc_len = 4
+                    break
+                }
+            }
+            sc_start += 1
+        }
+        if sc_len == 0 {
+            break
+        }
+        let nal_start = sc_start + sc_len
+        var nal_end = nal_start
+        while nal_end + 3 <= annexb.len {
+            if annexb[nal_end] == 0 && annexb[nal_end + 1] == 0 && (annexb[nal_end + 2] == 1 || (nal_end + 4 <= annexb.len && annexb[nal_end + 2] == 0 && annexb[nal_end + 3] == 1)) {
+                break
+            }
+            nal_end += 1
+        }
+        if nal_end + 3 > annexb.len {
+            nal_end = annexb.len
+        }
+        var trimmed_end = nal_end
+        while trimmed_end > nal_start && annexb[trimmed_end - 1] == 0 {
+            trimmed_end -= 1
+        }
+        if trimmed_end > nal_start {
+            let nal_len = trimmed_end - nal_start
+            guard nal_len <= 0xFFFFFFFFusize else {
+                fail MediaErr.Overflow
+            }
+            out_pos = mp4_put_u32_be(out, out_pos, nal_len as u32)?
+            out_pos = mp4_put_bytes(out, out_pos, annexb[nal_start..trimmed_end])?
+            found_any = true
+        }
+        i = nal_end
+    }
+    guard found_any else {
+        fail MediaErr.InvalidInput
+    }
+    return out_pos
+}
+
+// ── Fast-start MP4 & fMP4 Muxers ─────────────────────────────────────────────
+@derive(Eq, Debug)
+struct Mp4Frame {
+    offset: usize,
+    len: usize,
+    duration: u32,
+    key: bool,
+}
+
+@derive(Eq, Debug)
+struct Mp4H264Config {
+    width: u16,
+    height: u16,
+    timescale: u32,
+}
+
+const Mp4IdentityMatrix: [9]u32 = [0x00010000u32, 0, 0, 0, 0x00010000u32, 0, 0, 0, 0x40000000u32]
+
+func mp4_put_matrix(mut out: []mut u8, pos: usize) -> usize ! MediaErr {
+    var p = pos
+    for i in 0..9 {
+        p = mp4_put_u32_be(out, p, Mp4IdentityMatrix[i])?
+    }
+    return p
+}
+
+func mp4_put_avcc_box(mut out: []mut u8, pos: usize, sps: []u8, pps: []u8) -> usize ! MediaErr {
+    guard sps.len >= 4 && sps.len <= 65535 && pps.len >= 1 && pps.len <= 65535 else {
+        fail MediaErr.InvalidInput
+    }
+    let start = pos
+    var p = mp4_open_box(out, pos, BoxAvcC)?
+    // configurationVersion=1, profile_idc, profile_compat, level_idc
+    p = mp4_put_u8(out, p, 1)?
+    p = mp4_put_u8(out, p, sps[1])?
+    p = mp4_put_u8(out, p, sps[2])?
+    p = mp4_put_u8(out, p, sps[3])?
+    // lengthSizeMinusOne=3 (4-byte NAL length prefix) | 0xFC
+    p = mp4_put_u8(out, p, 0xFF)?
+    // numOfSequenceParameterSets=1 | 0xE0
+    p = mp4_put_u8(out, p, 0xE1)?
+    p = mp4_put_u16_be(out, p, sps.len as u16)?
+    p = mp4_put_bytes(out, p, sps)?
+    // numOfPictureParameterSets=1
+    p = mp4_put_u8(out, p, 1)?
+    p = mp4_put_u16_be(out, p, pps.len as u16)?
+    p = mp4_put_bytes(out, p, pps)?
+    mp4_close_box(out, start, p)?
+    return p
+}
+
+func mp4_put_ftyp_fast(mut out: []mut u8, pos: usize) -> usize ! MediaErr {
+    let start = pos
+    var p = mp4_open_box(out, pos, BoxFtyp)?
+    p = mp4_put_fourcc(out, p, BrandIsom)?
+    p = mp4_put_u32_be(out, p, 512)?
+    p = mp4_put_fourcc(out, p, BrandIsom)?
+    p = mp4_put_fourcc(out, p, BrandIso2)?
+    p = mp4_put_fourcc(out, p, BoxAvc1)?
+    p = mp4_put_fourcc(out, p, BrandMp41)?
+    mp4_close_box(out, start, p)?
+    return p
+}
+
+func mp4_put_ftyp_fmp4(mut out: []mut u8, pos: usize) -> usize ! MediaErr {
+    let start = pos
+    var p = mp4_open_box(out, pos, BoxFtyp)?
+    p = mp4_put_fourcc(out, p, BrandIso6)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_fourcc(out, p, BrandIso6)?
+    p = mp4_put_fourcc(out, p, BrandMp41)?
+    mp4_close_box(out, start, p)?
+    return p
+}
+
+func mp4_put_dinf(mut out: []mut u8, pos: usize) -> usize ! MediaErr {
+    let dinf = pos
+    var p = mp4_open_box(out, pos, BoxDinf)?
+    let dref = p
+    p = mp4_open_box(out, p, BoxDref)?
+    p = mp4_put_u32_be(out, p, 0)? // version+flags
+    p = mp4_put_u32_be(out, p, 1)? // entry_count
+    let url = p
+    p = mp4_open_box(out, p, BoxUrl)?
+    p = mp4_put_u32_be(out, p, 1)? // self-contained flag
+    mp4_close_box(out, url, p)?
+    mp4_close_box(out, dref, p)?
+    mp4_close_box(out, dinf, p)?
+    return p
+}
+
+func mp4_put_stsd_h264(mut out: []mut u8, pos: usize, sps: []u8, pps: []u8, width: u16, height: u16) -> usize ! MediaErr {
+    let stsd = pos
+    var p = mp4_open_box(out, pos, BoxStsd)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_u32_be(out, p, 1)?
+    let avc1 = p
+    p = mp4_open_box(out, p, BoxAvc1)?
+    p = mp4_put_zeros(out, p, 6)?
+    p = mp4_put_u16_be(out, p, 1)? // data_reference_index
+    p = mp4_put_zeros(out, p, 16)?
+    p = mp4_put_u16_be(out, p, width)?
+    p = mp4_put_u16_be(out, p, height)?
+    p = mp4_put_u32_be(out, p, 0x00480000u32)? // 72 dpi H
+    p = mp4_put_u32_be(out, p, 0x00480000u32)? // 72 dpi V
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_u16_be(out, p, 1)? // frame_count
+    p = mp4_put_zeros(out, p, 32)? // compressorname
+    p = mp4_put_u16_be(out, p, 24)? // depth
+    p = mp4_put_u16_be(out, p, 0xFFFFu16)? // pre_defined
+    p = mp4_put_avcc_box(out, p, sps, pps)?
+    mp4_close_box(out, avc1, p)?
+    mp4_close_box(out, stsd, p)?
+    return p
+}
+
+func mp4_put_moov_h264(mut out: []mut u8, pos: usize, sps: []u8, pps: []u8, frames: []Mp4Frame, cfg: Mp4H264Config, fragmented: bool, stco_patch_pos: &mut usize) -> usize ! MediaErr {
+    guard cfg.width > 0 && cfg.height > 0 && cfg.timescale > 0 else {
+        fail MediaErr.InvalidInput
+    }
+    var total_dur: u64
+    var all_keys = true
+    var sync_count: usize
+    for i in 0..frames.len {
+        total_dur += frames[i].duration as u64
+        if frames[i].key {
+            sync_count += 1
+        } else {
+            all_keys = false
+        }
+    }
+    guard total_dur <= 0xFFFFFFFFu64 else {
+        fail MediaErr.Overflow
+    }
+    let dur32: u32 = total_dur as u32
+    let moov = pos
+    var p = mp4_open_box(out, pos, BoxMoov)?
+    // mvhd (version 0)
+    let mvhd = p
+    p = mp4_open_box(out, p, BoxMvhd)?
+    p = mp4_put_u32_be(out, p, 0)? // version+flags
+    p = mp4_put_u64_be(out, p, 0)? // creation + modification
+    p = mp4_put_u32_be(out, p, cfg.timescale)?
+    p = mp4_put_u32_be(out, p, dur32)?
+    p = mp4_put_u32_be(out, p, 0x00010000u32)? // rate 1.0
+    p = mp4_put_u16_be(out, p, 0x0100u16)? // volume 1.0
+    p = mp4_put_zeros(out, p, 10)?
+    p = mp4_put_matrix(out, p)?
+    p = mp4_put_zeros(out, p, 24)? // pre_defined
+    p = mp4_put_u32_be(out, p, 2)? // next_track_ID
+    mp4_close_box(out, mvhd, p)?
+    // trak
+    let trak = p
+    p = mp4_open_box(out, p, BoxTrak)?
+    // tkhd (version 0, flags=3 enabled+in_movie)
+    let tkhd = p
+    p = mp4_open_box(out, p, BoxTkhd)?
+    p = mp4_put_u32_be(out, p, 3)?
+    p = mp4_put_u64_be(out, p, 0)?
+    p = mp4_put_u32_be(out, p, 1)? // track_ID
+    p = mp4_put_u32_be(out, p, 0)? // reserved
+    p = mp4_put_u32_be(out, p, dur32)?
+    p = mp4_put_zeros(out, p, 8)? // reserved
+    p = mp4_put_zeros(out, p, 8)? // layer, alt_group, volume, reserved
+    p = mp4_put_matrix(out, p)?
+    p = mp4_put_u32_be(out, p, (cfg.width as u32) << 16)?
+    p = mp4_put_u32_be(out, p, (cfg.height as u32) << 16)?
+    mp4_close_box(out, tkhd, p)?
+    // mdia
+    let mdia = p
+    p = mp4_open_box(out, p, BoxMdia)?
+    // mdhd (version 0)
+    let mdhd = p
+    p = mp4_open_box(out, p, BoxMdhd)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_u64_be(out, p, 0)?
+    p = mp4_put_u32_be(out, p, cfg.timescale)?
+    p = mp4_put_u32_be(out, p, dur32)?
+    p = mp4_put_u16_be(out, p, 0x55C4u16)? // 'und'
+    p = mp4_put_u16_be(out, p, 0)?
+    mp4_close_box(out, mdhd, p)?
+    // hdlr
+    let hdlr = p
+    p = mp4_open_box(out, p, BoxHdlr)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_fourcc(out, p, HandlerVide)?
+    p = mp4_put_zeros(out, p, 12)?
+    p = mp4_put_bytes(out, p, b"Video\0")?
+    mp4_close_box(out, hdlr, p)?
+    // minf
+    let minf = p
+    p = mp4_open_box(out, p, BoxMinf)?
+    let vmhd = p
+    p = mp4_open_box(out, p, BoxVmhd)?
+    p = mp4_put_u32_be(out, p, 1)?
+    p = mp4_put_zeros(out, p, 8)?
+    mp4_close_box(out, vmhd, p)?
+    p = mp4_put_dinf(out, p)?
+    // stbl
+    let stbl = p
+    p = mp4_open_box(out, p, BoxStbl)?
+    p = mp4_put_stsd_h264(out, p, sps, pps, cfg.width, cfg.height)?
+    if fragmented {
+        // Empty required tables for fMP4 init segment.
+        let stts = p
+        p = mp4_open_box(out, p, BoxStts)?
+        p = mp4_put_u64_be(out, p, 0)?
+        mp4_close_box(out, stts, p)?
+        let stsc = p
+        p = mp4_open_box(out, p, BoxStsc)?
+        p = mp4_put_u64_be(out, p, 0)?
+        mp4_close_box(out, stsc, p)?
+        let stsz = p
+        p = mp4_open_box(out, p, BoxStsz)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 0)?
+        mp4_close_box(out, stsz, p)?
+        let stco = p
+        p = mp4_open_box(out, p, BoxStco)?
+        p = mp4_put_u64_be(out, p, 0)?
+        mp4_close_box(out, stco, p)?
+    } else {
+        // stts (run-length encoded frame durations)
+        let stts = p
+        p = mp4_open_box(out, p, BoxStts)?
+        p = mp4_put_u32_be(out, p, 0)?
+        let stts_count_pos = p
+        p = mp4_put_u32_be(out, p, 0)?
+        var stts_entries: u32
+        var fi: usize
+        while fi < frames.len {
+            let d = frames[fi].duration
+            var run: u32 = 1
+            while fi + (run as usize) < frames.len && frames[fi + (run as usize)].duration == d {
+                run += 1
+            }
+            p = mp4_put_u32_be(out, p, run)?
+            p = mp4_put_u32_be(out, p, d)?
+            stts_entries += 1
+            fi += run as usize
+        }
+        mp4_patch_u32_be(out, stts_count_pos, stts_entries)?
+        mp4_close_box(out, stts, p)?
+        // stss (sync samples, omitted only when every sample is a keyframe)
+        if !all_keys {
+            let stss = p
+            p = mp4_open_box(out, p, BoxStss)?
+            p = mp4_put_u32_be(out, p, 0)?
+            p = mp4_put_u32_be(out, p, sync_count as u32)?
+            for i in 0..frames.len {
+                if frames[i].key {
+                    p = mp4_put_u32_be(out, p, (i + 1) as u32)?
+                }
+            }
+            mp4_close_box(out, stss, p)?
+        }
+        // stsc: one chunk holding all samples
+        let stsc = p
+        p = mp4_open_box(out, p, BoxStsc)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 1)?
+        p = mp4_put_u32_be(out, p, 1)? // first_chunk
+        p = mp4_put_u32_be(out, p, frames.len as u32)? // samples_per_chunk
+        p = mp4_put_u32_be(out, p, 1)? // sample_description_index
+        mp4_close_box(out, stsc, p)?
+        // stsz
+        let stsz = p
+        p = mp4_open_box(out, p, BoxStsz)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 0)? // variable sample sizes
+        p = mp4_put_u32_be(out, p, frames.len as u32)?
+        for i in 0..frames.len {
+            p = mp4_put_u32_be(out, p, frames[i].len as u32)?
+        }
+        mp4_close_box(out, stsz, p)?
+        // stco (single chunk, offset patched after mdat header is placed)
+        let stco = p
+        p = mp4_open_box(out, p, BoxStco)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 1)?
+        * stco_patch_pos = p
+        p = mp4_put_u32_be(out, p, 0)?
+        mp4_close_box(out, stco, p)?
+    }
+    mp4_close_box(out, stbl, p)?
+    mp4_close_box(out, minf, p)?
+    mp4_close_box(out, mdia, p)?
+    mp4_close_box(out, trak, p)?
+    if fragmented {
+        let mvex = p
+        p = mp4_open_box(out, p, BoxMvex)?
+        let trex = p
+        p = mp4_open_box(out, p, BoxTrex)?
+        p = mp4_put_u32_be(out, p, 0)?
+        p = mp4_put_u32_be(out, p, 1)? // track_ID
+        p = mp4_put_u32_be(out, p, 1)? // default_sample_description_index
+        p = mp4_put_zeros(out, p, 12)?
+        mp4_close_box(out, trex, p)?
+        mp4_close_box(out, mvex, p)?
+    }
+    mp4_close_box(out, moov, p)?
+    return p
+}
+
+// Mux AVCC-formatted H.264 frames into a fast-start (moov-before-mdat) MP4 file.
+func MuxMp4H264(sps: []u8, pps: []u8, frames: []Mp4Frame, avcc_data: []u8, cfg: Mp4H264Config, mut out: []mut u8) -> usize ! MediaErr {
+    guard frames.len > 0 && frames.len <= 0xFFFFFFFFusize else {
+        fail MediaErr.InvalidInput
+    }
+    var total_bytes: usize
+    for i in 0..frames.len {
+        let f = frames[i]
+        guard f.offset <= avcc_data.len && f.len <= avcc_data.len - f.offset else {
+            fail MediaErr.InvalidInput
+        }
+        guard f.len <= 0xFFFFFFFFusize && total_bytes <= 0xFFFFFFFFusize - f.len else {
+            fail MediaErr.Overflow
+        }
+        total_bytes += f.len
+    }
+    var p = mp4_put_ftyp_fast(out, 0)?
+    var stco_patch: usize
+    p = mp4_put_moov_h264(out, p, sps, pps, frames, cfg, false, &mut stco_patch)?
+    guard total_bytes + 8 <= 0xFFFFFFFFusize else {
+        fail MediaErr.Overflow
+    }
+    let mdat_start = p
+    p = mp4_open_box(out, mdat_start, BoxMdat)?
+    let mdat_data_off = p
+    guard mdat_data_off <= 0xFFFFFFFFusize else {
+        fail MediaErr.Overflow
+    }
+    mp4_patch_u32_be(out, stco_patch, mdat_data_off as u32)?
+    for i in 0..frames.len {
+        let f = frames[i]
+        p = mp4_put_bytes(out, p, avcc_data[f.offset..f.offset + f.len])?
+    }
+    mp4_close_box(out, mdat_start, p)?
+    return p
+}
+
+// Write a fragmented MP4 initialization segment (ftyp + moov with mvex/trex).
+func WriteFmp4Init(sps: []u8, pps: []u8, cfg: Mp4H264Config, mut out: []mut u8) -> usize ! MediaErr {
+    var empty: [0]Mp4Frame
+    var p = mp4_put_ftyp_fmp4(out, 0)?
+    var dummy: usize
+    p = mp4_put_moov_h264(out, p, sps, pps, empty[..], cfg, true, &mut dummy)?
+    return p
+}
+
+// Write a fragmented MP4 media segment (moof + mdat) with sequence number and
+// base media decode time.
+func WriteFmp4Segment(seq_num: u32, base_decode_time: u64, frames: []Mp4Frame, avcc_data: []u8, mut out: []mut u8) -> usize ! MediaErr {
+    guard frames.len > 0 && frames.len <= 0xFFFFFFFFusize else {
+        fail MediaErr.InvalidInput
+    }
+    var total_bytes: usize
+    for i in 0..frames.len {
+        let f = frames[i]
+        guard f.offset <= avcc_data.len && f.len <= avcc_data.len - f.offset else {
+            fail MediaErr.InvalidInput
+        }
+        guard f.len <= 0xFFFFFFFFusize && total_bytes <= 0xFFFFFFFFusize - f.len else {
+            fail MediaErr.Overflow
+        }
+        total_bytes += f.len
+    }
+    let moof = 0
+    var p = mp4_open_box(out, moof, BoxMoof)?
+    let mfhd = p
+    p = mp4_open_box(out, p, BoxMfhd)?
+    p = mp4_put_u32_be(out, p, 0)?
+    p = mp4_put_u32_be(out, p, seq_num)?
+    mp4_close_box(out, mfhd, p)?
+    let traf = p
+    p = mp4_open_box(out, p, BoxTraf)?
+    // tfhd: default-base-is-moof (0x020000) | sample-desc-idx (0x02)
+    let tfhd = p
+    p = mp4_open_box(out, p, BoxTfhd)?
+    p = mp4_put_u32_be(out, p, 0x00020002u32)?
+    p = mp4_put_u32_be(out, p, 1)? // track_ID
+    p = mp4_put_u32_be(out, p, 1)? // default_sample_description_index
+    mp4_close_box(out, tfhd, p)?
+    // tfdt (version 1, 64-bit baseMediaDecodeTime)
+    let tfdt = p
+    p = mp4_open_box(out, p, BoxTfdt)?
+    p = mp4_put_u32_be(out, p, 0x01000000u32)?
+    p = mp4_put_u64_be(out, p, base_decode_time)?
+    mp4_close_box(out, tfdt, p)?
+    // trun: data-offset (0x01) | duration (0x100) | size (0x200) | flags (0x400)
+    let trun = p
+    p = mp4_open_box(out, p, BoxTrun)?
+    p = mp4_put_u32_be(out, p, 0x00000701u32)?
+    p = mp4_put_u32_be(out, p, frames.len as u32)?
+    let data_off_patch = p
+    p = mp4_put_u32_be(out, p, 0)?
+    for i in 0..frames.len {
+        let f = frames[i]
+        p = mp4_put_u32_be(out, p, f.duration)?
+        p = mp4_put_u32_be(out, p, f.len as u32)?
+        let flags: u32 = if f.key {
+            0x02000000u32
+        } else {
+            0x01010000u32
+        }
+        p = mp4_put_u32_be(out, p, flags)?
+    }
+    mp4_close_box(out, trun, p)?
+    mp4_close_box(out, traf, p)?
+    mp4_close_box(out, moof, p)?
+    let mdat_start = p
+    p = mp4_open_box(out, mdat_start, BoxMdat)?
+    // trun data_offset is a signed 32-bit integer per ISO/IEC 14496-12 §8.8.8.
+    guard p - moof <= 0x7FFFFFFFusize else {
+        fail MediaErr.Overflow
+    }
+    let data_off: u32 = (p - moof) as u32
+    mp4_patch_u32_be(out, data_off_patch, data_off)?
+    for i in 0..frames.len {
+        let f = frames[i]
+        p = mp4_put_bytes(out, p, avcc_data[f.offset..f.offset + f.len])?
+    }
+    mp4_close_box(out, mdat_start, p)?
+    return p
+}
