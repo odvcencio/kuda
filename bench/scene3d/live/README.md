@@ -90,6 +90,18 @@ All five scenes support `pprof`. You can also select **Profile GPU** on a timed 
 
 **Save JSON** includes `gpuProfile` only for a recorded run. Its `passes` and `gpuNs` match the profile totals. `stacks` counts distinct paths through the profile. `skipped` counts passes that already write their own timestamps, including the two empty markers when the renderer samples its GPU budget. Keep a separate run without `pprof` to measure frame pacing. The pass totals exclude work between passes and profiling itself can affect the frame rate.
 
+### Profile one slow frame
+
+Open a [short frame profile](http://localhost:3131/?dock&story&sample&pprof&profileFrames&varied&seed=413&caustics&gpuBudgetMs=6.5). Save both files from the same run. Look in the JSON for a `slowFrames` row with a `profileLabel`. If its value is `Frame 256`, run
+
+```sh
+kuda pprof top --focus "Frame 256" dock-07.pb.gz
+```
+
+Use the label from your file. The frame number can change on every run. The report shows only the passes in that frame. A long `gpuGapMs` is time before the first pass and will not appear in any of them.
+
+`profileFrames` works with `pprof` on all five scenes. It labels up to eight frames after the draw loop, using the same queries as a regular profile. These passes still count once toward their shot and the whole capture. A frame with no measured passes has no label.
+
 ## Water, light and orbital motion
 
 The local preview includes three more scenes. Each link below warms up 60 frames and then measures six seconds at 2560 × 1440.

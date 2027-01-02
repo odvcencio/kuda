@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- [Profile WebGPU passes](docs/PROFILING.md#profile-webgpu-render-and-compute-passes) with `std.gpu.pprof`. Open the capture with `kuda pprof top` and use `--focus NAME` to inspect one shot or pass. The reader includes executions below timestamp resolution.
+- [Profile WebGPU passes](docs/PROFILING.md#profile-webgpu-render-and-compute-passes) with `std.gpu.pprof`. Open the capture with `kuda pprof top` and use `--focus NAME` to inspect one shot, frame or pass. Use [`gpu.labelRange`](docs/PROFILING.md#focus-on-a-single-frame) to name a frame after you know it was slow. The reader includes executions below timestamp resolution.
 
 - `std.water.stepBatch` advances several simulation ticks in one WebGPU compute pass. Set [`batchTicks`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) when creating the field. Dock 07 now includes all water ticks between draws in the measured frame.
 

@@ -117,6 +117,23 @@ For a longer capture, call `gpu.observe` once per fresh encoder and reuse the pr
 
 Existing `timestampWrites` stay with their owner. The result reports those passes in `skipped` and the recorded ones in `passes`, with their total in `gpuNs`. Capture up to 524,288 passes, 4,096 distinct names and 4,096 distinct stacks. A missing or reversed timestamp fails the capture. Use a separate run for frame pacing because extra timestamps can affect performance.
 
+### Focus on a single frame
+
+Open a [short Dock 07 profile](https://kuda.m31labs.dev/bench/?dock&story&sample&pprof&profileFrames&varied&seed=413&caustics&gpuBudgetMs=6.5). Select **Save JSON** and **Save pprof** from the same run. Read `profileLabel` in a `slowFrames` row. For example, if the label is `Frame 256`, run `kuda pprof top --focus "Frame 256" dock-07.pb.gz`. The frame number depends on the run.
+
+In your own renderer, record the pass count before and after drawing. You can decide which frames to label after submitting the work and before calling `gpu.finish`.
+
+```kuda
+let first = gpu.passCount(p)
+draw(enc)
+let limit = gpu.passCount(p)
+if first < limit {
+    gpu.labelRange(p, first, limit, "Frame 256")
+}
+```
+
+`gpu.labelRange` adds a name beneath the existing group for measured passes from `first` up to, but excluding, `limit`. Passes skipped because they own their timestamps do not advance the count. Use nonempty ranges that do not overlap. Reuse a name to combine separate ranges. Each pass still contributes once to its original group and to the whole capture.
+
 ## Deterministic counts and PGO (`--instrument=counts`)
 
 Wall-clock sampling varies with machine load. Exact instrumentation counts produce identical numbers for identical inputs:
