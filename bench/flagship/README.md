@@ -27,26 +27,26 @@ Pass the same compiler binary to both `kuda run` and `-- /abs/path/to/kuda` so t
 
 ## Measured run
 
-Measured on commit `2d895410` with `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:dd118f8cea5a6743eb73396af3ba2d44a8a2155b5684a1b4835ef68d00fd86c4`, `17,964,093` bytes) on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
+Measured on commit `5b18755c` (`v0.26.0`) with `kuda 0.26.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:e6e659410e69881509539d5a0a531f4655f562b4161e27ef7414bc1fc0336448`, `18,020,850` bytes) on `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
 
 ```text
 # Kuda Flagship Showcase Results
 
-- Compiler: `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:dd118f8cea5a...`, 17964093 bytes)
+- Compiler: `kuda 0.26.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:e6e659410e69...`, 18020850 bytes)
 - Host: `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64` | CPU: `Intel(R) Core(TM) Ultra 9 285`
 - Overall: `PASS`
 
 | # | Workload | Measurement | Artifact / Verification | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Tiny static exe & warm-cache launch | 158.60 us median (129.90–305.90 us, w=3, n=25) | 730 B ELF, 7.68 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
-| 2 | Self-hosted compiler (`kudac/standalone`) | 2141.0 ms compile (single run) | 17964093 B binary (startup `version` OK=true) | PASS |
-| 3 | Sealed streaming LRAT (`examples/lrat`) | 17104 B ELF (< 200 KiB: true), 205.46 MB/s (4571048 B in 22.2 ms), peak RSS 4728 KiB, live 65540/262144 clauses | 18.8 ms build median (n=3), facts 28109 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
+| 1 | Tiny static exe & warm-cache launch | 159.86 us median (143.72–333.34 us, w=3, n=25) | 730 B ELF, 8.81 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
+| 2 | Self-hosted compiler (`kudac/standalone`) | 2250.6 ms compile (single run) | 18020850 B binary (startup `version` OK=true) | PASS |
+| 3 | Sealed streaming LRAT (`examples/lrat`) | 17104 B ELF (< 200 KiB: true), 218.65 MB/s (4571048 B in 20.9 ms), peak RSS 4728 KiB, live 65540/262144 clauses | 24.6 ms build median (n=3), facts 28109 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
 | 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: true (1 inv) | auto 13972 B / scalar 13908 B (parity=true), `kernel.wasm` 12393 B (sections=true, imports=0, exports=4) | PASS |
 | 4b | Verified bounds & builds (`examples/verified_simd`) | verify PROVED: true (2 inv) | auto 2862 B / scalar 2929 B, `simd.wasm` 2824 B (sections=true, imports=0, exports=7) | PASS |
-| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 292.01 MB/s / Open 287.39 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
-| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1756.5 ops/s (72.87 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
-| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 782.70 ops/s / Verify 5111.31 ops/s / derived Sign+Verify 678.76 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
-| 6 | Selena shader (`examples/selena/transport/path.sel`) | 4.5 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
+| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 274.48 MB/s / Open 282.93 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
+| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1677.0 ops/s (76.33 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
+| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 779.00 ops/s / Verify 4970.21 ops/s / derived Sign+Verify 673.45 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
+| 6 | Selena shader (`examples/selena/transport/path.sel`) | 5.9 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
 ```
 
 ## Notes and limits
