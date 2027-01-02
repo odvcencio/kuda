@@ -552,19 +552,35 @@ func lksEmitNode(ctx: &mut LksCtx, m: &mut SirModule, ni: u32) {
     }
     let rb = ctx.nodeId[b as usize]
     if op == kudac.KEAdd || op == kudac.KEUAdd {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Add, rty, ra, rb)
+        let id = lksEmitBin(ctx, m, SirOp.Add, rty, ra, rb)
+        if op == kudac.KEAdd && !ctx.failed && id < m.instCount {
+            m.insts[id as usize].aux = 1
+        }
+        ctx.nodeId[ni as usize] = id
         return
     }
     if op == kudac.KESub || op == kudac.KEUSub {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Sub, rty, ra, rb)
+        let id = lksEmitBin(ctx, m, SirOp.Sub, rty, ra, rb)
+        if op == kudac.KESub && !ctx.failed && id < m.instCount {
+            m.insts[id as usize].aux = 1
+        }
+        ctx.nodeId[ni as usize] = id
         return
     }
     if op == kudac.KEMul || op == kudac.KEUMul {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Mul, rty, ra, rb)
+        let id = lksEmitBin(ctx, m, SirOp.Mul, rty, ra, rb)
+        if op == kudac.KEMul && !ctx.failed && id < m.instCount {
+            m.insts[id as usize].aux = 1
+        }
+        ctx.nodeId[ni as usize] = id
         return
     }
     if op == kudac.KEDiv {
-        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Div, rty, ra, rb)
+        let id = lksEmitBin(ctx, m, SirOp.Div, rty, ra, rb)
+        if !ctx.failed && id < m.instCount {
+            m.insts[id as usize].aux = 1
+        }
+        ctx.nodeId[ni as usize] = id
         return
     }
     if op == kudac.KEUDiv || op == kudac.KEUMod {
@@ -640,16 +656,30 @@ func lksEmitNode(ctx: &mut LksCtx, m: &mut SirModule, ni: u32) {
         return
     }
     if op == kudac.KEMin || op == kudac.KEMax {
-        // Match direct backends: propagate NaN from either operand (a takes precedence).
+        // Match Kuda SPEC: order signed zeros (-0.0 < +0.0) and propagate NaN (a takes precedence).
         let sop = if op == kudac.KEMin {
             SirOp.Min
         } else {
             SirOp.Max
         }
         let raw = lksEmitBin(ctx, m, sop, ctx.f32Ty, ra, rb)
+        let bitsA = lksEmitUn(ctx, m, SirOp.Bitcast, ctx.u32Ty, ra)
+        let bitsB = lksEmitUn(ctx, m, SirOp.Bitcast, ctx.u32Ty, rb)
+        let zeroF = lksEmitUn(ctx, m, SirOp.Bitcast, ctx.f32Ty, ctx.c0)
+        let aZero = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, ra, zeroF)
+        let bZero = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, rb, zeroF)
+        let bothZero = lksEmitBin(ctx, m, SirOp.And, ctx.boolTy, aZero, bZero)
+        let zOp = if op == kudac.KEMin {
+            SirOp.BitOr
+        } else {
+            SirOp.BitAnd
+        }
+        let zBits = lksEmitBin(ctx, m, zOp, ctx.u32Ty, bitsA, bitsB)
+        let zVal = lksEmitUn(ctx, m, SirOp.Bitcast, ctx.f32Ty, zBits)
+        let tieSel = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, bothZero, zVal, raw)
         let eqB = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, rb, rb)
         let nanB = lksEmitUn(ctx, m, SirOp.Not, ctx.boolTy, eqB)
-        let selB = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, nanB, rb, raw)
+        let selB = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, nanB, rb, tieSel)
         let eqA = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, ra, ra)
         let nanA = lksEmitUn(ctx, m, SirOp.Not, ctx.boolTy, eqA)
         ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Select, ctx.f32Ty, nanA, ra, selB)
@@ -813,8 +843,11 @@ func lksCopyName(src: str) -> str {
 
 // Lower a verified `@kernel` function `ki` from `kudac`'s loaded `KernelModule`
 // into a Selena `SirModule`, failing closed on unsupported ops (tanh, ceil,
-// rsqrt, BF16) and verifying the result with `SirVerify`.
-func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
+// rsqrt, BF16) and enforcing the portable 8 storage-buffer limit.
+// When `includeParams` is true, always emit the uniform `params.elements`
+// binding so WGSL dispatch bounds match direct WGSL even for scalar-free kernels.
+// Pass `false` for scalar-free Vulkan `gpu.dispatch_spirv` compatibility.
+func LowerKernelToSirWithAbi(ki: u32, out: &mut SirModule, includeParams: bool) -> SirDiag {
     SirReset(out)
     guard ki < kudac.KernelCount() else {
         return sirFail(SirDiagCode.BadFuncRef, ki, SirNoRef, SirNoRef, "kernel index out of range")
@@ -882,6 +915,9 @@ func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
     }
     ctx.ptrSsboF32 = ptrSsboF32R.val
     let sliceCount = kudac.KernelSliceCount(ki)
+    guard sliceCount <= 8u32 else {
+        return sirFail(SirDiagCode.BadGlobalRef, ki, SirNoRef, SirNoRef, "kernel exceeds portable 8 storage-buffer limit")
+    }
     let bufNames: [16]str = ["kuda_k_b0", "kuda_k_b1", "kuda_k_b2", "kuda_k_b3", "kuda_k_b4", "kuda_k_b5", "kuda_k_b6", "kuda_k_b7", "kuda_k_b8", "kuda_k_b9", "kuda_k_b10", "kuda_k_b11", "kuda_k_b12", "kuda_k_b13", "kuda_k_b14", "kuda_k_b15"]
     for slot in 0..sliceCount {
         for pi in 0..paramCount {
@@ -905,7 +941,8 @@ func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
             }
         }
     }
-    if ctx.scalarCount > 0u32 {
+    let emitParams = includeParams || ctx.scalarCount > 0u32
+    if emitParams {
         let pNames: [17]str = ["elements", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16"]
         var members: [17]SirMember
         members[0] = SirMember.{ name: pNames[0], ty: ctx.u32Ty, offset: 0 }
@@ -992,7 +1029,7 @@ func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
     }
     // Entry bounds guard on the output slice (and uniform elements when present).
     if ctx.storeStride > 1u32 {
-        if ctx.scalarCount > 0u32 {
+        if emitParams {
             let pBase = lksEmitGlobal(&mut ctx, out, ctx.paramsGlobal)
             let pAc = SirEmitAccessChain1(out, ctx.ptrUniU32, pBase, ctx.c0)
             if pAc.err != SirErr.Ok {
@@ -1016,7 +1053,7 @@ func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
             return ctx.diag
         }
         var oob = lksEmitBin(&mut ctx, out, SirOp.Ge, ctx.boolTy, ctx.gidVal, outLen.val)
-        if ctx.scalarCount > 0u32 {
+        if emitParams {
             let pBase = lksEmitGlobal(&mut ctx, out, ctx.paramsGlobal)
             let pAc = SirEmitAccessChain1(out, ctx.ptrUniU32, pBase, ctx.c0)
             if pAc.err != SirErr.Ok {
@@ -1062,4 +1099,10 @@ func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
         return ctx.diag
     }
     return SirVerify(out)
+}
+
+// Lower a verified `@kernel` function using the portable WGSL dispatch ABI
+// (always emitting uniform `params.elements` at binding S).
+func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
+    return LowerKernelToSirWithAbi(ki, out, true)
 }

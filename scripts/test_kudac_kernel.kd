@@ -1982,7 +1982,7 @@ func testSirBridge() uses /proc:exec, /fs:rw, /io/stdout:wo {
                 println("FAIL f32 KENe did not lower to Eq+Not")
                 return 1
             }
-            // Min/max NaN propagation and unfolded 1.0/0.0 runtime materialization.
+            // Min/max NaN + signed-zero handling and unfolded 1.0/0.0 runtime materialization.
             let mmDivSrc = "pkg bk\\n@kernel\\nfunc mm_div(x: []f32, y: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = math.min(x[i], y[i]) + math.max(x[i], y[i]) + (1.0f32 / 0.0f32) } }\\n"
             guard kudac.KernelParseModule(blob, mmDivSrc.bytes(), false) else {
                 println("FAIL parse mm_div")
@@ -1994,21 +1994,63 @@ func testSirBridge() uses /proc:exec, /fs:rw, /io/stdout:wo {
                 println("FAIL LowerKernelToSir mm_div")
                 return 1
             }
-            var mmEqs: usize = 0
-            var mmBitcasts: usize = 0
-            for ii in 0..modMm.instCount as usize {
-                if modMm.insts[ii].op == selena_compiler.SirOp.Eq {
-                    mmEqs += 1
-                }
-                if modMm.insts[ii].op == selena_compiler.SirOp.Bitcast {
-                    mmBitcasts += 1
+            var mmHasUniform = false
+            for gi in 0..modMm.globalCount as usize {
+                if modMm.globals[gi].storageKind == selena_compiler.SirStorageKind.Uniform {
+                    mmHasUniform = true
                 }
             }
-            guard mmEqs >= 4 && mmBitcasts >= 2 else {
-                println("FAIL mm_div missing NaN checks or Bitcast materialization")
+            guard mmHasUniform else {
+                println("FAIL LowerKernelToSir omitted params.elements uniform for scalar-free kernel")
+                return 1
+            }
+            var modMmNoUni: selena_compiler.SirModule
+            let dmmNu = selena_compiler.LowerKernelToSirWithAbi(0, &mut modMmNoUni, false)
+            guard dmmNu.ok && selena_compiler.SirVerify(&modMmNoUni).ok && checkSpv(tmp, "mm_div_nouni", &modMmNoUni) else {
+                println("FAIL LowerKernelToSirWithAbi(false)")
+                return 1
+            }
+            for gi in 0..modMmNoUni.globalCount as usize {
+                guard modMmNoUni.globals[gi].storageKind != selena_compiler.SirStorageKind.Uniform else {
+                    println("FAIL scalar-free SIR mode unexpectedly emitted Uniform")
+                    return 1
+                }
+            }
+            var mmEqs: usize = 0
+            var mmBitcasts: usize = 0
+            var mmStrictAux: usize = 0
+            for ii in 0..modMm.instCount as usize {
+                let ins = modMm.insts[ii]
+                if ins.op == selena_compiler.SirOp.Eq {
+                    mmEqs += 1
+                }
+                if ins.op == selena_compiler.SirOp.Bitcast {
+                    mmBitcasts += 1
+                }
+                if (ins.op == selena_compiler.SirOp.Add || ins.op == selena_compiler.SirOp.Div) && ins.aux == 1u32 {
+                    mmStrictAux += 1
+                }
+            }
+            guard mmEqs >= 8 && mmBitcasts >= 8 && mmStrictAux >= 3 else {
+                println("FAIL mm_div missing NaN/signed-zero checks, Bitcast, or strict aux")
+                return 1
+            }
+            // Enforce portable 8 storage-buffer limit in SIR bridge.
+            let nineSrc = "pkg bk\\n@kernel\\nfunc s9(a: []f32, b: []f32, c: []f32, d: []f32, e: []f32, f: []f32, g: []f32, h: []f32, out: []mut f32) { par for i in 0..out.len { out[i] = a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i] + h[i] } }\\n"
+            guard kudac.KernelParseModule(blob, nineSrc.bytes(), false) else {
+                println("FAIL parse s9")
+                return 1
+            }
+            let d9 = selena_compiler.LowerKernelToSir(0, &mut modFail)
+            guard !d9.ok && d9.msg.contains("8 storage-buffer") else {
+                println("FAIL 9-buffer kernel should fail closed in SIR bridge")
                 return 1
             }
             // Repeated lowering deduplicates function name storage cleanly.
+            guard kudac.KernelParseModule(blob, mmDivSrc.bytes(), false) else {
+                println("FAIL re-parse mm_div")
+                return 1
+            }
             for _r in 0..1000 {
                 let drp = selena_compiler.LowerKernelToSir(0, &mut modFail)
                 guard drp.ok && modFail.funcs[0].name == "mm_div" else {
