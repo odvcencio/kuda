@@ -1152,6 +1152,8 @@ var g_ent_const_spec: u32
 
 var g_ent_var_spec: u32
 
+var g_ent_ssym_func_row: u32
+
 // A field's first direct identifier is its name. For a method, locate
 // the function under its optional attribute list, skipping the receiver.
 func ent_member_name(sym: u32) -> u32 {
@@ -1206,7 +1208,7 @@ func ent_members(src: []u8, key: u32, di: u32, st: u32) {
             }
             continue
         }
-        if sym == g_ssym_uses_entry {
+        if sym == g_ssym_uses_entry || sym == g_ent_ssym_func_row {
             ent_cap(src, member)
         }
         if !field && !method {
@@ -1521,6 +1523,7 @@ func ent_build(blob: []u8, root: u32, raw: []u8, src: []u8) -> u32 {
     g_ent_import_spec = ast_find_sym(blob, "import_spec")
     g_ent_const_spec = ast_find_sym(blob, "const_spec")
     g_ent_var_spec = ast_find_sym(blob, "var_spec")
+    g_ent_ssym_func_row = ast_find_sym(blob, "func_row")
     return ar.decl_count
 }
 
@@ -2025,10 +2028,10 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
             root_m |= EFF_FS_RO | EFF_NET_RO | EFF_TCP_RO | EFF_UDP_RO | EFF_STDIN | EFF_CLOCK | EFF_ENV | EFF_RAND | EFF_UNSAFE_RAW
         }
         if is_wo {
-            root_m |= EFF_FS_WO | EFF_NET_WO | EFF_TCP_WO | EFF_UDP_WO | EFF_STDOUT | EFF_STDERR | EFF_AUDIO
+            root_m |= EFF_FS_WO | EFF_NET_WO | EFF_TCP_WO | EFF_UDP_WO | EFF_STDOUT | EFF_STDERR
         }
         if is_rw {
-            root_m |= EFF_FS_RW | EFF_NET_RW | EFF_NET_OPEN | EFF_TCP_RW | EFF_TCP_OPEN | EFF_UDP_RW | EFF_UDP_OPEN | EFF_FACTOTUM | EFF_WINDOW | EFF_GPU
+            root_m |= EFF_FS_RW | EFF_NET_RW | EFF_NET_OPEN | EFF_TCP_RW | EFF_TCP_OPEN | EFF_UDP_RW | EFF_UDP_OPEN | EFF_FACTOTUM | EFF_AUDIO | EFF_WINDOW | EFF_GPU
         }
         return root_m
     }
@@ -2078,7 +2081,11 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
         return 0
     }
     if path == "/factotum" || path.starts_with("/factotum/") {
-        return EFF_FACTOTUM
+        return if mode == SEMA_MODE_CTL || mode == SEMA_MODE_RW || mode == SEMA_MODE_RO {
+            EFF_FACTOTUM
+        } else {
+            0
+        }
     }
     if path == "/net" {
         if is_rw {
@@ -2110,7 +2117,7 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
             0
         }
     }
-    if path == "/proc" || path.starts_with("/proc/") {
+    if path == "/proc" || path == "/proc/" {
         var pm: u64
         if is_exec || is_ctl {
             pm |= EFF_PROC_EXEC
@@ -2120,7 +2127,7 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
         }
         return pm
     }
-    if path == "/io" {
+    if path == "/io" || path == "/io/" {
         var im: u64
         if is_ro {
             im |= EFF_STDIN
@@ -2151,43 +2158,43 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
             0
         }
     }
-    if path == "/clock" || path.starts_with("/clock/") {
+    if path == "/clock" || path == "/clock/" {
         return if is_ro {
             EFF_CLOCK
         } else {
             0
         }
     }
-    if path == "/env" || path.starts_with("/env/") {
+    if path == "/env" {
         return if is_ro {
             EFF_ENV
         } else {
             0
         }
     }
-    if path == "/rand" || path.starts_with("/rand/") {
+    if path == "/rand" {
         return if is_ro {
             EFF_RAND
         } else {
             0
         }
     }
-    if path == "/audio" || path.starts_with("/audio/") {
-        return if is_wo {
+    if path == "/audio" {
+        return if is_rw {
             EFF_AUDIO
         } else {
             0
         }
     }
-    if path == "/window" || path.starts_with("/window/") {
-        return if is_wo || is_ro {
+    if path == "/window" {
+        return if is_rw {
             EFF_WINDOW
         } else {
             0
         }
     }
-    if path == "/gpu" || path.starts_with("/gpu/") {
-        return if is_wo || is_ro {
+    if path == "/gpu" {
+        return if is_rw {
             EFF_GPU
         } else {
             0
@@ -2308,6 +2315,23 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
                 ent_full(ENT_OF_KEYS, ENT_MAX_EDGES, ENT_MAX_EDGES + 1)
                 return
             }
+        } else if callee.sym == g_ssym_field_expr {
+            // Also record intra-file method calls (`obj.Method(...)`) by their trailing
+            // method name so local receiver/impl method effects propagate.
+            var dot_pos = id_en
+            while dot_pos > id_st && src[(dot_pos - 1) as usize] != ENT_BYTE_DOT {
+                dot_pos -= 1
+            }
+            if dot_pos > id_st && dot_pos < id_en {
+                let mname = ent_source(dot_pos, id_en)
+                if mname != 0 && g_ent_nedges < ENT_MAX_EDGES {
+                    g_ent_edges[g_ent_nedges] = EntEdge.{ caller: key, callee_name: mname, side: side }
+                    g_ent_nedges += 1
+                } else if g_ent_nedges >= ENT_MAX_EDGES {
+                    ent_full(ENT_OF_KEYS, ENT_MAX_EDGES, ENT_MAX_EDGES + 1)
+                    return
+                }
+            }
         }
     }
     if walk_overflow {
@@ -2317,21 +2341,73 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
     g_ent_eff_mask[key * 3 + side] |= mask
 }
 
-func ent_find_fn_key_by_short_name(short_name: str, side: u32) -> u32 {
+func ent_fn_matches_short_name(ke: EntKey, short_name: str) -> bool {
+    if ke.kind != AST_DECL_FN {
+        return false
+    }
+    let full = ent_text(ke.name)
+    let slen = short_name.len
+    if full.len <= slen {
+        return false
+    }
+    if str.slice(full, full.len - slen, full.len) != short_name {
+        return false
+    }
+    // Match free function `<pkg>::fn::<name>`.
+    let fn_need = 6 + slen
+    if full.len > fn_need && str.slice(full, full.len - fn_need, full.len - slen) == "::fn::" {
+        return true
+    }
+    // Match receiver method `<pkg>::fn::<Type>.<name>`.
+    return full[full.len - slen - 1] == ENT_BYTE_DOT
+}
+
+func ent_merge_callee_into(caller: u32, side: u32, callee: u32, cside: u32) -> bool {
+    if callee == 0 || (callee == caller && cside == side) {
+        return false
+    }
+    var changed = false
+    let ci = caller * 3 + side
+    let merged = g_ent_eff_mask[ci] | g_ent_eff_mask[callee * 3 + cside]
+    if merged != g_ent_eff_mask[ci] {
+        g_ent_eff_mask[ci] = merged
+        changed = true
+    }
+    // Propagate exact path-scoped grants so /fs/data:ro -> /fs/private:ro
+    // via helper or method calls is preserved and detected.
+    let pc_snapshot = g_ent_neff_pcaps
+    for j in 0u32..pc_snapshot {
+        let pc = g_ent_eff_pcaps[j]
+        if pc.owner != callee || pc.side != cside {
+            continue
+        }
+        if ent_add_eff_pcap(caller, side, pc.path, pc.mode) {
+            changed = true
+        }
+        if g_ent_error != 0 {
+            return changed
+        }
+    }
+    return changed
+}
+
+func ent_propagate_edge_side(e: EntEdge, cside: u32) -> bool {
+    let cname = ent_text(e.callee_name)
+    var changed = false
     var k = g_ent_keys[0].child
     while k != 0 {
         let ke = g_ent_keys[k]
-        if ke.kind == AST_DECL_FN && g_ent_values[k * 3 + side].full != 0 {
-            let full = ent_text(ke.name)
-            // Entity IDs are `<pkg>::fn::<name>`. Match exact suffix `::fn::<short_name>`.
-            let need = 6 + short_name.len
-            if full.len > need && str.slice(full, full.len - short_name.len, full.len) == short_name && str.slice(full, full.len - need, full.len - short_name.len) == "::fn::" {
-                return k
+        if g_ent_values[k * 3 + cside].full != 0 && ent_fn_matches_short_name(ke, cname) {
+            if ent_merge_callee_into(e.caller, e.side, k, cside) {
+                changed = true
+            }
+            if g_ent_error != 0 {
+                return changed
             }
         }
         k = ke.next
     }
-    return 0
+    return changed
 }
 
 func ent_finalize_eff_caps(side: u32, is_snip: bool) {
@@ -2346,35 +2422,14 @@ func ent_finalize_eff_caps(side: u32, is_snip: bool) {
             if e.side != side {
                 continue
             }
-            let cname = ent_text(e.callee_name)
-            var callee = ent_find_fn_key_by_short_name(cname, side)
-            var cside = side
-            if callee == 0 && is_snip {
-                callee = ent_find_fn_key_by_short_name(cname, ENT_OURS)
-                cside = ENT_OURS
-            }
-            if callee == 0 || (callee == e.caller && cside == side) {
-                continue
-            }
-            var callee_mask = g_ent_eff_mask[callee * 3 + cside]
-            if callee_mask == 0 && is_snip {
-                callee_mask = g_ent_eff_mask[callee * 3 + ENT_OURS]
-            }
-            let ci = e.caller * 3 + side
-            let merged = g_ent_eff_mask[ci] | callee_mask
-            if merged != g_ent_eff_mask[ci] {
-                g_ent_eff_mask[ci] = merged
+            if ent_propagate_edge_side(e, side) {
                 changed = true
             }
-            // Propagate exact path-scoped grants so /fs/data:ro -> /fs/private:ro
-            // via helper calls is preserved and detected.
-            let pc_snapshot = g_ent_neff_pcaps
-            for j in 0u32..pc_snapshot {
-                let pc = g_ent_eff_pcaps[j]
-                if pc.owner != callee || pc.side != cside {
-                    continue
-                }
-                if ent_add_eff_pcap(e.caller, side, pc.path, pc.mode) {
+            if g_ent_error != 0 {
+                return
+            }
+            if is_snip {
+                if ent_propagate_edge_side(e, ENT_OURS) {
                     changed = true
                 }
                 if g_ent_error != 0 {
@@ -2457,7 +2512,7 @@ func ent_eff_gains_append(gained: u64) {
         ent_eff_append_name(&mut started, "/rand:ro")
     }
     if (gained & EFF_AUDIO) != 0 {
-        ent_eff_append_name(&mut started, "/audio:wo")
+        ent_eff_append_name(&mut started, "/audio:rw")
     }
     if (gained & EFF_WINDOW) != 0 {
         ent_eff_append_name(&mut started, "/window:rw")

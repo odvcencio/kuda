@@ -4211,31 +4211,34 @@ func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path:
         }
         written += wr.val
     }
-    // Keep fd open through mode check, chmod (if umask cleared bits), fsync,
-    // and identity verification before rename so the inode cannot be recycled.
+    // Keep fd open and perform mode inspection/chmod through /proc/self/fd/<fd>
+    // so mode changes cannot follow a swapped pathname.
+    var fd_path_buf: [64]u8
+    var fd_path_len: usize
+    if !cli_ent_append_str(fd_path_buf[..], &mut fd_path_len, "/proc/self/fd/") || !cli_ent_append_dec(fd_path_buf[..], &mut fd_path_len, fd as usize) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return 1
+    }
+    let fd_path = fd_path_buf[0..fd_path_len].as_str()
     var tmp_canon: [4096]u8
     var tmp_canon_len: usize
     if cli_ent_resolve_fd(fd, tmp_canon[..], &mut tmp_canon_len) != 0 || cli_ent_basename(tmp_canon[0..tmp_canon_len].as_str()) != tmp_base {
         let _rm = fs.unlink_checked(tmp_path)
         return 1
     }
-    if !cli_ent_is_regular_non_symlink(tmp_path, true) {
-        let _rm = fs.unlink_checked(tmp_path)
-        return 1
-    }
     if has_old_mode {
-        let tm = fs.mode(tmp_path)
+        let tm = fs.mode(fd_path)
         if tm.err != 0 || (tm.val & 0o170000) != 0o100000 {
             let _rm = fs.unlink_checked(tmp_path)
             return 1
         }
         if (tm.val & 511) != mode {
-            let ch = fs.chmod(tmp_path, mode)
+            let ch = fs.chmod(fd_path, mode)
             if ch.err != 0 {
                 let _rm = fs.unlink_checked(tmp_path)
                 return 1
             }
-            let tm2 = fs.mode(tmp_path)
+            let tm2 = fs.mode(fd_path)
             if tm2.err != 0 || (tm2.val & 0o170000) != 0o100000 || (tm2.val & 511) != mode {
                 let _rm = fs.unlink_checked(tmp_path)
                 return 1
@@ -4424,7 +4427,12 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
             if file_path != "-" {
                 var in_canon: [4096]u8
                 var in_canon_len: usize
-                if cli_ent_resolve_path(file_path, in_canon[..], &mut in_canon_len) == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], in_canon[0..in_canon_len]) {
+                let in_res = cli_ent_resolve_path(file_path, in_canon[..], &mut in_canon_len)
+                if in_res == -1 {
+                    eprintln("{}: {}: cannot inspect input path", cli_program(), file_path)
+                    return 1
+                }
+                if in_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], in_canon[0..in_canon_len]) {
                     eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
                     return 2
                 }
@@ -4432,8 +4440,27 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
             if src_path != "" && src_path != "-" {
                 var sec_canon: [4096]u8
                 var sec_canon_len: usize
-                if cli_ent_resolve_path(src_path, sec_canon[..], &mut sec_canon_len) == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], sec_canon[0..sec_canon_len]) {
+                let sec_res = cli_ent_resolve_path(src_path, sec_canon[..], &mut sec_canon_len)
+                if sec_res == -1 {
+                    eprintln("{}: {}: cannot inspect input path", cli_program(), src_path)
+                    return 1
+                }
+                if sec_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], sec_canon[0..sec_canon_len]) {
                     eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
+                    return 2
+                }
+            }
+            if gidx < argc {
+                let gram_path = cli_arg(gidx)
+                var gram_canon: [4096]u8
+                var gram_canon_len: usize
+                let gram_res = cli_ent_resolve_path(gram_path, gram_canon[..], &mut gram_canon_len)
+                if gram_res == -1 {
+                    eprintln("{}: {}: cannot inspect grammar path", cli_program(), gram_path)
+                    return 1
+                }
+                if gram_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], gram_canon[0..gram_canon_len]) {
+                    eprintln("{}: -o path resolves to the same file as grammar input", cli_program())
                     return 2
                 }
             }
@@ -4526,8 +4553,17 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
             }
             if lock_held {
                 let lock_path = lock_buf[0..lock_len].as_str()
-                defer fs.unlink_checked(lock_path)
-                return cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
+                let rc = cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
+                let ul = fs.unlink_checked(lock_path)
+                if ul.err != 0 {
+                    if rc == 0 {
+                        eprintln("{}: {}: edit committed, but failed to remove lock {} (error {})", cli_program(), file_path, lock_path, ul.err)
+                    } else {
+                        eprintln("{}: {}: edit failed and failed to remove lock {} (error {})", cli_program(), file_path, lock_path, ul.err)
+                    }
+                    return 1
+                }
+                return rc
             }
             return cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
         }
