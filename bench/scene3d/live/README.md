@@ -51,6 +51,8 @@ On fast displays, Dock 07 can separate rendering from presentation. Untimed play
 
 Add `timings` to a live measurement to collect GPU timestamps where supported. This adds two empty timestamp passes per submitted frame and reads them back once after the run. Paused redraws and skipped simulation steps do not count as new frames. Without GPU timestamps, the browser still reports `completionMs` and the callback and submission intervals.
 
+Dock 07 advances the water at 120 Hz. When two through six ticks fall between draws, the renderer records all of them in the current frame. Each tick gets its own rain impacts. Only the final tick samples the robots’ feet. The frame’s `gpuSpanMs` includes this work. A seek or a longer pause starts from the current surface.
+
 | Measurement | What it includes |
 | --- | --- |
 | `gpuIntervalMs` | Time from the previous frame’s last measured GPU pass to the current frame’s last pass. |

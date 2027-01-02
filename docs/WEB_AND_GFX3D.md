@@ -705,6 +705,7 @@ Call `water.create(device, options)` once. Coordinates, radii and depths use met
 | `x`, `z` | 0, 0 | Minimum corner of the patch. The first cell centre is half a cell inside it. |
 | `cell`, `depth` | 0.028, 0.018 | Cell spacing and mean water depth. |
 | `hz`, `damping` | 120, 1.6 | Fixed steps per second and exponential amplitude decay rate per second. Use zero damping to omit that decay. |
+| `batchTicks` | 1 | Maximum number of simulation ticks per `stepBatch` call, from 1 to 12. Each tick reserves 2 KiB in the upload buffer. |
 
 Creation rejects unstable settings. Keep `9.81 * depth / (cell * hz)²` below 0.5. If a smaller cell or greater depth takes you over this limit, raise the tick rate.
 
@@ -712,6 +713,18 @@ Choose one clock for each field.
 
 - With a scene clock, call `water.drop(field, x, z, radius, height)` for each contact, then `water.advance(field, encoder, elapsedSeconds)` once per draw. Use elapsed seconds starting at zero. Repeated draws in a tick keep the queued contacts for the next tick. After a pause, the field advances at most 12 ticks and applies queued contacts on the last one. A full queue makes `drop` return `false`.
 - With a simulation clock, call `water.step(field, encoder, impacts)` once per tick. Supply a `Float32Array` of up to 128 consecutive X, Z, radius and signed height tuples. An empty array advances the waves. Submit the command buffer before the next call because the field reuses its upload buffer.
+
+If the simulation runs at 120 Hz and the display runs at 60 Hz, two ticks can fall between draws. Reserve two slots and pass the contact arrays in time order. An empty array still advances the water by one tick.
+
+```kuda
+let field = water.create(device, browser.Object.{ hz: 120, batchTicks: 2 })
+let floats = browser.Global().Float32Array
+let rain = browser.New(floats, [0.1, 0.2, 0.04, -0.002])
+let boot = browser.New(floats, [0.3, 0.2, 0.12, -0.009])
+water.stepBatch(field, encoder, [rain, boot])
+```
+
+Supply one to `batchTicks` arrays, each holding up to 128 contacts. Kuda validates the entire batch before queuing any work. All ticks run in order in one compute pass. Submit the encoder before the next `step` or `stepBatch` on the same field.
 
 Both paths resolve small contacts across at least 1.5 cells of radius. Heights are relative to the resting plane. The public height is limited to one depth above or below it.
 

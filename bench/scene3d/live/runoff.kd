@@ -11,6 +11,7 @@ const (
     Drops: f64 = 336
     Pairs: f64 = 128
     Rate: f64 = 120
+    CatchUp: f64 = 6
 )
 
 // Match the integer sequence in the rain vertex shader. Its operations
@@ -23,11 +24,15 @@ func sample(i: f64, n: f64) -> f64 {
 @export("setup")
 func setup(s: browser.Value, device: browser.Value, config: browser.Value) {
     let env = browser.Global()
-    let field = water.create(device, browser.Object.{ width: 256, height: 768, x: -3.584, z: -10.752, cell: 0.028, depth: 0.018, hz: Rate, damping: 1.43 })
-    let buffer = browser.New(env.Float32Array, Pairs * 4)
-    let views = []
-    for i in 0..=Pairs {
-        views.push(buffer.subarray(0, i * 4))
+    let field = water.create(device, browser.Object.{ width: 256, height: 768, x: -3.584, z: -10.752, cell: 0.028, depth: 0.018, hz: Rate, damping: 1.43, batchTicks: CatchUp })
+    let rows = []
+    for step in 0..CatchUp {
+        let buffer = browser.New(env.Float32Array, Pairs * 4)
+        let views = []
+        for i in 0..=Pairs {
+            views.push(buffer.subarray(0, i * 4))
+        }
+        rows.push(browser.Object.{ buffer: buffer, views: views })
     }
     let rain = browser.New(env.Float64Array, Drops * 5)
     for i in 0..Drops {
@@ -39,7 +44,7 @@ func setup(s: browser.Value, device: browser.Value, config: browser.Value) {
         rain[i * 5 + 4] = sample(i, 4) / 4093
     }
     let impact = browser.Object.{ ticks: 0, drops: 0, landings: 0, overflow: 0, cells: field.width * field.height }
-    s.runoff = browser.Object.{ field: field, device: device, rain: rain, feet: browser.New(env.Uint8Array, 2 * s.walkers), buffer: buffer, views: views, stats: impact, tick: -1 }
+    s.runoff = browser.Object.{ field: field, device: device, rain: rain, feet: browser.New(env.Uint8Array, 2 * s.walkers), rows: rows, batch: [], stats: impact, tick: -1 }
     config.reflection.water = field
     config.reflection.strength = 2.43
 }
@@ -50,10 +55,11 @@ func push(r: browser.Value, x: f64, z: f64, radius: f64, delta: f64) {
         return
     }
     let at = r.count * 4
-    r.buffer[at] = x
-    r.buffer[at + 1] = z
-    r.buffer[at + 2] = radius
-    r.buffer[at + 3] = delta
+    let buffer = r.rows[r.batch.length].buffer
+    buffer[at] = x
+    buffer[at + 1] = z
+    buffer[at + 2] = radius
+    buffer[at + 3] = delta
     r.count += 1
 }
 
@@ -288,7 +294,7 @@ func footsteps(r: browser.Value, s: browser.Value) {
     }
 }
 
-func advance(r: browser.Value, enc: browser.Value, tick: f64) {
+func gather(r: browser.Value, tick: f64) {
     let rain = r.rain
     for i in 0..Drops {
         let p = i * 5
@@ -298,9 +304,7 @@ func advance(r: browser.Value, enc: browser.Value, tick: f64) {
             r.stats.drops += 1
         }
     }
-    water.step(r.field, enc, r.views[r.count])
-    r.tick = tick
-    r.stats.ticks += 1
+    r.batch.push(r.rows[r.batch.length].views[r.count])
     r.count = 0
 }
 
@@ -311,18 +315,17 @@ func encode(s: browser.Value, enc: browser.Value) {
     if tick == r.tick {
         return
     }
-    // On slower displays, advance the fixed clock for missed frames.
-    // A seek starts from the current surface without replaying the world.
+    // Rain follows the fixed clock. Foot contacts use only the current
+    // pose. Keep both in the scene encoder so its timer covers every tick.
     r.count = 0
-    if r.tick >= 0 && tick > r.tick + 1 && tick <= r.tick + 6 {
+    r.batch.length = 0
+    if r.tick >= 0 && tick > r.tick + 1 && tick <= r.tick + CatchUp {
         for i in (r.tick + 1)..tick {
-            let prior = r.device.createCommandEncoder()
-            advance(r, prior, i)
-            r.device.queue.submit([prior.finish()])
+            gather(r, i)
         }
     }
     let spray = r.spray
-    if tick < r.tick || tick > r.tick + 6 {
+    if tick < r.tick || tick > r.tick + CatchUp {
         r.feet.fill(0)
         if spray {
             spray.data.fill(0)
@@ -341,7 +344,10 @@ func encode(s: browser.Value, enc: browser.Value) {
             spray.dirty = false
         }
     }
-    advance(r, enc, tick)
+    gather(r, tick)
+    water.stepBatch(r.field, enc, r.batch)
+    r.tick = tick
+    r.stats.ticks += r.batch.length
 }
 
 @export("destroy")

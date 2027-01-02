@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `std.water.stepBatch` advances several simulation ticks in one WebGPU compute pass. Set [`batchTicks`](docs/WEB_AND_GFX3D.md#simulate-ripples-on-a-reflecting-plane) when creating the field. Dock 07 now includes all water ticks between draws in the measured frame.
+
 ## [0.26.0] - 2027-01-01
 
 ### Added
