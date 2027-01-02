@@ -1440,14 +1440,18 @@ func km_parse_body(src: []u8, block: u32) -> bool {
     return true
 }
 
+func km_clear_module() {
+    km_kernel_count = 0
+    km_name_used = 0
+}
+
 func km_parse_module(blob: []u8, src: []u8, allow_bf16: bool) -> bool {
+    km_clear_module()
     if g_ast_decl_count == 0 {
         return false
     }
     lw_init_syms(blob)
     km_par_sym = ast_find_sym(blob, "par_for_stmt")
-    km_kernel_count = 0
-    km_name_used = 0
     km_shadows_tanh = false
     var any_kernel = false
     for di in 0..g_ast_decl_count {
@@ -1467,33 +1471,40 @@ func km_parse_module(blob: []u8, src: []u8, allow_bf16: bool) -> bool {
     if !any_kernel && g_ast_attr_count != 0 {
         return false
     }
+    var parsed: u32
     for di in 0..g_ast_decl_count {
         if any_kernel {
             if ast_kind[di] != AST_DECL_FN || !km_has_kernel_attr(src, di) {
                 continue
             }
             if !km_only_kernel_attr(src, di) {
+                km_clear_module()
                 return false
             }
         } else {
             if ast_kind[di] != AST_DECL_FN || !ast_index_visible(di, sema_compute_cst_decl_start(di)) {
+                km_clear_module()
                 return false
             }
         }
-        if km_kernel_count >= KMaxKernels {
+        if parsed >= KMaxKernels {
+            km_clear_module()
             return false
         }
         let fn = ast_cst_node[di]
         if fl_child(fn, g_sym_uses_clause) != 0 {
+            km_clear_module()
             return false
         }
         let name = lw_next[lw_first[fn]]
         let params = lw_next[name]
         let block = lw_next[params]
         if fl_sym(name) != g_sym_identifier || fl_sym(params) != g_sym_param_list || block != lw_last[fn] {
+            km_clear_module()
             return false
         }
         if km_reserved_name(fl_text(src, name)) {
+            km_clear_module()
             return false
         }
         if lw_eq(src, name, "tanh") {
@@ -1502,31 +1513,41 @@ func km_parse_module(blob: []u8, src: []u8, allow_bf16: bool) -> bool {
         km_reset_work()
         kw_name_node = name
         if !km_parse_params(src, params) {
+            km_clear_module()
             return false
         }
         if kw_packed && !allow_bf16 {
+            km_clear_module()
             return false
         }
         if !km_parse_body(src, block) {
+            km_clear_module()
             return false
         }
         if kw_uses_bare_tanh && km_shadows_tanh {
+            km_clear_module()
             return false
         }
         let kname = fl_text(src, name)
         if kname.len > ((km_name_buf.len as u32) - km_name_used) as usize {
+            km_clear_module()
             return false
         }
-        km_name_off[km_kernel_count] = km_name_used
-        km_name_len[km_kernel_count] = kname.len as u32
+        km_name_off[parsed] = km_name_used
+        km_name_len[parsed] = kname.len as u32
         for bi in 0..kname.len {
             km_name_buf[km_name_used] = kname[bi]
             km_name_used += 1
         }
-        km_save_work(km_kernel_count)
-        km_kernel_count += 1
+        km_save_work(parsed)
+        parsed += 1
     }
-    return km_kernel_count > 0
+    if parsed == 0 {
+        km_clear_module()
+        return false
+    }
+    km_kernel_count = parsed
+    return true
 }
 
 // ── @kernel MIR verifier, optimizer, and read-only accessors ──────────────────
@@ -1699,20 +1720,37 @@ func km_verify_kernel() -> bool {
     guard muts == 1 && slices == kw_slice_count && scalars == kw_scalar_count else {
         return false
     }
+    var seen_slice: [16]bool
+    var seen_scalar: [16]bool
     for i in 0..kw_param_count {
         let pk = kw_param_kind[i]
         let slot = kw_param_slot[i]
         if km_param_is_slice(pk) {
-            if slot >= kw_slice_count {
+            if slot >= kw_slice_count || seen_slice[slot] {
                 return false
             }
+            seen_slice[slot] = true
         } else {
-            if slot == 0 || slot > kw_scalar_count {
+            if slot == 0 || slot > kw_scalar_count || seen_scalar[slot - 1u32] {
                 return false
             }
+            seen_scalar[slot - 1u32] = true
+        }
+    }
+    for s in 0..kw_slice_count {
+        if !seen_slice[s] {
+            return false
+        }
+    }
+    for s in 0..kw_scalar_count {
+        if !seen_scalar[s] {
+            return false
         }
     }
     guard kw_out_param < kw_param_count && km_param_is_mut(kw_param_kind[kw_out_param]) else {
+        return false
+    }
+    guard kw_slice_count > 0u32 && kw_param_slot[kw_out_param] == kw_slice_count - 1u32 else {
         return false
     }
     if kw_out_bf16 != km_param_is_bf16(kw_param_kind[kw_out_param]) {
@@ -1721,7 +1759,7 @@ func km_verify_kernel() -> bool {
     guard kw_store_stride >= 1u32 && kw_store_stride <= KMaxStride && kw_store_off < kw_store_stride else {
         return false
     }
-    guard kw_store_node < kw_node_count && kw_nodes[kw_store_node].ty == KTyF32 else {
+    guard kw_store_node < kw_node_count && kw_nodes[kw_store_node].ty == KTyF32 && km_dom_check(kw_node_count, kw_store_node) else {
         return false
     }
     // Verify balanced guard/branch ranges and proper nesting.
@@ -1791,12 +1829,28 @@ func km_verify_kernel() -> bool {
     return true
 }
 
-func km_compute_liveness() {
+func km_compute_liveness(dead_node: &[256]bool, scope_owner: &[256]u32) {
     for i in 0..kw_node_count {
         kw_live[i] = false
     }
     if kw_store_node < kw_node_count {
         kw_live[kw_store_node] = true
+    }
+    // Preserve reachable slice-load bounds checks as observable effects.
+    for i in 0..kw_node_count {
+        if dead_node[i] || kw_nodes[i].op != KELoadSlice {
+            continue
+        }
+        kw_live[i] = true
+        var owner = scope_owner[i]
+        var steps: u32
+        while owner != IR_NONE && owner < kw_node_count && steps < KMaxDepth {
+            if !dead_node[owner] {
+                kw_live[owner] = true
+            }
+            owner = scope_owner[owner]
+            steps += 1
+        }
     }
     var i = kw_node_count
     while i > 0 {
@@ -2027,13 +2081,29 @@ func km_try_fold_node(ni: u32) -> bool {
     return false
 }
 
-func km_try_alg_node(ni: u32, remap: &mut [256]u32) -> bool {
+func km_mark_dead_range(dead_node: &mut [256]bool, start: u32, end: u32) {
+    for j in start..end {
+        if j < KMaxNodes {
+            dead_node[j] = true
+        }
+    }
+}
+
+func km_try_alg_node(ni: u32, remap: &mut [256]u32, dead_node: &mut [256]bool) -> bool {
     let nd = kw_nodes[ni]
     let op = nd.op
     let gm = kw_sel_guard[ni]
     if op == KESelect {
         if kw_nodes[nd.a].op == KEConstBool {
-            let target = if kw_nodes[nd.a].a != 0u32 {
+            let take_then = kw_nodes[nd.a].a != 0u32
+            if gm == 1 {
+                if take_then {
+                    km_mark_dead_range(dead_node, kw_sel_f_start[ni], kw_sel_f_end[ni])
+                } else {
+                    km_mark_dead_range(dead_node, kw_sel_t_start[ni], kw_sel_t_end[ni])
+                }
+            }
+            let target = if take_then {
                 nd.b
             } else {
                 nd.c
@@ -2042,9 +2112,9 @@ func km_try_alg_node(ni: u32, remap: &mut [256]u32) -> bool {
             kw_sel_guard[ni] = 0
             return true
         }
-        if nd.b == nd.c {
+        // Only fold select(cond, x, x) when unguarded so branch bounds checks stay intact.
+        if gm == 0 && nd.b == nd.c {
             remap[ni] = nd.b
-            kw_sel_guard[ni] = 0
             return true
         }
         return false
@@ -2052,6 +2122,9 @@ func km_try_alg_node(ni: u32, remap: &mut [256]u32) -> bool {
     if op == KEAnd {
         if kw_nodes[nd.a].op == KEConstBool {
             if kw_nodes[nd.a].a == 0u32 {
+                if gm == 2 {
+                    km_mark_dead_range(dead_node, kw_sel_t_start[ni], kw_sel_t_end[ni])
+                }
                 kw_nodes[ni] = KNode.{ op: KEConstBool, ty: KTyBool, a: 0u32, b: 0, c: 0 }
             } else {
                 remap[ni] = nd.b
@@ -2078,6 +2151,9 @@ func km_try_alg_node(ni: u32, remap: &mut [256]u32) -> bool {
     if op == KEOr {
         if kw_nodes[nd.a].op == KEConstBool {
             if kw_nodes[nd.a].a != 0u32 {
+                if gm == 3 {
+                    km_mark_dead_range(dead_node, kw_sel_t_start[ni], kw_sel_t_end[ni])
+                }
                 kw_nodes[ni] = KNode.{ op: KEConstBool, ty: KTyBool, a: 1u32, b: 0, c: 0 }
             } else {
                 remap[ni] = nd.b
@@ -2234,19 +2310,21 @@ func km_compute_scopes(scope_owner: &mut [256]u32, scope_side: &mut [256]u8) {
     }
 }
 
-func km_optimize_kernel() {
+func km_optimize_kernel_ex(allow_fma: bool) {
     var remap: [256]u32
+    var dead_node: [256]bool
     var scope_owner: [256]u32
     var scope_side: [256]u8
     for i in 0..kw_node_count {
         remap[i] = i
+        dead_node[i] = false
     }
     var pass: u32
     while pass < 4 {
         var changed = false
         km_compute_scopes(&mut scope_owner, &mut scope_side)
         for ni in 0..kw_node_count {
-            if remap[ni] != ni {
+            if remap[ni] != ni || dead_node[ni] {
                 continue
             }
             let arity = km_op_arity(kw_nodes[ni].op)
@@ -2275,7 +2353,7 @@ func km_optimize_kernel() {
                 changed = true
                 continue
             }
-            if km_try_alg_node(ni, &mut remap) {
+            if km_try_alg_node(ni, &mut remap, &mut dead_node) {
                 changed = true
                 continue
             }
@@ -2283,7 +2361,7 @@ func km_optimize_kernel() {
             let nd = kw_nodes[ni]
             if kw_sel_guard[ni] == 0 && km_op_is_pure(nd.op) {
                 for j in 0..ni {
-                    if remap[j] != j || kw_sel_guard[j] != 0 {
+                    if remap[j] != j || dead_node[j] || kw_sel_guard[j] != 0 {
                         continue
                     }
                     if scope_owner[j] != scope_owner[ni] || scope_side[j] != scope_side[ni] {
@@ -2307,44 +2385,47 @@ func km_optimize_kernel() {
         }
         pass += 1
     }
-    km_compute_liveness()
-    // Single-use FMA contraction on live nodes: a*b + c or c + a*b -> fma(a, b, c).
-    var use_count: [256]u32
-    for i in 0..kw_node_count {
-        use_count[i] = 0
+    km_compute_scopes(&mut scope_owner, &mut scope_side)
+    km_compute_liveness(&dead_node, &scope_owner)
+    // Optional single-use FMA contraction (disabled by default to preserve strict IEEE-754 rounding).
+    if allow_fma {
+        var use_count: [256]u32
+        for i in 0..kw_node_count {
+            use_count[i] = 0
+        }
+        if kw_store_node < kw_node_count {
+            use_count[kw_store_node] += 1
+        }
+        for i in 0..kw_node_count {
+            if !kw_live[i] {
+                continue
+            }
+            let nd = kw_nodes[i]
+            let arity = km_op_arity(nd.op)
+            if arity >= 1 && nd.a < kw_node_count {
+                use_count[nd.a] += 1
+            }
+            if arity >= 2 && nd.b < kw_node_count {
+                use_count[nd.b] += 1
+            }
+            if arity >= 3 && nd.c < kw_node_count {
+                use_count[nd.c] += 1
+            }
+        }
+        for ni in 0..kw_node_count {
+            if !kw_live[ni] || kw_nodes[ni].op != KEAdd || kw_sel_guard[ni] != 0 {
+                continue
+            }
+            let l = kw_nodes[ni].a
+            let r = kw_nodes[ni].b
+            if kw_nodes[l].op == KEMul && kw_sel_guard[l] == 0 && use_count[l] == 1u32 {
+                kw_nodes[ni] = KNode.{ op: KEFma, ty: KTyF32, a: kw_nodes[l].a, b: kw_nodes[l].b, c: r }
+            } else if kw_nodes[r].op == KEMul && kw_sel_guard[r] == 0 && use_count[r] == 1u32 {
+                kw_nodes[ni] = KNode.{ op: KEFma, ty: KTyF32, a: kw_nodes[r].a, b: kw_nodes[r].b, c: l }
+            }
+        }
+        km_compute_liveness(&dead_node, &scope_owner)
     }
-    if kw_store_node < kw_node_count {
-        use_count[kw_store_node] += 1
-    }
-    for i in 0..kw_node_count {
-        if !kw_live[i] {
-            continue
-        }
-        let nd = kw_nodes[i]
-        let arity = km_op_arity(nd.op)
-        if arity >= 1 && nd.a < kw_node_count {
-            use_count[nd.a] += 1
-        }
-        if arity >= 2 && nd.b < kw_node_count {
-            use_count[nd.b] += 1
-        }
-        if arity >= 3 && nd.c < kw_node_count {
-            use_count[nd.c] += 1
-        }
-    }
-    for ni in 0..kw_node_count {
-        if !kw_live[ni] || kw_nodes[ni].op != KEAdd || kw_sel_guard[ni] != 0 {
-            continue
-        }
-        let l = kw_nodes[ni].a
-        let r = kw_nodes[ni].b
-        if kw_nodes[l].op == KEMul && kw_sel_guard[l] == 0 && use_count[l] == 1u32 {
-            kw_nodes[ni] = KNode.{ op: KEFma, ty: KTyF32, a: kw_nodes[l].a, b: kw_nodes[l].b, c: r }
-        } else if kw_nodes[r].op == KEMul && kw_sel_guard[r] == 0 && use_count[r] == 1u32 {
-            kw_nodes[ni] = KNode.{ op: KEFma, ty: KTyF32, a: kw_nodes[r].a, b: kw_nodes[r].b, c: l }
-        }
-    }
-    km_compute_liveness()
     // Tighten backend capability flags from live nodes.
     kw_has_stride = kw_store_stride > 1u32
     kw_uses_u32_div = false
@@ -2367,7 +2448,12 @@ func km_optimize_kernel() {
     }
 }
 
+func km_optimize_kernel() {
+    km_optimize_kernel_ex(false)
+}
+
 func KernelParseModule(blob: []u8, raw: []u8, allow_bf16: bool) -> bool {
+    km_clear_module()
     guard blob.len > 0 && gtsv3_load(blob) == 0 else {
         return false
     }
@@ -2391,15 +2477,18 @@ func KernelParseModule(blob: []u8, raw: []u8, allow_bf16: bool) -> bool {
         return false
     }
     if !km_parse_module(blob, src, allow_bf16) {
+        km_clear_module()
         return false
     }
     for ki in 0..km_kernel_count {
         km_load_work(ki)
         if !km_verify_kernel() {
+            km_clear_module()
             return false
         }
         km_optimize_kernel()
         if !km_verify_kernel() {
+            km_clear_module()
             return false
         }
         km_save_work(ki)
@@ -5027,15 +5116,18 @@ func kernel_emit_module(blob: []u8, src: []u8, target: str) -> u32 {
     }
     let allow_bf16 = target == "ptx" || target == "metal"
     if !km_parse_module(blob, src, allow_bf16) {
+        km_clear_module()
         return 0
     }
     for ki in 0..km_kernel_count {
         km_load_work(ki)
         if !km_verify_kernel() {
+            km_clear_module()
             return 0
         }
         km_optimize_kernel()
         if !km_verify_kernel() {
+            km_clear_module()
             return 0
         }
         km_save_work(ki)
