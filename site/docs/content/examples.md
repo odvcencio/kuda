@@ -2,7 +2,7 @@
 
 [[toc]]
 
-Every example below runs with zero third-party dependencies using the standalone `kuda` compiler. Start immediately in your browser with the 13 interactive playground presets, or clone the repository and run the full programs across CLI/systems, formal verification, scientific/SIMD computing, browser 3D/OpenPBR, Selena shaders, and `.kdm` markup.
+Every example below runs with zero third-party dependencies using the standalone `kuda` compiler. Start immediately in your browser with the **16** interactive playground presets, or clone the repository and run the full programs across CLI/systems, formal verification, cryptographic verification, scientific/SIMD computing, `@kernel`/`@grad`, browser 3D/OpenPBR, Selena shaders, and `.kdm` markup.
 
 ## Interactive playground presets
 
@@ -23,6 +23,9 @@ Open any preset directly in the browser playground — no local install required
 | 11 | `verify-invariants` | Quorum one-vote-per-term rule proved by `kuda verify` | [`/playground?preset=verify-invariants`](/playground?preset=verify-invariants) |
 | 12 | `signed-session` | `std.web` signed session cookies + `std.json` encoding | [`/playground?preset=signed-session`](/playground?preset=signed-session) |
 | 13 | `wasm-simd-kernel` | Fixed `[8]f32` loop for native & zero-import `wasm32` `simd128` | [`/playground?preset=wasm-simd-kernel`](/playground?preset=wasm-simd-kernel) |
+| 14 | `grad-autodiff` | Compile-time MIR `@grad`, `@grad_of`, and `@value_and_grad` (`#670`) | [`/playground?preset=grad-autodiff`](/playground?preset=grad-autodiff) |
+| 15 | `strict-contracts` | `@requires`/`@ensures` scalar fragment verified with `kuda verify --strict` (`#712`) | [`/playground?preset=strict-contracts`](/playground?preset=strict-contracts) |
+| 16 | `interval-transcendentals` | Certified `std.sci` `Interval64` transcendentals (`IvExp`, `IvLog`, `IvSin`, `IvCos`, `#713`) | [`/playground?preset=interval-transcendentals`](/playground?preset=interval-transcendentals) |
 
 ## CLI & systems
 
@@ -47,7 +50,7 @@ Run commands from the repository root:
 | Example | What it shows | Command |
 | --- | --- | --- |
 | [`verify_wal.kd`](https://github.com/odvcencio/kuda/blob/main/examples/verify_wal.kd) | Hermetic `memfs.faulty` + `simclock.virtual` WAL crash-recovery `verify` proofs | `kuda verify examples/verify_wal.kd` |
-| [`lrat/`](https://github.com/odvcencio/kuda/tree/main/examples/lrat) | Zero-alloc DIMACS CNF / LRAT unsatisfiability proof checker built with `--seal=strict --facts` | See [`examples/lrat/README.md`](https://github.com/odvcencio/kuda/blob/main/examples/lrat/README.md) |
+| [`lrat/`](https://github.com/odvcencio/kuda/tree/main/examples/lrat) | Zero-alloc DIMACS CNF / LRAT checker (`--seal=strict --facts --stats`: `17,104 B`, `218.65 MB/s`, `4,728 KiB` RSS) | See [`examples/lrat/README.md`](https://github.com/odvcencio/kuda/blob/main/examples/lrat/README.md) |
 | [`verified_checkout.kdm`](https://github.com/odvcencio/kuda/blob/main/examples/verified_checkout.kdm) | `.kdm` `@island` syntax example (island contracts are not checked by `kuda verify` today) | `kuda check` (inside a package) |
 
 ## Scientific computing & portable SIMD
@@ -94,6 +97,8 @@ Explore [`examples/selena/`](https://github.com/odvcencio/kuda/tree/main/example
 kuda test examples/selena/graph
 kuda selena --plan examples/selena/graph/scene.sel
 ```
+
+Also see the [Cryptographic verification](/docs/crypto-verification) chapter (`scripts/test_kudac_wycheproof.kd` `1,977/1,977`, `scripts/test_kudac_crypto_diff.kd` `168/168`), [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff) (`@kernel`, `@grad`), and [Fast builds & distribution](/docs/fast-builds-and-distribution) (`kuda run bench/flagship -- /abs/path/to/kuda`).
 
 ## `.kdm` markup
 

@@ -2,7 +2,7 @@
 
 [[toc]]
 
-`kuda verify` looks for input that breaks your program, before you run it. This program builds and prints the right answer, but two of its functions fail for other arguments:
+`kuda verify` looks for input that breaks your program, before you run it. Pass `--strict` (`#712`) to fail closed with exit status `1` on **any** `UNPROVEN` obligation (including under locked `kuda.toml`), emitting seal-compatible `"status":"FAIL"`/`"PROVED"` JSON. This program builds and prints the right answer, but two of its functions fail for other arguments:
 
 ```kuda
 pkg main
@@ -340,13 +340,13 @@ func withdraw(balance: u64, amount: u64) -> u64 {
 }
 ```
 
-`kuda verify` statically checks `@ensures` postconditions across reachable return paths and call-site `@requires` preconditions on top-level non-generic functions over integer types (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`) and `bool`. It reports `PROVED`, `COUNTEREXAMPLE` (exit status `1`), or `UNPROVEN` (exit status `0`) when a contract or path leaves the decidable fragment (division, remainder, loops, `match`, references, generics, `impl` methods, or arbitrary calls). Unlike contracts, an `UNPROVEN` `verify` block still exits `1`.
+`kuda verify` statically checks `@ensures` postconditions across reachable return paths and call-site `@requires` preconditions on top-level non-generic functions over integer types (`u8`–`u64`, `usize`, `i8`–`i64`, `isize`) and `bool`. It reports `PROVED`, `COUNTEREXAMPLE` (exit status `1`), or `UNPROVEN` (exit status `0` by default, or exit status **`1`** under `kuda verify --strict`, `#712`) when a contract or path leaves the decidable fragment (division, remainder, loops, `match`, references, generics, `impl` methods, or arbitrary calls). Unlike default contracts, an `UNPROVEN` `verify` block always exits `1`.
 
 :::warning
-`kuda check` and `kuda build` check contract names and types (`KD2601`), but do not enforce `@requires` or `@ensures` at compile time or run time. Only `kuda verify` checks them statically within the decidable fragment above. Use `guard` or `assert` for a rule that must hold at run time.
+`kuda check` and `kuda build` check contract names and types (`KD2601`), but do not enforce `@requires` or `@ensures` at compile time or run time. Only `kuda verify` checks them statically within the decidable fragment above — pass `--strict` in CI so `UNPROVEN` never slips past. Use `guard` or `assert` for a rule that must hold at run time.
 :::
 
-On a generic type, `@requires(N >= 1)` is checked at each use (`KD2906`).
+Try the interactive contract example in [Playground preset `strict-contracts`](/playground?preset=strict-contracts) once presets ship. On a generic type, `@requires(N >= 1)` is checked at each use (`KD2906`).
 
 ## Check the order of steps in a handler
 
@@ -412,17 +412,17 @@ kuda verify-receipt --require-signed --pubkey "$TRUSTED_PUBLIC_KEY" --require-fa
 ```
 
 - `--require-facts` opens `<binary>.facts.json`, refuses symbolic links or races (checking `/proc/self/fd/<fd>` `(dev, ino)` identity), enforces the 16 MiB size cap, and verifies every byte against `facts_sha256`.
-- `--require-proof` (or `--proof <path>` for a detached file) validates the proof verdict file against `proof_sha256` embedded in `.kuda.seal`, using the same `/proc/self/fd/<fd>` anti-swap check (4 MiB cap) and strict RFC 8259 JSON parsing. It establishes that the supplied verdict matches the receipt digest and reports a passing verdict; it does not independently prove that the verdict was generated from the executable's source.
+- `--require-proof` (or `--proof <path>` for a detached file) validates the proof verdict file against `proof_sha256` embedded in `.kuda.seal`, using the same `/proc/self/fd/<fd>` anti-swap check (4 MiB cap) and strict RFC 8259 JSON parsing. Builds use binary-last 4-file staging (`.proof.json` → `.facts.json` → `.seal.json` → binary) with rollback on detected errors; an abrupt interruption mid-rename can still leave mismatched sidecars. This establishes that the supplied verdict matches the receipt digest and reports a passing verdict; it does not independently prove that the verdict was generated from the executable's source.
 - For any function where `mir` is `false`, `--facts` emits `mir_fallback` naming the reason (`direct_flag`, `direct_vector`, `"a stack limit or an assertion of the program"`, or the MIR refusal reason).
 
-For independent unsatisfiability checking, [`examples/lrat`](https://github.com/odvcencio/kuda/tree/main/examples/lrat) is a sealed, pure-Kuda LRAT proof checker that accepts a DIMACS CNF formula and a solver certificate on standard input, deriving the empty clause before accepting.
+For independent unsatisfiability checking, [`examples/lrat`](https://github.com/odvcencio/kuda/tree/main/examples/lrat) is a sealed, pure-Kuda LRAT proof checker (`17,104 B` ELF, `218.65 MB/s` streaming throughput, `4,728 KiB` peak RSS, `65,540 / 262,144` live clauses with `--stats` in `bench/flagship`) that accepts a DIMACS CNF formula and a solver certificate on standard input, deriving the empty clause before accepting.
 
 ## Use it in a script
 
 `kuda verify .` reports on every file of the package in this folder (and skips `*_test.kd` — keep `verify` blocks beside production code or in `*_verify.kd`, enforced by `KD7021` under `kuda lint --strict`). `kuda verify cart.kd` reports on that file only, and reads the other files of the package if it uses their names.
 
-`kuda verify` ends with status 0 when it found nothing and 1 when it found something. `--json` prints the same as data:
+`kuda verify` ends with status 0 when it found nothing and 1 on any counterexample (or any `UNPROVEN` obligation with `--strict`). `--json` prints seal-compatible `"status":"PROVED"` / `"status":"FAIL"` data, and MCP `kuda_verify` includes `contracts` (`div_non_zero`, `slice_bounds`):
 
 ```sh
-kuda verify --json main.kd
+kuda verify --strict --json main.kd
 ```

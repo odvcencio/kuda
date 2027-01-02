@@ -8,7 +8,8 @@ Kuda renders natively across Linux, macOS, and Windows with zero CGo, zero `dlop
 
 | Platform | Window & software path | GPU presentation path | Linking & flags |
 | --- | --- | --- | --- |
-| `linux/amd64` | [`std.window`](/api/std.window) speaks core X11 wire protocol directly over `/tmp/.X11-unix/X<display>` (XRGB8888 top-down pixels; reads `MIT-MAGIC-COOKIE-1` when present) | `gpu.present_spirv` presents a compute dispatch through an XCB Vulkan swapchain (`libxcb.so.1` linked only when window APIs are used) | Default build for X11; `--direct-display` swaps in the Vulkan console/headless runtime |
+| `linux/amd64` | [`std.window`](/api/std.window) speaks core X11 wire protocol directly over `/tmp/.X11-unix/X<display>` (XRGB8888 top-down pixels, live X11 resize & Linux gamepad `#560`; reads `MIT-MAGIC-COOKIE-1` when present) | `gpu.present_spirv` presents a compute dispatch through an XCB Vulkan swapchain (`libxcb.so.1` linked only when window APIs are used) | Default build for X11; `--wayland-display` (`#722`) or `--direct-display` swap in Wayland or console/headless Vulkan runtimes |
+| `linux/amd64` (`--wayland-display`) | Native Wayland surface (`#722`) | Pure-GPU Wayland Vulkan WSI swapchain | `kuda build --wayland-display -o viewer viewer.kd` |
 | `linux/amd64` (`--direct-display`) | Unavailable (`Window.Present` is disabled in this mode) | `VK_KHR_display` on the active foreground Linux virtual console, or `VK_EXT_headless_surface` for hidden windows | `kuda build --direct-display -o viewer viewer.kd` (only the Vulkan loader is required) |
 | `darwin/arm64` | Native Cocoa/Metal layer window via `selena.OpenGraphWindow` / `OpenGraphWindowMode` | Full multi-pass Selena graphs via `OpenWindowGraph`, `SubmitGraph`, `ResizeGraph`, plus standalone `selena.DispatchCompute` | Built-in Metal backend; `PollDesktopWindow` for full desktop input |
 | `windows/amd64` | [`std.window`](/api/std.window) via Win32 GDI (XRGB8888 pixel buffers, keyboard/mouse/gamepad/pen input) | `window.accelerate()` + `window.overlay(vertices, indices)` for straight-alpha indexed triangles over an accelerated 3D scene | Built-in PE32+ Win32 runtime (also `window.mesh`, `scene`, `draw`, `blit`, `flip`, `finish`, `drop`, `readback`) |
@@ -140,6 +141,7 @@ Communicate over framed pipes using `WriteFrame` / `ReadFrame` in the supervisor
 ## Related chapters
 
 - [3D scenes hub](/docs/scene3d) — Kuda's 3D stack overview
+- [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff) — cross-GPU `@kernel` lowering (`ptx|wgsl|metal|spirv`), Vulkan uniform slot `S`, Metal BF16/`_Params`, and `@grad`
 - [Selena pass graphs](/docs/selena-graphs) — writing graphs that run on both WebGPU and Metal
 - [Architecture invariants](/docs/architecture-invariants) — `KD7001` coarse `/gpu` boundary rules
 - [Cells and sealing](/docs/cells-and-sealing) — sandboxing workers on Linux, macOS, and Windows

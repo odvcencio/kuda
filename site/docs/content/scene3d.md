@@ -6,7 +6,7 @@ Kuda owns its entire zero-dependency 3D rendering stack — scene composition, c
 
 Try [Parallax](/scene3d) in a browser with WebGPU. Kuda builds and renders the scene with Selena shaders and WebGPU, and the site's HTTP server streams the geometry bank bytes as you move the camera. Select **Lens**, wait for the image to settle, then tap a ray to focus. **Save EXR** exports the linear image before tone mapping.
 
-You can also open the [standalone player](/selena/index.html), try [1,048,576 instances](/selena/wide.html), or explore the [four KGPU demos](/scene3d/classic).
+You can also open the [standalone player](/selena/index.html), try [1,048,576 instances](/selena/wide.html), explore the [four KGPU demos](/scene3d/classic), or run the five live 1440p WebGPU benchmarks (**Dock 07**, **High Pass**, **Whitecaps**, **Cut Glass**, and **Tidal Lock**) — post-`v0.26.0` on `origin/main` (`fb025dea` / `#733` and `1abb4dc8` / `#734`), all five support downloadable WebGPU pass `pprof` profiles inspected with `kuda pprof top --focus NAME`.
 
 ## Handbook roadmap
 

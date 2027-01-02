@@ -2,7 +2,7 @@
 
 [[toc]]
 
-[`std.sci`](/api/std.sci) provides zero-allocation, deterministic numerical building blocks that compile cleanly to native CPUs and freestanding `wasm32`: outward-rounded IEEE-754 interval arithmetic (`Interval64` / `Interval32`), strided multidimensional views (`View2DF64` / `View2DF32` / `View3DF64`), fixed-capacity reverse-mode automatic differentiation (`GradTape64`), FFT/resampling/statistics, and TurboQuant vector quantization primitives. For GPU compute, Kuda compiles `par for` kernels to NVIDIA PTX (`--target=ptx`) and ships ready-made PTX and Metal shader generators under `scripts/`.
+[`std.sci`](/api/std.sci) provides zero-allocation, deterministic numerical building blocks that compile cleanly to native CPUs and freestanding `wasm32`: outward-rounded IEEE-754 interval arithmetic (`Interval64` / `Interval32`) with certified transcendentals (`IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, `IvPow`, `#713`), strided multidimensional views (`View2DF64` / `View2DF32` / `View3DF64`), fixed-capacity reverse-mode automatic differentiation (`GradTape64`), FFT/resampling/statistics, and TurboQuant vector quantization primitives. For compile-time MIR autodiff (`@grad`/`@grad_of`/`@value_and_grad`) and portable cross-GPU `@kernel` lowering (`--target=ptx|wgsl|metal|spirv`), see [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff).
 
 For a step-by-step walkthrough with tests and proofs, see the [Scientific & SIMD cookbook](/docs/cookbook-sci-simd) and [SIMD and math](/docs/simd-and-math).
 
@@ -12,7 +12,10 @@ Interval arithmetic tracks guaranteed lower and upper bounds across floating-poi
 
 - **Constructors & predicates:** `IvEmpty`, `IvEntire`, `IvPoint`, `IvRange`, `IvIsEmpty`, `IvContains`, `IvOverlaps`, `IvIsFinite`, `IvWidth`, `IvMid`, `IvRad`
 - **Arithmetic & lattice ops:** `IvAdd`, `IvSub`, `IvNeg`, `IvAbs`, `IvMul`, `IvSqr`, `IvDiv`, `IvSqrt`, `IvHull`, `IvIntersect`
+- **Certified transcendentals (`#713`):** `IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, `IvPow` (verified in `scripts/test_sci_intervals.kd` against 120-digit reference tables, including extrema crossings and `linux/arm64` cross-build checks)
 - **Single-precision mirrors:** `Iv32Empty`, `Iv32Entire`, `Iv32Point`, `Iv32Range`, `Iv32IsEmpty`, `Iv32Add`, `Iv32Sub`, `Iv32Mul`, `Iv32Div`, `Iv32Sqrt`
+
+Try the certified transcendentals interactively in [Playground preset `interval-transcendentals`](/playground?preset=interval-transcendentals) once presets ship.
 
 Because outward rounding is computed purely in IEEE-754 arithmetic without touching global MXCSR/FPCR rounding-mode registers, bounds are identical across `amd64`, `arm64`, and `wasm32`.
 
@@ -144,7 +147,7 @@ kuda build --target=wasm32 examples/verified_simd/main.kd /tmp/verified_simd.was
 ```
 
 :::note
-Explicit `Vec<T, N>` SIMD types are **native-only** today. For portable 3-way SIMD that lowers to `wasm32` `simd128` (`0xFD` ops) as well as native AVX2/NEON, write plain fixed-size elementwise `[M]f32` loops (as in [verified_simd](/docs/cookbook-sci-simd) and [Playground preset `wasm-simd-kernel`](/playground?preset=wasm-simd-kernel)).
+As of `#631`, explicit `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` types lower directly to `wasm32` `simd128` (`0xfd`) instructions alongside plain fixed-size elementwise `[M]f32` loops (as in [verified_simd](/docs/cookbook-sci-simd) and [Playground preset `wasm-simd-kernel`](/playground?preset=wasm-simd-kernel)). Other vector shapes (`KD2410`), masks, integer vector division, and shuffle are rejected.
 :::
 
 See [docs/EOS_AND_TURBOQUANT.md](https://github.com/odvcencio/kuda/blob/main/docs/EOS_AND_TURBOQUANT.md) and [docs/NATIVE.md](https://github.com/odvcencio/kuda/blob/main/docs/NATIVE.md) for PTX entry-point conventions.

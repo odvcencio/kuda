@@ -73,7 +73,7 @@ Key behavior to remember:
 
 ## Profile WebGPU render and compute passes
 
-Try the [Dock 07 GPU profile](https://kuda.m31labs.dev/bench/?dock&story&pprof&varied&seed=413&caustics&gpuBudgetMs=6.5). Select **Save pprof** after 54 seconds, then run `kuda pprof top --focus "Oil grade" dock-07.pb.gz` to rank the passes for one shot. To check frame pacing, repeat the benchmark without profiling.
+Try the [Dock 07 GPU profile](https://kuda.m31labs.dev/bench/?dock&story&pprof&varied&seed=413&caustics&gpuBudgetMs=6.5) — all five 1440p WebGPU browser benchmarks (`Dock 07`, `High Pass`, `Whitecaps`, `Cut Glass`, and `Tidal Lock`) expose opt-in WebGPU pass `pprof` downloads (`#733`, `#734`). Select **Save pprof** after 54 seconds (or click **Profile GPU** on a timed live result), then run `kuda pprof top --focus "Oil grade" dock-07.pb.gz` to rank the passes for one shot. To check frame pacing, repeat the benchmark without profiling.
 
 Request `timestamp-query` when you create the WebGPU device. Check `adapter.features.has("timestamp-query")` first. If it returns false, keep drawing without profiling. The browser also needs `CompressionStream` for gzip.
 

@@ -133,11 +133,13 @@ cmp dist/k2 dist/k3
 
 ### Cross-compiling the compiler and running suites
 
-Repeat the final build with `--platform=linux/arm64`, `--platform=darwin/arm64`, or `--platform=windows/amd64`. Run all release test suites in parallel via:
+Repeat the final build with `--platform=linux/arm64`, `--platform=darwin/arm64`, or `--platform=windows/amd64` (**97.6%** MIR codegen, `#726`). Release `v0.26.0` (`d92f08a8`) passed **110 / 110** release suites and **5 / 5** green live multi-OS CI jobs (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `darwin_tasks & win-bootstrap`). Run all release test suites in parallel via:
 
 ```sh
 kuda run scripts/run_suites.kd -- /abs/path/to/kuda
 ```
+
+See [Fast builds & distribution](/docs/fast-builds-and-distribution) for `package_selfhost_native.kd --all-platforms`, `kuda-selfhost-windows-amd64.zip`, Debian `.deb`, Homebrew, WinGet 1.6, and `Dockerfile.scratch`.
 
 :::note
 A fixed point proves deterministic self-reproduction, not absence of bugs — a compiler can faithfully reproduce a bug or propagate a compromised seed. Always verify seed provenance and run the behavior suites alongside the SHA-256 check.

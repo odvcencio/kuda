@@ -87,7 +87,7 @@ Open the interactive version in the [Playground (`/playground?preset=sci-interva
 ## Part 2: portable 3-way SIMD (`native` + `wasm32` `simd128`)
 
 :::note
-Explicit `Vec<T, N>` SIMD types (like `Vec<f32, 4>` in [SIMD and math](/docs/simd-and-math)) are **native-only** today. To compile **one source file** to native AVX2/NEON **and** freestanding `wasm32` `simd128` (`0xFD` ops), write plain fixed-size elementwise `[M]f32` loops.
+As of `#631`, explicit `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` lower to freestanding `wasm32` `simd128` (`0xfd`) instructions alongside plain fixed-size elementwise `[M]f32` loops. Other vector shapes (`KD2410`), vector masks, integer vector division, and shuffle are rejected on `wasm32`. For compile-time MIR `@grad` autodiff, see [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff).
 :::
 
 ### Step 1: write the elementwise kernel and scalar reference
@@ -180,7 +180,7 @@ Also inspect retained bounds checks and stack budget with `kuda facts examples/v
 | Symptom | Cause & fix |
 | --- | --- |
 | `kuda verify` misses your `verify` block | It sits inside `*_test.kd` (`KD7021`). Move it beside production code or into `*_verify.kd`. |
-| `wasm32` build fails on `Vec<f32, 4>` | Explicit `Vec<T, N>` is native-only today. Switch to a fixed-size `[M]f32` elementwise loop. |
+| `wasm32` build fails on `Vec<T, N>` | Only `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` lower to `simd128` (`#631`). Use one of those shapes or a fixed-size `[M]f32` loop. |
 | `wasm32` build fails with host-import error | Separate pure math (`kernel.kd`, zero `uses`) from CLI `println` / `fs.*` code (`main.kd`). |
 | `GradTape64` returns all zeros | Tape capacity (`TapeCap`) overflowed and `tape.full` latched `true`. Split the graph or check `!tape.full`. |
 | `KD7015` / `KD7019` under `kuda lint --strict` | Replace `x = x + y` with `x += y`, and `var total: f32 = 0.0` with `var total: f32`. |

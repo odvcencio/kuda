@@ -31,7 +31,7 @@ The **target** says what kind of thing you get. `kuda targets` prints the list.
 | `wasm32` | Functions and data with no host I/O | A WebAssembly module |
 | `browser` | A file or package directory (uses `x.browser` or scene modules) | One ES module JavaScript file (up to 1 MiB) |
 | `gopkg` | One file with numeric functions | A Go source file |
-| `ptx` | One file with loops over lists | Code for NVIDIA GPUs |
+| `ptx`, `wgsl`, `metal`, `spirv` | A pure pointwise `@kernel` function (`#668`, `#714`) | NVIDIA PTX 6.5, WebGPU WGSL, Apple Metal, or Vulkan 1.3 binary SPIR-V ([guide](/docs/portable-gpu-and-autodiff)) |
 | `webgpu` | A graph of Selena shaders | An HTML page that draws with WebGPU |
 
 `native` is the default. It is the only target with files, the network and all `std` modules. Leave out the `--target=bin` that you may find in older commands: it was retired, and `native` took its place.
@@ -45,7 +45,7 @@ The **platform** is the system and the processor that a native program runs on:
 | `linux/amd64` | This is the default, and it has everything |
 | `linux/arm64` | `--io=uring`, `--pprof` |
 | `darwin/arm64` (macOS) | `--seal`, `--io=uring`, `--instrument`, `--pprof`. `--tape` only plays a recording |
-| `windows/amd64` | `--seal`, `--io=uring`, `--tape`, `--facts`, `--instrument`, `--pprof` |
+| `windows/amd64` | **97.6%** MIR codegen (`5,908 / 6,050` funcs, `#726`), 4-target `.kfc`/`--jobs`, `readlink` `sys_89` (`#714`), 32 MiB `PEImports` (`#716`). Unsupported: `--seal`, `--io=uring`, `--tape`, `--facts`, `--instrument`, `--pprof` |
 
 When you ask for an option that the platform does not have, the build stops and names it. A program for Windows can use tasks and channels, open a window and play sound: [the compiler's manual](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#build-for-windows) lists what differs from Linux. The files for macOS carry a signature without the name of a developer. To publish a program for macOS, sign it with your own.
 
@@ -75,9 +75,10 @@ kuda cell-run ./hello
 | `--seal-rw=/srv/out` | With `--seal`: opens files for reading and writing only below this folder. The path starts with `/` |
 | `--seal-deny=name,...` | Refuses these system calls too |
 | `--facts` | With `--seal`: writes `<binary>.facts.json` and records its SHA-256 digest in the receipt |
+| `--wayland-display` | On Linux: pure-GPU Wayland Vulkan WSI display backend (`#722`) |
 | `--direct-display` | On `linux/amd64` with `/window:rw` and `/gpu:rw`: uses `VK_KHR_display` or headless Vulkan instead of X11/XCB |
 
-The seal manifest is also written to `hello.seal.json`, and signed proof-carrying receipts can be verified with `kuda verify-receipt --require-signed --pubkey <hex> --require-facts --require-proof ./hello` (ML-DSA-65). For multi-OS release archives on Linux, `scripts/package_selfhost_native.kd --all-platforms` cross-builds and packages `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` with binary header checks and `SHA256SUMS`. `--seal` needs Linux 6.2 or later. On an older kernel the program ends with status 71 before `main` starts. A program that makes a call outside the list is killed, and the shell shows status 159. A sealed program for `linux/arm64` builds too, but the project's tests check only its file and do not run it.
+The seal manifest is also written to `hello.seal.json`, and signed proof-carrying receipts can be verified with `kuda verify-receipt --require-signed --pubkey <hex> --require-facts --require-proof ./hello` (ML-DSA-65). For multi-OS release archives on Linux, `scripts/package_selfhost_native.kd --all-platforms` cross-builds and packages `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` (including the pure-Kuda `kuda-selfhost-windows-amd64.zip` PKZIP archive, `#724`) with binary header checks and `SHA256SUMS`. See [Fast builds & distribution](/docs/fast-builds-and-distribution) for `.deb`, Homebrew, WinGet 1.6, and `Dockerfile.scratch`. `--seal` needs Linux 6.2 or later. On an older kernel the program ends with status 71 before `main` starts. A program that makes a call outside the list is killed, and the shell shows status 159. A sealed program for `linux/arm64` builds too, but the project's tests check only its file and do not run it.
 
 On macOS arm64 and Windows amd64, where Linux ELF seals do not exist, `std.cell.SpawnPinned` supervises workers by comparing the worker binary on disk against trusted bytes embedded with `@embed_bytes`, launching inside `sandbox-exec` (macOS) or an AppContainer job object (Windows). See [CELLS_RUNTIME.md](https://github.com/odvcencio/kuda/blob/main/docs/CELLS_RUNTIME.md#pinned-desktop-workers).
 
@@ -190,13 +191,14 @@ kuda build --target=gopkg sum.kd kernels.go
 
 The function `Sum` from above becomes `func Sum(l0 []float32) float32` in the package `kernels`. This target takes less than `wasm32`: numbers, lists and structs, but no methods, no references such as `&T`, no `std` modules and no capabilities. Put the file into a folder of your Go module and import it as usual.
 
-## GPU code for NVIDIA cards
+## GPU code with `@kernel` (`ptx`, `wgsl`, `metal`, `spirv`)
 
-The target `ptx` turns a loop over lists into an entry that runs on a GPU, one thread for each element:
+Mark a pure pointwise function with `@kernel` to compile the same `par for` loop across NVIDIA PTX 6.5 (`sm_75`+), WebGPU WGSL, Apple Metal Shading Language, and Vulkan 1.3 binary SPIR-V (`#668`, `#714`), or run it directly on the native CPU as a scalar reference:
 
-```kuda
+```kuda no_check
 pkg maps
 
+@kernel
 func residual(dst: []mut f32, delta: []f32) {
     par for i in 0..dst.len {
         dst[i] += delta[i]
@@ -205,8 +207,13 @@ func residual(dst: []mut f32, delta: []f32) {
 ```
 
 ```sh
-kuda build --target=ptx maps.kd maps.ptx
+kuda build --target=ptx   maps.kd maps.ptx
+kuda build --target=wgsl  maps.kd maps.wgsl
+kuda build --target=metal maps.kd maps.metal
+kuda build --target=spirv maps.kd maps.spv
 ```
+
+See [Portable GPU & autodiff](/docs/portable-gpu-and-autodiff) for Vulkan uniform binding slot `S`, Metal `_Params` at `buffer(2S)` and BF16 stride-2 slices, and current silicon-dispatch verification status.
 
 The file has the format PTX 6.5 for `sm_75` and later. You can build it on a machine without a GPU, and a host program loads it through the CUDA driver. Give the entry one pointer for each list, in the order of the parameters, and then the number of elements.
 
@@ -215,7 +222,7 @@ Each function holds one `par for` over the one list that it changes. The lists h
 On Apple Silicon, you can also [run a Selena graph in a Metal window](https://github.com/odvcencio/kuda/blob/main/docs/SELENA_GRAPHS.md#play-the-same-scene-in-a-browser-and-on-a-mac).
 
 :::note
-`par for` works only with this target. In a native program, write `par` with one block for each task: [Concurrency](/docs/concurrency) shows how.
+A `par for` loop inside an `@kernel` function lowers to GPU threads on `--target=ptx|wgsl|metal|spirv` and executes as a scalar reference loop when called on a native CPU. For general multi-threaded CPU tasks, use `par` blocks: [Concurrency](/docs/concurrency) shows how.
 :::
 
 ## Two forms of a native build

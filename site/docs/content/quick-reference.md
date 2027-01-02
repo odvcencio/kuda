@@ -164,13 +164,14 @@ An attribute stands before a declaration. The [attribute table](/docs/spec#53-at
 | `@json("name")` | The name of a field in JSON, before the field |
 | `@specialize` | Marks an `impl` for one type. `kuda check` allows one for each type (`KD2804`), and a build stops at it with `KD2415` for now |
 | `@unit("m")`, `@fsm`, `@transition`, `@typestate` | Declare [units and state machines](/docs/verification) |
-| `@requires`, `@ensures` | State preconditions for verification and result conditions. The compiler checks only names and types in `@ensures`. |
+| `@requires`, `@ensures` | Preconditions and postconditions checked statically in the scalar fragment by `kuda verify --strict` (`#712`) |
 | `@assert_fact(frame_bytes <= 256)` | Facts about the machine code |
 | `@realtime`, `@budget`, `@loop_bound(N)` | Limits on calls, stack and steps. The compiler relies on the loop bound you supply. |
 | `@no_panic`, `@prove_elided`, `@prove_fused` | No stop, no range check, one loop |
 | `@constant_time` | Checks branches, indexing and hardware division that depend on arguments |
 | `@deterministic`, `@fastmath` | How to compute with [floating-point numbers](/docs/simd-and-math) |
-| `@grad` | Accepted on a function. The compiler does not yet generate the derivative function. |
+| `@grad`, `@kernel` | Compile-time MIR reverse-mode AD (`@grad_of`, `@value_and_grad`, `#670`) and cross-GPU kernels (`ptx\|wgsl\|metal\|spirv`, `#668`) |
+| `@audited_unsafe` | Marks a small boundary encapsulating `/unsafe/*` capabilities |
 | `@deprecated("use fresh")` | A warning for everybody who calls the function |
 | `@export("name")` | The name of a function in a [WebAssembly or JavaScript module](/docs/targets) |
 | `@banked` | [Two copies](https://github.com/odvcencio/kuda/blob/main/kudac/standalone/README.md#keep-two-copies-of-a-package-variable) of a package variable, one of them in use |
