@@ -15,14 +15,14 @@ kuda build --platform=windows/amd64 -o hello.exe examples/hello_cell.kd
 
 Without `--platform`, the program is for the system that the compiler runs on.
 
-| Platform | Output | Desktop graphics & cells | Not available |
+| Platform | Output | Desktop graphics, MIR & cells | Not available |
 | --- | --- | --- | --- |
-| `linux/amd64` | A static program | `std.window` (static X11), Vulkan/XCB (`gpu.present_spirv`), `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), `std.cell` / `cell-run` | nothing |
-| `linux/arm64` | A static program | `std.window`, `std.cell` (cross-built `--seal` emitted; verify on Arm hardware) | `--io=uring`, `--pprof` |
-| `darwin/arm64` | A program for macOS 12 or later on Apple silicon | Metal `OpenWindowGraph`, `PollDesktopWindow`, pinned `sandbox-exec` cells (`std.cell.SpawnPinned`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`; `--tape` replays only |
-| `windows/amd64` | A 64-bit console program | Win32 GDI `std.window`, `window.overlay`, AppContainer + job pinned cells (`std.cell.SpawnPinned`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts` |
+| `linux/amd64` | A static program | `std.window` (static X11 + live resize/gamepad `#560`), Vulkan/XCB (`gpu.present_spirv`), `--wayland-display` (`#722`), `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), `std.cell` / `cell-run`, MIR + `.kfc` + `--jobs=<N>` + `kuda daemon` | nothing |
+| `linux/arm64` | A static program | `std.window`, `std.cell`, MIR + `.kfc` + `--jobs=<N>` from Linux host (`#718`; cross-built `--seal` emitted; verify on Arm hardware) | `--io=uring`, `--pprof` |
+| `darwin/arm64` | A program for macOS 12 or later on Apple silicon | Metal `OpenWindowGraph`, `PollDesktopWindow`, pinned `sandbox-exec` cells (`std.cell.SpawnPinned`), MIR + `.kfc` + `--jobs=<N>` from Linux host (`#718`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--jobs=<N>` on macOS host; `--tape` replays only |
+| `windows/amd64` | A 64-bit console program | Win32 GDI `std.window`, `window.overlay`, AppContainer + job pinned cells (`std.cell.SpawnPinned`), `readlink` `sys_89` (`#714`), 32 MiB `PEImports` (`#716`), MIR (`97.6%`, `5,908 / 6,050` funcs) + `.kfc` + `--jobs=<N>` from Linux host (`#726`) | `--seal`, `--io=uring`, `--pprof`, `--instrument=counts`, `--tape`, `--facts`, `--jobs=<N>` on Windows host |
 
-Package capability allowlists (`[capabilities] allow` in `kuda.toml`) recognize `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` alongside filesystem, network, and process paths (`kudac/pkg.kd`), enforced transitively (`KD4202`).
+Package capability allowlists (`[capabilities] allow` in `kuda.toml`) recognize `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` alongside filesystem, network, and process paths (`kudac/pkg.kd`), enforced transitively (`KD4202`) and on every non-`main` function (`KD4201`, `#715`).
 
 A Windows program can also [open a window and draw in it](NATIVE.md#windows-on-a-screen), and [send messages over a secure WebSocket](../kudac/standalone/README.md#send-binary-messages-from-a-windows-window).
 
@@ -56,7 +56,7 @@ The [compiler manual](../kudac/standalone/README.md) lists the small differences
 | `kuda build --target=wasm32 dot.kd dot.wasm` | A WebAssembly module of numeric functions | [Web pages and 3D graphics](WEB_AND_GFX3D.md) |
 | `kuda build --target=browser page.kd page.js` | A JavaScript file that works with the page | [Web pages and 3D graphics](WEB_AND_GFX3D.md) |
 | `kuda build --target=gopkg dot.kd dot.go` | A Go source file of numeric functions | [Kuda from Go](GO_INTEROP.md) |
-| `kuda build --target=ptx maps.kd maps.ptx` | Kernels for NVIDIA GPUs | [Native code](NATIVE.md) |
+| `kuda build --target=ptx\|wgsl\|metal\|spirv maps.kd out` | Portable `@kernel` compute kernels (`#668`, `#714`) or CUDA `par for` kernels (`--target=ptx`) | [Native code](NATIVE.md) |
 | `kuda build --target=webgpu -o scene.html scene.sel` | An HTML page that runs a graph of Selena shaders | [Selena graphs](SELENA_GRAPHS.md#open-a-graph-in-a-browser) |
 
 ## Run tasks at the same time

@@ -208,7 +208,7 @@ The caller takes it apart: `let (low, high) = extremes(xs) ?? (0, 0)`.
 
 A capability is a path and a mode after `uses`. Give each function the weakest mode that works: `/fs:ro` to read files, `/io/stderr:wo` to print errors, `/window:rw` or `/window:ctl` for native windows, and `/gpu:rw` or `/gpu:ctl` for GPU dispatch and control. Functions that only compute need no `uses` clause; most of `stdlib/` has none.
 
-The compiler checks the row of `main` completely, and stops with `KD4201` when an entry is missing. In the row of another function it finds only some missing entries, so write that row with care. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rule.
+The compiler enforces `uses` rows on every non-hidden function (exported or private) and callback, not only `main` (`#715`), and stops with `KD4201` when any direct or transitive entry is missing. Mark low-level wrappers `@audited_unsafe` to encapsulate `/unsafe/*` rights cleanly. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rule.
 
 Keep the `allow` list in `kuda.toml` as short as possible. The compiler enforces `KD4202` transitively across the packages your program imports—including manifest-only checks via `kuda check kuda.toml` and `kuda audit`—so you do not need to widen `allow` for an unimported sibling package.
 
@@ -324,14 +324,18 @@ Avoid smuggling secret writes through local mutable-memory aliases (`&mut v`, `&
 
 For release provenance and proof gating:
 
-- Build with `--seal=strict --facts --sign-key=<keyfile>` to emit an ML-DSA-65 signed `.kuda.seal` receipt bound to `<output>.facts.json`.
-- Verify with `kuda verify-receipt --require-signed --pubkey "$TRUSTED_PK" --require-facts <binary>` (which checks `/proc/self/fd` device/inode identity to prevent swap races).
-- For external SAT proofs, stream certificates through a fail-closed, rollback-on-error checker such as `examples/lrat`.
+- Run `kuda verify --strict` (`#712`) to fail closed (exit `1`) on any `UNPROVEN` obligation, including locked `kuda.toml` projects; add `--json` for seal-compatible `"status":"FAIL"`/`"PROVED"` JSON. (MCP `kuda_verify` reports `contracts` entries for `div_non_zero` and `slice_bounds`, but omits top-level `"status"` and returns `ok: true` / `isError: false` even for `UNPROVEN` findings.)
+- Build with `--seal=strict --facts --proof=<verdict.json> --sign-key=<keyfile>` to emit an ML-DSA-65 signed `.kuda.seal` receipt bound to `<output>.facts.json` and `<output>.proof.json` (4-file atomic staging).
+- Verify with `kuda verify-receipt --require-signed --pubkey "$TRUSTED_PK" --require-facts --require-proof <binary>` (which checks `/proc/self/fd` device/inode identity to prevent swap races).
+- For cryptographic regressions, `scripts/test_kudac_wycheproof.kd` runs the vendored `C2SP/wycheproof` corpus (`1,977 / 1,977` PASS) and `scripts/test_kudac_crypto_diff.kd` runs the OpenSSL 3.0.13 differential oracle (`168 / 168` PASS; skips with exit `0` when `/usr/bin/openssl` is absent). See [`CRYPTO_VERIFICATION.md`](CRYPTO_VERIFICATION.md).
+- For external SAT proofs, stream certificates through a fail-closed, rollback-on-error checker such as `examples/lrat` (`--stats` reports peak RSS, clause counts, and consumed bytes; `bench/flagship` computes streaming throughput separately).
 
 ## 11. Zero-alloc proofs, SIMD, scientific & graphics idioms
 
 - Assert zero heap/arena allocation on hot paths with `@assert_fact(allocates == none)` and inspect whole-binary costs, `vectors`, and `mir_fallback` reasons with `kuda build --facts` (confirming no hot loop silently fell back to direct emission).
-- Write counted loops (`for i in 0..n`) with contiguous slices and upfront `guard` bounds checks so MIR eliminates bounds checks and auto-vectorizes across all three SIMD targets: `amd64` (`SSE2`/`AVX2`+`FMA`), `arm64` (`NEON`), and `wasm32` (`simd128` for elementwise `[M]f32` loops).
+- Use explicit SIMD vectors (`Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, `Vec<u32, 4>`) and counted loops (`for i in 0..n`) with contiguous slices and upfront `guard` bounds checks so MIR eliminates bounds checks and auto-vectorizes across all three SIMD targets: `amd64` (`SSE2`/`AVX2`+`FMA`), `arm64` (`NEON`), and `wasm32` (`simd128`, `#631`).
+- Use `@kernel` on pure pointwise compute functions for portable `--target=ptx|wgsl|metal|spirv` emission (`#668`, `#714`), and `@grad` with `@grad_of`/`@value_and_grad` (`f32`/`f64`, arity `1..8`, `@realtime(alloc = 0)`, `KD2602`, `#670`) for zero-alloc reverse-mode SSA autodiff on MIR.
+- Use `kuda build --jobs=<N>` / `KUDA_JOBS=<N>` for parallel MIR codegen (`#675`, `#718`, `#726`) with bit-exact 4-target `KDFN1`/`.kfc` per-function caching, and `kuda daemon start` + `--daemon` / `KUDA_DAEMON=1` (`#720`, `#725`) for warm CoW fork-server builds on Linux.
 - Write recursive loops in direct tail position (`return f(n - 1, acc + n)`) so MIR rewrites them into zero-frame self-TCO loops (`frame_bytes: 0`).
 - Use fused iterator pipelines (`xs[..].filter(...).map(...).sum()`) for single-pass, zero-allocation transforms (up to 16 stages).
 - Prefer compile-time constant divisors in hot arithmetic so MIR emits shift/magic-multiply sequences instead of `idiv`.
@@ -379,7 +383,7 @@ func fixedClamp4() {
 
 ### Outward-rounded intervals, strided views, and `GradTape64`
 
-Use `std.sci` (`stdlib/sci_interval.kd`) for deterministic IEEE-754 enclosures, checked zero-alloc views, and fixed-capacity reverse-mode AD without mutating CPU rounding modes or allocating on the heap—works identically on native targets and zero-import `--target=wasm32`:
+Use `std.sci` (`stdlib/sci_interval.kd`) for deterministic IEEE-754 enclosures (including certified `IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, and `IvPow` transcendentals, `#713`), checked zero-alloc views, and fixed-capacity reverse-mode AD without mutating CPU rounding modes or allocating on the heap—works identically on native targets and zero-import `--target=wasm32`:
 
 ```kuda
 import std.sci
@@ -455,4 +459,4 @@ kuda run scripts/check_policy.kd -- origin/main
 
 Files that show these patterns: `kudac/standalone/embed.kd` (guards and bounds), `stdlib/path.kd` (named errors and output slices), `stdlib/plan9.kd` (`match`), `stdlib/collections.kd` (loops, and `TableEach` with a function as an argument), `stdlib/sort.kd` (`SortWith`), `stdlib/https.kd` and `stdlib/http.kd` (`format`), `scripts/check_policy.kd` (a script). The [compiler manual](../kudac/standalone/README.md#function-values-and-closures) has a table of handlers.
 
-In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). `v0.24.2+` covers the baseline forms in this guide (including `|| expr` closures and `std.sci` intervals/views/`GradTape64`); `v0.25.0+` adds static `@requires`/`@ensures` in `kuda verify`, `kuda test --cell`/`--embed`, `kuda fix` conservative `KD7015`/`KD7019` rewrites, and `--proof`/`--require-proof` receipts.
+In `kudac/`, and in the library files that the compiler uses, write only forms that the newest release can build, because that release builds the next compiler ([CONTRIBUTING.md](../CONTRIBUTING.md)). `v0.26.0+` is the current baseline: it includes full non-`main` `uses` enforcement (`#715`), `kuda verify --strict` and MCP `contracts` (`#712`), certified `Interval64` transcendentals (`#713`), `C2SP/wycheproof` + OpenSSL 3.0.13 differential crypto tests (`#723`), on-demand bundled stdlib checking (`#719`), 4-target bit-exact `KDFN1`/`.kfc` caching and `--jobs` parallel MIR (`#718`, `#726`), warm CoW `kuda daemon` (`#720`, `#725`), portable `@kernel` (`#668`, `#714`), MIR `@grad` (`#670`), Linux `--wayland-display` (`#722`), and 110/110 release suites across 5/5 green multi-OS CI.

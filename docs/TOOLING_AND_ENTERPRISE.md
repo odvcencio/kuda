@@ -24,8 +24,8 @@ kuda build --facts -o app .
 | `kuda lint --strict` | Is there code that is probably a mistake or violates style/layout rules? Includes `KD7019` (redundant scalar `var x: T = 0`/`0.0`/`false`), `KD7020` (`func main()` in `*_test.kd`), and `KD7021` (`verify` block in `*_test.kd`). [Design rules](ARCHITECTURE_INVARIANTS.md) lists the findings. |
 | `kuda check` | Does the project compile? It writes no program. |
 | `kuda test` | Do the `test` blocks pass? Use `./...` or `dir/...` to discover and test packages recursively. |
-| `kuda verify` | Do the `verify` blocks hold? [Verification](VERIFICATION.md) explains them. |
-| `kuda build --facts` | It writes the program, and `app.facts.json` with the cost of each function |
+| `kuda verify` | Do the `verify` blocks hold? Pass `--strict` (`#712`) to exit `1` on any `UNPROVEN` obligation (including locked `kuda.toml` projects); add `--json` for seal-compatible `"status":"FAIL"`/`"PROVED"` JSON. [Verification](VERIFICATION.md) explains them. |
+| `kuda build --facts` | It writes the program, and `app.facts.json` with the cost of each function (`--facts` disables parallel MIR and the `.kfc` cache; normal `kuda build` uses `--jobs=<N>` parallel MIR + 4-target `.kfc` cache from Linux hosts, and `kuda daemon start` + `--daemon` on Linux). |
 
 `check`, `lint` and `verify` take `--json` and then print one JSON object. `kuda fmt` takes one file, the others also a folder.
 
@@ -65,7 +65,7 @@ Each of them starts `kuda` from your `PATH`. In Neovim, the commands `:KudaAcid`
 | `kuda_check` | Errors, with code, position and line |
 | `kuda_lint` | Lint findings |
 | `kuda_fmt` | The formatted text |
-| `kuda_verify` | The result of the contract checks |
+| `kuda_verify` | The result of the contract checks, including `contracts` (`div_non_zero`, `slice_bounds`); omits top-level `"status"` and returns `ok: true` / `isError: false` even on `UNPROVEN` findings (use `kuda verify --strict --json` for strict verdicts, `#712`) |
 | `kuda_symbols` | The declarations |
 | `kuda_api` | Short help on a topic, such as `syntax` or `capabilities` |
 | `kuda_font_lint`, `kuda_font_specimen` | Checks a font source, and draws a sample of it |
@@ -164,18 +164,19 @@ KUDA_REPLAY=run.tape ./count
 ## Know what you ship
 
 - **Same input, same program, fast rebuilds.** Two builds of the same source with the same compiler give the same bytes. `kuda build` caches compiled outputs under `CacheDomain = "kuda-build-cache-v3"` (`kudac/standalone/cache.kd`), normalizing comments and whitespace while preserving line structure (up to 256 MiB / 512 programs; pass `--no-cache` to bypass). The compiler itself is checked byte-for-byte; see [How the compiler builds itself](SELF_HOSTING.md).
-- **Signed seals and bound facts.** `kuda build --seal=strict --facts --sign-key=release.key` embeds an ML-DSA-65 signed `.kuda.seal` receipt bound to `<program>.facts.json` (and writes `<program>.seal.json`), and the kernel enforces the sealed capabilities. See [The sandbox](CELLS_RUNTIME.md) and [Verification](VERIFICATION.md#signed-builds-facts-and-receipts).
+- **Signed seals and bound facts.** `kuda build --seal=strict --facts --proof=app.verify.json --sign-key=release.key` embeds an ML-DSA-65 signed `.kuda.seal` receipt bound to `<program>.facts.json` and `<program>.proof.json` (4-file atomic staging), and the kernel enforces the sealed capabilities. See [The sandbox](CELLS_RUNTIME.md) and [Verification](VERIFICATION.md#signed-builds-facts-proofs-and-receipts).
 - **Locked sources.** If the project has a `kuda.lock`, `check` and `build` stop with `KD5010` when a source file changed, `.kd` or `.kdm`. `kuda lock .` writes the file, `kuda lock --verify .` compares it with the sources, and `kuda audit .` also reports dependencies that need more than the manifest allows. The compiler manual shows [how to work with a lockfile](../kudac/standalone/README.md#write-and-check-a-lockfile).
 
 ## Inspect a program
 
-Run these commands with the standalone compiler. Each accepts `--json`.
+Run these commands with the standalone compiler. Each accepts `--json` unless noted.
 
 | Command | What it checks |
 | --- | --- |
 | `kuda acid main.kd:12` | The function at line 12, its callers before inlining, and its permissions |
 | `kuda explain --caps main.kd` | Functions and the capabilities they use |
 | `kuda fix main.kd` | Proposed missing `uses` row for `main` plus conservative `KD7015` (compound ops) and `KD7019` (redundant scalar zero-init) auto-remediation |
+| `kuda daemon start\|stop\|status` | Manages the Linux warm CoW fork server (`AF_UNIX` `KDD1`, `SO_PEERCRED`, `2.4×–2.7×` faster warm cached builds with `--daemon` or `KUDA_DAEMON=1`; `#720`, `#725`; no `--json` flag) |
 | `kuda pprof top -n 10 app.prof` | The ten most expensive CPU functions or WebGPU passes. Add `--cum` for inclusive time or `--focus NAME` to select stacks with an exact frame name. See [profiling](PROFILING.md). |
 | `kuda verify-receipt app` | Whether a Linux ELF binary and its embedded `.kuda.seal` receipt agree |
 | `kuda verify-receipt --require-signed --pubkey "$PUBKEY" --require-facts app` | Whether the ML-DSA-65 signature matches a pinned trusted key and `app.facts.json` (regular file verified by `/proc/self/fd/<fd>` `(dev, ino)` identity, 16 MiB limit) matches the embedded digest. Also supports `--require-ct` and `--require-rt`. See [the manual](../kudac/standalone/README.md#sign-and-verify-a-sealed-program). |

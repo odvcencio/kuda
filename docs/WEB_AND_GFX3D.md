@@ -162,7 +162,7 @@ Free functions use their source names by default. Use `@export("name")` to give 
 
 | Works | Does not build |
 |---|---|
-| Numbers up to 64 bits, arrays, slices, structs, optionals, enums without data, `match`, globals, constant tables of numbers, `if` as a value, error-union results (`T ! E`, `void ! E`, and linked errno `-> !T`), `simd128` (`0xfd`) elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) | `str` values, tables of text, 128-bit integers, explicit SIMD vector types, tuples, enums with data, conditions on `match` arms |
+| Numbers up to 64 bits, arrays, slices, structs, optionals, enums without data, `match`, globals, constant tables of numbers, `if` as a value, error-union results (`T ! E`, `void ! E`, and linked errno `-> !T`), `simd128` (`0xfd`) explicit `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` (`#631`) and elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place, scalar tail) | `str` values, tables of text, 128-bit integers, tuples, enums with data, conditions on `match` arms |
 | Functions, also those that return a slice, and methods written as `func (p: &Point) Sum() -> i64` | Methods in an `impl` block, generics, closures, function types, functions that return a reference, a reference to a number |
 | Loops, calls, `guard`, `defer`, integer division | `par`, `arena`, `assert`, `panic`, `println` and other calls to the system, `%` on `f32` and `f64` |
 | `math.sqrt`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `exp`, `f32_bits` | `math.atan`, `log`, `pow`, `hypot`, `fma`, `exp2`, `log2`, `tanh` |
@@ -783,7 +783,8 @@ The browser and native 3D stacks share the same material, camera, and rendering 
 | GPU vertex snapshot tracing (`renderer.snapshot(scene)` reads GPU vertices, poses, and lights for `render.capture` without touching CPU buffers) | [Draw opaque scene3d meshes with GPU culling](#draw-opaque-scene3d-meshes-with-gpu-culling) |
 | Thin-lens camera defocus in CPU and GPU path tracers (`std.camera`; zero aperture or focus keeps pinhole) | [CAMERA.md](CAMERA.md) |
 | MaterialX 1.39 textured OpenPBR export (`std.mtlx.MtlxExportOpenPBRTextures`) | [PACKAGES_AND_STDLIB.md](PACKAGES_AND_STDLIB.md#export-a-textured-openpbr-material) |
-| Native desktop parity: Linux Vulkan/XCB (`gpu.present_spirv`) & `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), macOS Metal (`OpenWindowGraph`), Windows (`window.overlay`) | [NATIVE.md](NATIVE.md#windows-on-a-screen), [SELENA_GRAPHS.md](SELENA_GRAPHS.md#direct-vulkan-display-on-linux) |
+| Native desktop parity: Linux Vulkan/XCB (`gpu.present_spirv`), `--wayland-display` (`#722`), `--direct-display` (`VK_KHR_display` / `VK_EXT_headless_surface`), X11 live resize & gamepad (`#560`), macOS Metal (`OpenWindowGraph`), Windows (`window.overlay`) | [NATIVE.md](NATIVE.md#windows-on-a-screen), [SELENA_GRAPHS.md](SELENA_GRAPHS.md#direct-vulkan-display-on-linux) |
+| Five live 1440p WebGPU benchmarks (`Dock 07`, `High Pass`, `Whitecaps`, `Cut Glass`, `Tidal Lock`) with downloadable GPU pass profiles (`std.gpu.pprof` -> `kuda pprof top`, `#733`, `#734`) | [PROFILING.md](PROFILING.md#profile-webgpu-render-and-compute-passes), [`bench/scene3d/live/README.md`](../bench/scene3d/live/README.md) |
 
 ## Build a larger app with Shimu
 

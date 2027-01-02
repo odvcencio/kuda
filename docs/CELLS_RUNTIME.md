@@ -76,7 +76,7 @@ func main() -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
 | `/env:ro` | The environment of the command. Without it, the environment is empty. |
 | `/io/stdin:ro` | The standard input of the command. Without it, the input is empty. |
 
-In `kuda.toml`, `[capabilities] allow` also recognizes `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` (`kudac/pkg.kd`, enforced transitively by `KD4202`). `kuda cell-run` does not mount X11 or GPU devices; Linux `--direct-display` builds (which require both `/window:rw` and `/gpu:rw`) talk directly to `VK_KHR_display` or `VK_EXT_headless_surface` without a desktop server.
+In `kuda.toml`, `[capabilities] allow` also recognizes `/window:rw`, `/window:ctl`, `/gpu:rw`, and `/gpu:ctl` (`kudac/pkg.kd`, enforced transitively by `KD4202` and on every non-`main` function by `KD4201`, `#715`). `kuda cell-run` does not mount X11, Wayland, or GPU devices; Linux `--wayland-display` (`#722`) and `--direct-display` builds (which require both `/window:rw` and `/gpu:rw`) talk directly to Wayland Vulkan WSI, `VK_KHR_display`, or `VK_EXT_headless_surface`.
 
 A flag never gives more than the program declares. If you name a folder that the program has no right to, nothing starts:
 

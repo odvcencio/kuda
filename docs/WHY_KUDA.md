@@ -8,7 +8,7 @@ A function that reads files says `uses /fs:ro`. The row of `main` must cover eve
 
 This function claims to work on text, but it also writes a file:
 
-```kuda
+```kuda no_check
 pkg main
 
 func Title(name: str) -> str {
@@ -23,7 +23,7 @@ $ kuda check title.kd
 title.kd:5:15: KD4201 at byte 129: required capability is missing from uses
 ```
 
-The check of `main` is complete. The check of other functions is not: such a row can miss an entry, for example one for the clock. [The language specification](SPEC.md#41-paths-and-modes) has the exact rule.
+Capability rows are enforced on every non-hidden function (exported or private) and callback, not only `main` (`#715`). Any helper that performs a capability-bearing operation directly or calls a callee that does must declare those minimal `uses` rows (`KD4201`). `@audited_unsafe` encapsulates `/unsafe/*` rights so pure callers do not inherit them. [The language specification](SPEC.md#41-paths-and-modes) has the exact rule.
 
 The same rows work after the build. `kuda build --seal` makes the kernel stop a program that does more, and `--sign-key` attaches an ML-DSA-65 signature to the `.kuda.seal` receipt so `kuda verify-receipt --require-signed --require-facts` binds the binary and its measured facts to a trusted key. `kuda cell-run` starts Linux programs with only the folders you name, and `std.cell.SpawnPinned` runs pinned desktop workers inside macOS `sandbox-exec` or Windows AppContainer sandboxes. [The sandbox](CELLS_RUNTIME.md) shows both.
 
@@ -162,11 +162,11 @@ Native programs go further without external toolchains: `std.window` (static X11
 
 ## The toolchain is one file
 
-`kuda` is a static pure-Kuda program for Linux/amd64 of about 15 MB (`15.7 MB` / `~15.0 MiB` on `stage3` builds from this branch). It holds the compiler, 58 embedded `std.*` modules, the formatter, the strict linter, the test runner, the verifier, the fact checker, the Selena shader compiler, and the servers for editors and agents. It needs no C compiler, no assembler, and no linker—also when it builds for another platform.
+`kuda` is a static pure-Kuda program for Linux/amd64 of about 18 MB (`18,020,850` bytes on `v0.26.0` release `d92f08a8`). It holds the compiler, 62 embedded `std.*` modules (59 named `std.*` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`; `x.browser` exists only under `--target=browser`), the formatter, the strict linter, the test runner, the verifier, the fact checker, the Selena shader compiler, and the servers for editors and agents. It needs no C compiler, no assembler, and no linker—also when it builds for another platform.
 
-The compiler is written in Kuda and compiles itself. The second and the third generation are the same byte for byte, and [you can check that](SELF_HOSTING.md).
+The compiler is written in Kuda and compiles itself. Stages 2, 3, and 4 are identical byte for byte, and [you can check that](SELF_HOSTING.md).
 
-Programs are small because they hold only what they use. A program that prints `hello` has 746 bytes on Linux/amd64. [Benchmarks](../BENCHMARKS.md) has more sizes and the commands to measure them.
+Programs are small because they hold only what they use. A program that prints `hello` has `730` bytes on Linux/amd64 (`159.86 us` median launch in `bench/flagship`). [Benchmarks](../BENCHMARKS.md) has more sizes and the commands to measure them.
 
 ## When to stay on `std.*` vs. pull in Shimu or DeltaDB
 
@@ -180,13 +180,13 @@ For example, `kuda.m31labs.dev` uses Shimu for its web-framework layer (routing,
 
 ## Where Kuda is not ready
 
-- The language is at `v0.x`. A new version can change it.
-- The compiler is packaged for Linux only, on amd64 and arm64. To get one for macOS on Apple silicon or for Windows, [build it](SELF_HOSTING.md) with the Linux one.
+- The language is at `v0.x` (`v0.26.0`, `110/110` release suites, 5/5 green multi-OS CI across `linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, and `darwin_tasks & win-bootstrap`). A new version can change it.
+- Release packaging (`scripts/package_dist.kd`, `scripts/package_selfhost_native.kd --all-platforms`) produces tarballs for all four native host targets plus `kuda-selfhost-windows-amd64.zip`, Debian `.deb` packages, Homebrew formula, WinGet 1.6 (`InstallerType: zip`), and `packaging/docker/Dockerfile.scratch`. External Homebrew/WinGet tap submissions and OS code signing (macOS notarization / Windows Authenticode) are not yet automated.
 - For Windows programs, the build refuses `--seal`, `--tape`, `--facts`, `--instrument`, `--pprof` and `--io=uring`.
-- Direct Vulkan display (`--direct-display`) and pinned desktop cells (`std.cell.SpawnPinned`) are implemented for Linux/macOS/Windows targets; hardware display validation and native macOS/Windows host runs remain ongoing.
-- A rename in the editor changes one package. It does not change other packages that use the name.
-- Nobody outside the project has reviewed the TLS client (`std.tls`) or the post-quantum mesh (`std.mesh`).
-- Proofs cover the conditions that you write in `verify` blocks. `@requires` and `@ensures` on a function are not proved and not checked at run time.
+- Direct Vulkan display (`--direct-display`), pure-GPU Wayland Vulkan WSI (`--wayland-display`, `#722`), portable `@kernel` (`--target=ptx|wgsl|metal|spirv`, `#668`, `#714`), and pinned desktop cells (`std.cell.SpawnPinned`) are implemented; real cross-vendor GPU silicon dispatch parity for `@kernel` remains unverified.
+- Cross-package LSP rename works inside a `kuda.toml` workspace for exported symbols (`#638`), failing closed on unreadable files, symlinks, collisions, or `.kdm` references; it does not rename across separate external repositories.
+- Automated crypto verification covers `C2SP/wycheproof` (`1,977 / 1,977` PASS) and OpenSSL 3.0.13 differential checks (`168 / 168` PASS; skips cleanly with exit `0` if `/usr/bin/openssl` is absent), but no independent third-party human crypto audit has been completed for `std.tls` or `std.mesh`, and `std.ec` does not expose an ECDH `Shared` API.
+- `kuda verify` proves `verify` blocks and statically checks `@requires`/`@ensures` on top-level non-generic integer/`bool` functions (`--strict` exits `1` on any `UNPROVEN` obligation, `#712`). Contracts using unsupported constructs (such as division, loops, `match`, or generics) return explicit `UNPROVEN` findings rather than being silently treated as proved; `impl` methods and runtime contract enforcement remain outside `kuda verify`.
 - No command measures that `@constant_time` code runs in the same wall-clock time for every secret; the compiler checks structural rules (no secret branch, variable division, secret index, or indirect call).
 
 ## The name
