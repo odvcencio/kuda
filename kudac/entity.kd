@@ -57,6 +57,7 @@ struct EntCap {
     path: u32,
     mode: u32,
     member: u32,
+    is_callback: bool,
 }
 
 var g_ent_pool: [ENT_MAX_POOL]u8
@@ -191,11 +192,12 @@ const (
     EFF_WINDOW: u64 = 1u64 << 30
     EFF_GPU: u64 = 1u64 << 31
     EFF_UNSAFE_RAW: u64 = 1u64 << 32
+    EFF_FACTOTUM_CTL: u64 = 1u64 << 33
     EFF_ALL_FS: u64 = 15u64
     EFF_ALL_NET: u64 = 31u64 << 4
     EFF_ALL_TCP: u64 = 31u64 << 9
     EFF_ALL_UDP: u64 = 31u64 << 14
-    EFF_ALL: u64 = 0x1ffffffffu64
+    EFF_ALL: u64 = 0x3ffffffffu64
 )
 
 struct EntEdge {
@@ -1046,7 +1048,7 @@ func ent_mode_name(mode: u32) -> str {
     return "none"
 }
 
-func ent_cap(src: []u8, member: u32) {
+func ent_cap_ex(src: []u8, member: u32, is_callback: bool) {
     if g_ent_ncaps >= ENT_MAX_CAPS {
         ent_full(ENT_OF_CAPS, ENT_MAX_CAPS, ENT_MAX_CAPS + 1)
         return
@@ -1068,8 +1070,12 @@ func ent_cap(src: []u8, member: u32) {
         g_ent_error = ENT_FORM
         return
     }
-    g_ent_caps[g_ent_ncaps] = EntCap.{ path: ent_source(path.st, path.en), mode: mode, member: member }
+    g_ent_caps[g_ent_ncaps] = EntCap.{ path: ent_source(path.st, path.en), mode: mode, member: member, is_callback: is_callback }
     g_ent_ncaps += 1
+}
+
+func ent_cap(src: []u8, member: u32) {
+    ent_cap_ex(src, member, false)
 }
 
 // The first entry from position i of the version fresh that no entry of the
@@ -1085,7 +1091,7 @@ func ent_gain(old: EntValue, fresh: EntValue, from: u32) -> u32 {
         for j in old.cap_start..old.cap_end {
             let have = g_ent_caps[j]
             let h = g_ent_spans[have.path]
-            if need.member == have.member && sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
+            if need.member == have.member && need.is_callback == have.is_callback && sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
                 covered = true
                 break
             }
@@ -1208,8 +1214,12 @@ func ent_members(src: []u8, key: u32, di: u32, st: u32) {
             }
             continue
         }
-        if sym == g_ssym_uses_entry || sym == g_ent_ssym_func_row {
-            ent_cap(src, member)
+        if sym == g_ssym_uses_entry {
+            ent_cap_ex(src, member, false)
+        } else if sym == g_ent_ssym_func_row {
+            // Only type aliases own their func_row directly; callback parameter
+            // func_rows must not grant rights to an enclosing function.
+            ent_cap_ex(src, member, kind != AST_DECL_ALIAS)
         }
         if !field && !method {
             continue
@@ -1241,12 +1251,43 @@ func ent_members(src: []u8, key: u32, di: u32, st: u32) {
     }
 }
 
-func ent_collect_spec_func_rows(src: []u8, spec_nd: u32, spec_start: u32, owner: u32) {
-    var stk_nd: [64]u32
-    var stk_off: [64]u32
+func ent_collect_spec_func_rows(src: []u8, spec_nd: u32, spec_raw_off: u32, owner: u32) {
+    // Walk only the declared type child of var_spec (skipping any `= expr`
+    // initializer) so large array/struct initializers cannot exhaust the stack.
+    let root_cur = spec_nd as usize
+    let root_ks = cst_kids_start[root_cur]
+    let root_kc = cst_kids_len[root_cur]
+    var root_off = spec_raw_off
+    var type_nd: u32
+    var type_off: u32
+    var has_type = false
+    var seen_colon = false
+    for j in 0u32..root_kc {
+        let ch = cst_kids[(root_ks + j) as usize]
+        let ci = ch as usize
+        let st = root_off + cst_pad[ci]
+        let en = st + cst_size[ci]
+        if (cst_sym[ci] as u32) != g_sym_comment {
+            if seen_colon {
+                type_nd = ch
+                type_off = root_off
+                has_type = true
+                break
+            }
+            if ast_src_eq(src, st, en, ":") {
+                seen_colon = true
+            }
+        }
+        root_off = en
+    }
+    if !has_type {
+        return
+    }
+    var stk_nd: [256]u32
+    var stk_off: [256]u32
     var sp: usize = 1
-    stk_nd[0] = spec_nd
-    stk_off[0] = spec_start
+    stk_nd[0] = type_nd
+    stk_off[0] = type_off
     while sp > 0 {
         sp -= 1
         let cur = stk_nd[sp] as usize
@@ -1295,7 +1336,7 @@ func ent_collect_spec_func_rows(src: []u8, spec_nd: u32, spec_start: u32, owner:
                     return
                 }
                 let pspan = ent_source(path_st, path_en)
-                g_ent_caps[g_ent_ncaps] = EntCap.{ path: pspan, mode: mode, member: owner }
+                g_ent_caps[g_ent_ncaps] = EntCap.{ path: pspan, mode: mode, member: owner, is_callback: false }
                 g_ent_ncaps += 1
                 g_ent_eff_mask[owner * 3 + g_ent_side] |= ent_eff_from_path_mode(ent_text(pspan), mode)
                 let _added = ent_add_eff_pcap(owner, g_ent_side, pspan, mode)
@@ -1308,7 +1349,6 @@ func ent_collect_spec_func_rows(src: []u8, spec_nd: u32, spec_start: u32, owner:
         let ks = cst_kids_start[cur]
         let kc = cst_kids_len[cur]
         var off = cur_off
-        var i = kc
         var child_offs: [64]u32
         var child_nds: [64]u32
         var n_ch: usize
@@ -1325,15 +1365,15 @@ func ent_collect_spec_func_rows(src: []u8, spec_nd: u32, spec_start: u32, owner:
             }
             off += cst_pad[ci] + cst_size[ci]
         }
-        i = n_ch as u32
+        var i = n_ch
         while i > 0 {
             i -= 1
-            guard sp < 64 else {
+            guard sp < 256 else {
                 g_ent_error = ENT_PARSER
                 return
             }
-            stk_nd[sp] = child_nds[i as usize]
-            stk_off[sp] = child_offs[i as usize]
+            stk_nd[sp] = child_nds[i]
+            stk_off[sp] = child_offs[i]
             sp += 1
         }
     }
@@ -2138,6 +2178,9 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
         if is_rw {
             root_m |= EFF_FS_RW | EFF_AUDIO | EFF_WINDOW | EFF_GPU
         }
+        if is_ctl {
+            root_m |= EFF_FACTOTUM_CTL
+        }
         return root_m
     }
     if path == "/fs" || path.starts_with("/fs/") {
@@ -2162,11 +2205,13 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
         return ent_eff_from_sema_bits(sema_network_grant("udp", mode))
     }
     if path == "/factotum" || path.starts_with("/factotum/") {
-        return if mode == SEMA_MODE_CTL || mode == SEMA_MODE_RW || mode == SEMA_MODE_RO {
-            EFF_FACTOTUM
-        } else {
-            0
+        if mode == SEMA_MODE_CTL {
+            return EFF_FACTOTUM | EFF_FACTOTUM_CTL
         }
+        if mode == SEMA_MODE_RW || mode == SEMA_MODE_RO {
+            return EFF_FACTOTUM
+        }
+        return 0
     }
     if path == "/net" || path == "/net/" {
         return ent_eff_from_sema_bits(sema_network_grant("", mode))
@@ -2279,9 +2324,39 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
 }
 
 func ent_extra_builtin_eff(src: []u8, st: u32, en: u32) -> u64 {
-    let base = sema_builtin_mode(src, st, en)
-    if base != 0 {
-        return ent_eff_from_sema_bits(base)
+    // Check stricter native authority rules FIRST before sema_builtin_mode so
+    // e.g. fs.write_file requires /fs:rw (not /fs:wo) and factotum.dial_unix
+    // requires /factotum:ctl (matching kudac/standalone/authority.kd).
+    let name = src[(st as usize)..(en as usize)].as_str()
+    if name.starts_with("fs.") {
+        let op = str.slice(name, 3, name.len)
+        if op == "read_file" || op == "open_ro" || op == "fsize" || op == "exists" || op == "mode" || op == "pread" || op == "read_fd" || op == "list" || op == "close" || op == "mmap_ro" || op == "mmap_ro_random" || op == "pipe_packets" || op == "fadvise_dontneed" || op == "fadvise_willneed" || op == "fadvise_sequential" || op == "munmap" || op == "readlink" {
+            return EFF_FS_RO | EFF_FS_STAT
+        }
+        return EFF_FS_RW | EFF_FS_RO | EFF_FS_WO | EFF_FS_STAT
+    }
+    if name.starts_with("factotum.") {
+        let op = str.slice(name, 9, name.len)
+        if op == "dial_unix" {
+            return EFF_FACTOTUM | EFF_FACTOTUM_CTL
+        }
+        return EFF_FACTOTUM
+    }
+    if name.starts_with("proc.") {
+        let op = str.slice(name, 5, name.len)
+        if op == "fork" || op == "try_wait" {
+            return EFF_PROC_FORK
+        }
+        return EFF_PROC_EXEC
+    }
+    if name.starts_with("clock.") {
+        return EFF_CLOCK
+    }
+    if ast_src_eq(src, st, en, "io.write_stdout") {
+        return EFF_STDOUT
+    }
+    if ast_src_eq(src, st, en, "io.read_stdin") || ast_src_eq(src, st, en, "io.read_stdin_some") {
+        return EFF_STDIN
     }
     if ast_src_eq(src, st, en, "print") || ast_src_eq(src, st, en, "println") {
         return EFF_STDOUT
@@ -2298,34 +2373,9 @@ func ent_extra_builtin_eff(src: []u8, st: u32, en: u32) -> u64 {
     if ast_src_eq(src, st, en, "net.close") || ast_src_eq(src, st, en, "net.wss_close") || ast_src_eq(src, st, en, "net.local_port") {
         return EFF_TCP_STAT
     }
-    if ast_src_eq(src, st, en, "io.write_stdout") {
-        return EFF_STDOUT
-    }
-    if ast_src_eq(src, st, en, "io.read_stdin") || ast_src_eq(src, st, en, "io.read_stdin_some") {
-        return EFF_STDIN
-    }
-    let name = src[(st as usize)..(en as usize)].as_str()
-    if name.starts_with("fs.") {
-        // Match kudac/standalone/authority.kd: fail-closed /fs:rw for every fs.*
-        // op outside the explicit read-only set (catches fs.create_new, etc.).
-        let op = str.slice(name, 3, name.len)
-        if op == "read_file" || op == "open_ro" || op == "fsize" || op == "exists" || op == "mode" || op == "pread" || op == "read_fd" || op == "list" || op == "close" || op == "mmap_ro" || op == "mmap_ro_random" || op == "pipe_packets" || op == "fadvise_dontneed" || op == "fadvise_willneed" || op == "fadvise_sequential" || op == "munmap" || op == "readlink" {
-            return EFF_FS_RO | EFF_FS_STAT
-        }
-        return EFF_FS_RW | EFF_FS_RO | EFF_FS_WO | EFF_FS_STAT
-    }
-    if name.starts_with("proc.") {
-        let op = str.slice(name, 5, name.len)
-        if op == "fork" || op == "try_wait" {
-            return EFF_PROC_FORK
-        }
-        return EFF_PROC_EXEC
-    }
-    if name.starts_with("clock.") {
-        return EFF_CLOCK
-    }
-    if name.starts_with("factotum.") {
-        return EFF_FACTOTUM
+    let base = sema_builtin_mode(src, st, en)
+    if base != 0 {
+        return ent_eff_from_sema_bits(base)
     }
     return 0
 }
@@ -2359,6 +2409,10 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
     let v = g_ent_values[key * 3 + side]
     for i in v.cap_start..v.cap_end {
         let row = g_ent_caps[i]
+        // Callback parameter func_rows must never grant rights to the enclosing function.
+        if row.is_callback {
+            continue
+        }
         let owner = if row.member != 0 {
             row.member
         } else {
@@ -2463,7 +2517,7 @@ func ent_fn_matches_short_name(ke: EntKey, short_name: str) -> bool {
     if ke.kind == ENT_METHOD {
         return ent_text(ke.name) == short_name
     }
-    if ke.kind != AST_DECL_FN && ke.kind != AST_DECL_EXTERN {
+    if ke.kind != AST_DECL_FN && ke.kind != AST_DECL_EXTERN && ke.kind != AST_DECL_GLOBAL {
         return false
     }
     let full = ent_text(ke.name)
@@ -2473,6 +2527,10 @@ func ent_fn_matches_short_name(ke: EntKey, short_name: str) -> bool {
     }
     if str.slice(full, full.len - slen, full.len) != short_name {
         return false
+    }
+    if ke.kind == AST_DECL_GLOBAL {
+        let var_need = 7 + slen
+        return full.len > var_need && str.slice(full, full.len - var_need, full.len - slen) == "::var::"
     }
     // Match free function `<pkg>::fn::<name>` or extern `<pkg>::extern::<name>`.
     let fn_need = 6 + slen
@@ -2631,7 +2689,9 @@ func ent_eff_gains_append(gained: u64) {
     if (gained & EFF_PROC_NS) != 0 {
         ent_eff_append_name(&mut started, "/proc/ns:ctl")
     }
-    if (gained & EFF_FACTOTUM) != 0 {
+    if (gained & EFF_FACTOTUM_CTL) != 0 {
+        ent_eff_append_name(&mut started, "/factotum:ctl")
+    } else if (gained & EFF_FACTOTUM) != 0 {
         ent_eff_append_name(&mut started, "/factotum:rw")
     }
     if (gained & EFF_STDOUT) != 0 {
@@ -3873,13 +3933,13 @@ func ent_parse_patch(raw: []u8) -> bool {
     return true
 }
 
-func ent_find_unique_side(id: str, side: u32) -> u32 {
+func ent_find_unique_unmatched_theirs(id: str) -> u32 {
     var found: u32
     var count: u32
     var key = g_ent_keys[0].child
     while key != 0 {
         let k = g_ent_keys[key]
-        if ent_rank(k.kind) == 3 && g_ent_values[key * 3 + side].full != 0 && ent_text(k.name) == id {
+        if ent_rank(k.kind) == 3 && g_ent_values[key * 3 + ENT_OURS].full == 0 && g_ent_values[key * 3 + ENT_THEIRS].full != 0 && ent_text(k.name) == id {
             found = key
             count += 1
         }
@@ -3900,26 +3960,40 @@ func ent_check_batch_cap_widening(blob: []u8, initial: []u8, final_bytes: []u8) 
     if !ent_load(blob, final_bytes, ENT_THEIRS) {
         return false
     }
-    // Match by unique canonical ID across snapshots so delete+insert changing a
-    // generic struct's arity cannot bypass widening checks under a separate key.
+    // Pass 1: exact key+arity matches (preserves legal generic overloads such as
+    // Ring<T> and Ring<T, N> in stdlib/collections.kd).
     var key = g_ent_keys[0].child
     while key != 0 {
         let ke = g_ent_keys[key]
-        let old_val = g_ent_values[key * 3 + ENT_OURS]
-        if ent_rank(ke.kind) == 3 && old_val.full != 0 {
-            let id = ent_text(ke.name)
-            let old_key = ent_find_unique_side(id, ENT_OURS)
-            if g_ent_error != 0 {
-                return false
-            }
-            let fresh_key = ent_find_unique_side(id, ENT_THEIRS)
-            if g_ent_error != 0 {
-                return false
-            }
-            if old_key != 0 && fresh_key != 0 {
-                let fresh_val = g_ent_values[fresh_key * 3 + ENT_THEIRS]
-                if !ent_cap_widened_check(old_key, fresh_key, old_val, fresh_val) {
+        if ent_rank(ke.kind) == 3 {
+            let old_val = g_ent_values[key * 3 + ENT_OURS]
+            let fresh_val = g_ent_values[key * 3 + ENT_THEIRS]
+            if old_val.full != 0 && fresh_val.full != 0 {
+                if !ent_cap_widened_check(key, key, old_val, fresh_val) {
                     return false
+                }
+            }
+        }
+        key = ke.next
+    }
+    // Pass 2: unmatched ENT_OURS entities matched by unique canonical ID against
+    // unmatched ENT_THEIRS entities (catches delete+insert changing generic arity).
+    key = g_ent_keys[0].child
+    while key != 0 {
+        let ke = g_ent_keys[key]
+        if ent_rank(ke.kind) == 3 {
+            let old_val = g_ent_values[key * 3 + ENT_OURS]
+            let exact_fresh = g_ent_values[key * 3 + ENT_THEIRS]
+            if old_val.full != 0 && exact_fresh.full == 0 {
+                let fresh_key = ent_find_unique_unmatched_theirs(ent_text(ke.name))
+                if g_ent_error != 0 {
+                    return false
+                }
+                if fresh_key != 0 {
+                    let fresh_val = g_ent_values[fresh_key * 3 + ENT_THEIRS]
+                    if !ent_cap_widened_check(key, fresh_key, old_val, fresh_val) {
+                        return false
+                    }
                 }
             }
         }

@@ -4232,6 +4232,12 @@ var g_ent_val_gram_canon: [4096]u8
 
 var g_ent_val_gram_len: usize
 
+var g_ent_locked_active: bool
+
+var g_ent_locked_canon: [4096]u8
+
+var g_ent_locked_len: usize
+
 func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_out: bool) -> bool uses /fs:ro {
     if !g_ent_val_out_active {
         return true
@@ -4241,9 +4247,7 @@ func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_
             return false
         }
     }
-    if !has_cur_out {
-        return true
-    }
+    // Always revalidate inputs even when the output path did not exist initially.
     var check_buf: [4096]u8
     var check_len: usize
     if g_ent_val_in_path != "" && g_ent_val_in_path != "-" {
@@ -4254,7 +4258,7 @@ func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_
         if g_ent_val_has_in && !cli_ent_same_canonical(g_ent_val_in_canon[0..g_ent_val_in_len], check_buf[0..check_len]) {
             return false
         }
-        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+        if has_cur_out && cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
             return false
         }
     }
@@ -4266,7 +4270,7 @@ func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_
         if g_ent_val_has_sec && !cli_ent_same_canonical(g_ent_val_sec_canon[0..g_ent_val_sec_len], check_buf[0..check_len]) {
             return false
         }
-        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+        if has_cur_out && cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
             return false
         }
     }
@@ -4278,7 +4282,7 @@ func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_
         if g_ent_val_has_gram && !cli_ent_same_canonical(g_ent_val_gram_canon[0..g_ent_val_gram_len], check_buf[0..check_len]) {
             return false
         }
-        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+        if has_cur_out && cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
             return false
         }
     }
@@ -4351,6 +4355,12 @@ func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path:
     if cur_out_res == -1 || (has_orig_canon && (cur_out_res != 0 || !cli_ent_same_canonical(orig_canon, cur_out_canon[0..cur_out_canon_len]))) {
         let _rm = fs.unlink_checked(tmp_path)
         return 1
+    }
+    if must_exist && g_ent_locked_active {
+        if cur_out_res != 0 || !cli_ent_same_canonical(g_ent_locked_canon[0..g_ent_locked_len], cur_out_canon[0..cur_out_canon_len]) {
+            let _rm = fs.unlink_checked(tmp_path)
+            return 1
+        }
     }
     if !must_exist && !cli_ent_check_alias_pre_rename(out_path, cur_out_canon[0..cur_out_canon_len], cur_out_res == 0) {
         let _rm = fs.unlink_checked(tmp_path)
@@ -4622,18 +4632,17 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
             var lock_buf: [4096]u8
             var lock_len: usize
             var lock_held = false
+            g_ent_locked_active = false
             if in_place {
                 if !cli_ent_is_regular_non_symlink(file_path, true) {
                     eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
                     return 1
                 }
-                var canon_buf: [4096]u8
-                var canon_len: usize
-                if cli_ent_resolve_path(file_path, canon_buf[..], &mut canon_len) != 0 {
+                if cli_ent_resolve_path(file_path, g_ent_locked_canon[..], &mut g_ent_locked_len) != 0 {
                     eprintln("{}: {}: cannot resolve target path for in-place lock", cli_program(), file_path)
                     return 1
                 }
-                lock_len = cli_ent_lock_path(canon_buf[0..canon_len].as_str(), lock_buf[..])
+                lock_len = cli_ent_lock_path(g_ent_locked_canon[0..g_ent_locked_len].as_str(), lock_buf[..])
                 if lock_len == 0 {
                     eprintln("{}: {}: path too long for in-place lock", cli_program(), file_path)
                     return 1
@@ -4644,10 +4653,12 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
                     return 1
                 }
                 lock_held = true
+                g_ent_locked_active = true
             }
             if lock_held {
                 let lock_path = lock_buf[0..lock_len].as_str()
                 let rc = cli_ent_mutate_exec(blob, file_path, out_path, id, sec_data, expect_digest, has_expect, after_id, has_after, before_id, has_before, allow_cap, in_place, json, is_replace, is_insert, is_delete, is_apply)
+                g_ent_locked_active = false
                 let ul = fs.unlink_checked(lock_path)
                 if ul.err != 0 {
                     if rc == 0 {
@@ -4665,9 +4676,17 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
 }
 
 func cli_ent_mutate_exec(blob: []u8, file_path: str, out_path: str, id: str, sec_data: []u8, expect_digest: str, has_expect: bool, after_id: str, has_after: bool, before_id: str, has_before: bool, allow_cap: bool, in_place: bool, json: bool, is_replace: bool, is_insert: bool, is_delete: bool, is_apply: bool) -> i32 uses /fs:rw, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
-    if in_place && !cli_ent_is_regular_non_symlink(file_path, true) {
-        eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
-        return 1
+    if in_place {
+        if !cli_ent_is_regular_non_symlink(file_path, true) {
+            eprintln("{}: {}: refusing in-place edit on symlink or non-regular file", cli_program(), file_path)
+            return 1
+        }
+        var cur_canon: [4096]u8
+        var cur_len: usize
+        if g_ent_locked_active && (cli_ent_resolve_path(file_path, cur_canon[..], &mut cur_len) != 0 || !cli_ent_same_canonical(g_ent_locked_canon[0..g_ent_locked_len], cur_canon[0..cur_len])) {
+            eprintln("{}: {}: target path changed after acquiring in-place lock", cli_program(), file_path)
+            return 1
+        }
     }
     ent_reset()
     var init_len: usize
