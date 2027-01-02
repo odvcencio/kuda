@@ -1,0 +1,259 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEED_VERSION: v0.25.0
+  SEED_SHA256_LINUX_AMD64: 3171e80d54df8d7d850e124f67eabb8ef93334c15aabd559335209480d69a7ee
+  SEED_SHA256_LINUX_ARM64: 14441d073c61e2082228e458d227632a2dc1e633efabe3d62ff61f86344040ff
+  SEED_SHA256_DARWIN_ARM64: 93c86e6ff53eaab5a6d2d5f1dfa25e0e02b2615cfd2d5123fc41c96775a3a07e
+  SEED_SHA256_WINDOWS_AMD64: 166f85e80be3a38ff5cac6319b14576c73782afff452d32bf458bea02bf025a3
+
+jobs:
+  linux-amd64:
+    name: linux/amd64 (policy, check, 4-stage fixed-point, 107/107 suites)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install sandbox dependencies for isolated self-host verification
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-linux-amd64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ASSET}" "${URL}"
+          echo "${SEED_SHA256_LINUX_AMD64}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/seed"
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}/seed"
+          echo "KUDA_BIN=${RUNNER_TEMP}/seed/kuda-selfhost-linux-amd64/bin/kuda" >> "${GITHUB_ENV}"
+
+      - name: Policy check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE_REF="origin/main"
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if [ -z "${BEFORE_SHA}" ] || [ "${BEFORE_SHA}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "error: push event before SHA '${BEFORE_SHA}' is missing or unavailable; refusing partial policy check" >&2
+              exit 1
+            fi
+            BASE_REF="${BEFORE_SHA}"
+          fi
+          "${KUDA_BIN}" run scripts/check_policy.kd -- "${BASE_REF}"
+
+      - name: 4-stage self-host fixed-point, package checks, and full native suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          "${KUDA_BIN}" run scripts/package_selfhost_native.kd -- "${KUDA_BIN}" "${RUNNER_TEMP}/kuda-pkg"
+          STAGE4="${RUNNER_TEMP}/kuda-pkg/check/four/program"
+          "${STAGE4}" check kudac
+          "${STAGE4}" check kudac/standalone
+          mkdir -p "${RUNNER_TEMP}/summary"
+          cp "${RUNNER_TEMP}/kuda-pkg/kuda-selfhost-linux-amd64.tar.gz.sha256" "${RUNNER_TEMP}/summary/"
+          sha256sum "${STAGE4}" > "${RUNNER_TEMP}/summary/stage4.sha256"
+          stat -c 'stage4_bytes=%s' "${STAGE4}" > "${RUNNER_TEMP}/summary/stage4.size"
+
+      - name: Upload linux/amd64 fixed-point summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-point-linux-amd64
+          path: ${{ runner.temp }}/summary
+          retention-days: 14
+
+  darwin-reference:
+    name: linux/amd64 -> darwin_tasks reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-linux-amd64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ASSET}" "${URL}"
+          echo "${SEED_SHA256_LINUX_AMD64}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/seed"
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}/seed"
+          echo "KUDA_BIN=${RUNNER_TEMP}/seed/kuda-selfhost-linux-amd64/bin/kuda" >> "${GITHUB_ENV}"
+
+      - name: Generate darwin_tasks reference results
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${KUDA_BIN}" build --no-cache --bundle kudac/standalone/native.libs -o "${RUNNER_TEMP}/stage1" kudac/standalone
+          mkdir -p "${RUNNER_TEMP}/darwin-tasks-results"
+          "${RUNNER_TEMP}/stage1" run scripts/test_kudac_darwin_tasks.kd -- "${RUNNER_TEMP}/stage1" "${RUNNER_TEMP}/darwin-tasks-results"
+
+      - name: Upload darwin_tasks reference results
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwin-tasks-results
+          path: ${{ runner.temp }}/darwin-tasks-results/results.txt
+          retention-days: 1
+
+  linux-arm64:
+    name: linux/arm64 (native 3-stage fixed-point + core suites)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-linux-arm64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ASSET}" "${URL}"
+          echo "${SEED_SHA256_LINUX_ARM64}  ${RUNNER_TEMP}/${ASSET}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/seed"
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}/seed"
+          echo "KUDA_BIN=${RUNNER_TEMP}/seed/kuda-selfhost-linux-arm64/bin/kuda" >> "${GITHUB_ENV}"
+
+      - name: Verify native fixed-point and core suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          "${KUDA_BIN}" run scripts/ci_verify_native.kd -- "${KUDA_BIN}" "${RUNNER_TEMP}/kuda-arm64"
+
+      - name: Upload linux/arm64 fixed-point receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-point-linux-arm64
+          path: ${{ runner.temp }}/kuda-arm64/fixed-point.txt
+          retention-days: 14
+
+  darwin-arm64:
+    name: darwin/arm64 (native 3-stage fixed-point + macOS suites)
+    needs: darwin-reference
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download darwin_tasks reference results
+        uses: actions/download-artifact@v4
+        with:
+          name: darwin-tasks-results
+          path: ${{ runner.temp }}/darwin-tasks-results
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-darwin-arm64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ASSET}" "${URL}"
+          echo "${SEED_SHA256_DARWIN_ARM64}  ${RUNNER_TEMP}/${ASSET}" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/seed"
+          tar -xzf "${RUNNER_TEMP}/${ASSET}" -C "${RUNNER_TEMP}/seed"
+          echo "KUDA_BIN=${RUNNER_TEMP}/seed/kuda-selfhost-darwin-arm64/bin/kuda" >> "${GITHUB_ENV}"
+
+      - name: Verify native fixed-point and macOS suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          # test_kudac_cli.kd invokes GNU `stat -c %a` and runs on Linux runners.
+          "${KUDA_BIN}" run scripts/ci_verify_native.kd -- "${KUDA_BIN}" "${RUNNER_TEMP}/kuda-darwin" --darwin-tasks-dir="${RUNNER_TEMP}/darwin-tasks-results"
+
+      - name: Upload darwin/arm64 fixed-point receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-point-darwin-arm64
+          path: ${{ runner.temp }}/kuda-darwin/fixed-point.txt
+          retention-days: 14
+
+  windows-amd64:
+    name: windows/amd64 (native 3-stage fixed-point + native checks)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Keep LF line endings for reproducible source inputs
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download and verify pinned seed compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ASSET="kuda-selfhost-windows-amd64.tar.gz"
+          URL="https://github.com/odvcencio/kuda/releases/download/${SEED_VERSION}/${ASSET}"
+          UNIX_TMP="$(cygpath -u "${RUNNER_TEMP}")"
+          WIN_TMP="$(cygpath -m "${RUNNER_TEMP}")"
+          (
+            cd "${UNIX_TMP}"
+            curl -fsSL -o "${ASSET}" "${URL}"
+            echo "${SEED_SHA256_WINDOWS_AMD64}  ${ASSET}" | sha256sum -c -
+            mkdir -p seed
+            tar -xzf "${ASSET}" -C seed
+          )
+          echo "KUDA_BIN=${WIN_TMP}/seed/kuda-selfhost-windows-amd64/bin/kuda.exe" >> "${GITHUB_ENV}"
+          echo "OUT_DIR=${WIN_TMP}/kuda-windows" >> "${GITHUB_ENV}"
+
+      - name: Verify native fixed-point and Windows checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          # test_kudac_windows.kd, test_kudac_cli.kd, and test_kudac_verdict.kd
+          # call POSIX paths (/usr/bin/env, /bin/sh, /bin/rm) and run on Linux.
+          "${KUDA_BIN}" version
+          VERIFY_BIN="${OUT_DIR}-verify.exe"
+          "${KUDA_BIN}" build -o "${VERIFY_BIN}" scripts/ci_verify_native.kd
+          "${VERIFY_BIN}" "${KUDA_BIN}" "${OUT_DIR}"
+
+      - name: Upload windows/amd64 fixed-point receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-point-windows-amd64
+          path: ${{ runner.temp }}/kuda-windows/fixed-point.txt
+          retention-days: 14
