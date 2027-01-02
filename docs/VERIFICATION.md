@@ -199,6 +199,8 @@ Contract results are emitted alongside `verify` blocks (in stdout and under `"ve
 
 Unlike contract `UNPROVEN`, an `UNPROVEN` `verify` block still ends `kuda verify` with status `1`.
 
+Pass **`--strict`** (`kuda verify --strict`, `#712`) to fail closed (exit `1`) on **any** `UNPROVEN` obligation—including locked `kuda.toml` projects—and add `--json` (`kuda verify --strict --json`) for seal-compatible `"status":"FAIL"` / `"PROVED"` JSON. Separately, `kuda mcp` (`kuda_verify`) returns structured `contracts` entries (`div_non_zero`, `slice_bounds`) with `ok: true` / `isError: false` even when findings are `UNPROVEN` and omits a top-level `"status"` field.
+
 ```kuda
 pkg main
 
@@ -286,9 +288,11 @@ When a test fails, you see the line and the condition, and the command ends with
 
 ## Check a proof from another program
 
-The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT solver (text LRAT or CaDiCaL binary LRAT, strict subset). The caller supplies the formula and streams the proof through standard input. A successful run means the checker derived a contradiction for that formula. A rejected proof leaves the question open.
+The [LRAT example](../examples/lrat/README.md) checks a certificate from a SAT solver (text LRAT or CaDiCaL binary LRAT, strict subset). The caller supplies the formula and streams the proof through standard input. Pass `--stats` to print `peak_rss_kib`, `peak_live_clauses`, `max_clauses`, and consumed `proof_bytes` (`#713`). In `bench/flagship` Workload 3 (`v0.26.0`, `linux/amd64`), the sealed `examples/lrat` ELF is `17,104 B`, streams a 4.57 MB binary proof at `218.65 MB/s` (`4,728 KiB` peak RSS, `65,540 / 262,144` live clauses), and verifies its receipt cleanly. A successful run means the checker derived a contradiction for that formula. A rejected proof leaves the question open.
 
 In `examples/lrat`, failed steps roll back partial state before returning: `insert` (`examples/lrat/check.kd`) decrements `occurrences` and returns already-attached literal blocks and the clause slot when the block pool runs out, and `readClause` (`examples/lrat/main.kd`) restores `cursor` and `depth` when it rejects a duplicate or tautological literal.
+
+For cryptographic primitive verification (RFC/NIST/FIPS vectors, the vendored `C2SP/wycheproof` corpus `1,977 / 1,977` PASS, and the OpenSSL 3.0.13 differential oracle `168 / 168` PASS — skipping cleanly with exit `0` when `/usr/bin/openssl` is absent), see [`CRYPTO_VERIFICATION.md`](CRYPTO_VERIFICATION.md). Both `scripts/test_kudac_wycheproof.kd` and `scripts/test_kudac_crypto_diff.kd` are registered in the `110/110` release suite gate (`scripts/run_suites.kd`). Independent third-party human crypto review and `std.ec` ECDH `Shared` remain outside current coverage.
 
 ## Signed builds, facts, proofs, and receipts
 
@@ -315,7 +319,7 @@ Pass `--proof <path>` to `kuda verify-receipt` to check an artifact stored outsi
 | Do types, error handling, transitive `KD4202` capabilities, `@constant_time` static/machine-code rules, `mirAuditEmit` bounds, and seal/facts/proof digests match? | **Checked** |
 | Do `@requires`/`@ensures` outside the decidable fragment (division, loops, `match`, refs, generics, `impl` methods, runtime calls), `@constant_time` wall-clock timing, or arbitrary code outside `verify` blocks hold? | **Unchecked** |
 
-For numerical proofs in Kuda itself, [`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) provides outward-rounded IEEE-754 interval enclosures (`Interval64` and `Interval32`) built from bit-exact `NextUpF64`/`NextDownF64`/`NextUpF32`/`NextDownF32` steps and error-free transformations (`TwoSum64`, `TwoProd64`). Directed rounding runs purely on IEEE-754 bit patterns without mutating CPU rounding-mode state, so enclosures are identical across `amd64`, `arm64`, and `wasm32`. For compile-time reverse-mode SSA automatic differentiation, `@grad` functions can be differentiated directly on MIR via `@grad_of(f, ...)` and `@value_and_grad(f, ...)` (strict IEEE-754 without fast-math reassociation, a defined subgradient convention at the `abs` kink at `0`, `KD2602` fail-closed outside the differentiable fragment, zero heap allocation, and `@realtime(alloc = 0)` compatible).
+For numerical proofs in Kuda itself, [`stdlib/sci_interval.kd`](../stdlib/sci_interval.kd) provides outward-rounded IEEE-754 interval enclosures (`Interval64` and `Interval32`, including certified transcendentals `IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, and `IvPow` tested against 120-digit reference tables in `#713`) built from bit-exact `NextUpF64`/`NextDownF64`/`NextUpF32`/`NextDownF32` steps and error-free transformations (`TwoSum64`, `TwoProd64`). Directed rounding runs purely on IEEE-754 bit patterns without mutating CPU rounding-mode state, so enclosures are identical across `amd64`, `arm64`, and `wasm32`. For compile-time reverse-mode SSA automatic differentiation, `@grad` functions can be differentiated directly on MIR via `@grad_of(f, ...)` and `@value_and_grad(f, ...)` (strict IEEE-754 without fast-math reassociation, a defined subgradient convention at the `abs` kink at `0`, `KD2602` fail-closed outside the differentiable fragment, zero heap allocation, and `@realtime(alloc = 0)` compatible).
 
 ## What is gone
 

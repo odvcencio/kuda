@@ -8,7 +8,7 @@
 
 # Kuda (`δ&` — *Delta Andromedae*)
 
-Kuda is a systems language with no garbage collector and no external toolchain. The `uses` row of `main`, such as `uses /fs:ro`, lists everything a program may touch, and the compiler refuses a program that touches more. One self-hosted pure-Kuda binary of about 18 MB (`18.0 MB` / `~17.1 MiB` on Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier, fact checker, LSP/MCP servers, Selena shader compiler, and 59 embedded `std.*` modules (plus 7 `--browser=` WebGPU modules). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and NVIDIA GPUs with zero external dependencies.
+Kuda is a systems language with no garbage collector and no external toolchain. Every non-hidden function (exported or private) and callback declares minimal `uses` rows, such as `uses /fs:ro`, listing everything it may touch, and the compiler refuses any function that touches more (`KD4201`, `#715`). One self-hosted pure-Kuda binary of about 18 MB (`18,020,850` bytes on `v0.26.0` Linux/amd64) bundles the compiler, formatter, strict linter, test runner, formal verifier (`--strict`), fact checker, warm CoW `kuda daemon`, LSP/MCP servers, Selena shader compiler, and 62 embedded `std.*` modules (59 named `std.*` entries plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 7 `--browser=` WebGPU modules in `v0.26.0`; `std.gpu.pprof` is added on `main` post-`v0.26.0` in `#733`). It builds programs for Linux, macOS, Windows, iOS, WebAssembly, the browser, and GPUs (`ptx|wgsl|metal|spirv`) with zero external dependencies.
 
 The documentation site is [kuda.m31labs.dev](https://kuda.m31labs.dev).
 
@@ -134,18 +134,18 @@ PASS greets politely
 tests=1 passed=1 failed=0
 ```
 
-`kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda fix main.kd` proposes missing `uses` entries for `main` plus conservative `KD7015`/`KD7019` rewrites. `kuda test --cell` isolates each test in a fresh Linux cell, and `kuda test --embed name=path` passes embedded assets directly. `kuda build -o hello .` writes the program, and `scripts/package_selfhost_native.kd --all-platforms` archives all four native host targets with header checks and `SHA256SUMS`. `kuda help` lists every command, and `kuda help build` explains one.
+`kuda check --json` prints the errors as JSON. `kuda fmt main.kd` prints the file in the standard format, and `kuda fmt --check main.kd` fails if the file differs from it. `kuda fix main.kd` proposes missing `uses` entries for `main` plus conservative `KD7015`/`KD7019` rewrites. `kuda verify --strict` exits `1` on any `UNPROVEN` obligation (`#712`). `kuda test --cell` isolates each test in a fresh Linux cell, `--embed name=path` passes embedded assets directly, and `--changed` skips unchanged tests. `kuda build --jobs=<N>` runs parallel MIR codegen with a 4-target bit-exact `.kfc` cache (`#669`, `#718`, `#726`), and `kuda daemon start` enables warm CoW fork-server builds on Linux (`#720`, `#725`). `kuda build -o hello .` writes the program, and `scripts/package_selfhost_native.kd --all-platforms` archives all four native host targets (including `kuda-selfhost-windows-amd64.zip`) with header checks and `SHA256SUMS` (`110/110` release suites, 5/5 green multi-OS CI on `v0.26.0`). `kuda help` lists every command, and `kuda help build` explains one.
 
 ## What ships with zero dependencies — and when to add a layer
 
 Kuda stands alone out of the box: a single `kuda` executable covers systems programming, networking, post-quantum cryptography, scientific kernels, shader compilation, desktop windows, and markup without installing a C toolchain, package ecosystem, or runtime VM.
 
-| Domain | Included in `std.*` and the `kuda` binary (59 embedded modules) |
+| Domain | Included in `std.*` and the `kuda` binary (62 embedded modules) |
 | --- | --- |
-| Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers) |
-| Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, proof-carrying `--proof`/`--require-proof` receipts, static `@requires`/`@ensures` in `kuda verify`, LRAT proof checking, RFC/NIST/FIPS/Wycheproof-derived crypto vector suites |
-| Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (outward-rounded IEEE-754 intervals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32` |
-| Graphics, shaders & desktop | `std.window` (static X11 / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`) |
+| Systems & network | `std.fs`, `std.env`, `std.path`, `std.tar`, `std.flate`, `std.http`, `std.https`, `std.url`, `std.tls` (TLS 1.3 + ALPN + mTLS), `std.x509`, `std.mesh` (PQ UDP), `std.plan9` (9P2000.L), `std.cell` (Linux sealed cells + pinned macOS/Windows workers), `std.evdev` |
+| Crypto & proofs | `std.crypto`, `std.sha512`, `std.aead`, `std.x25519`, `std.ec` (constant-time P-256 signing), `std.rsa`, `std.bigmod`, `std.pqc` (ML-KEM-768, SHA-3/SHAKE), `std.mldsa` (ML-DSA-65), `std.factotum`, `--seal` ML-DSA-65 receipts, `--facts`/`verify-receipt --require-facts`, proof-carrying `--proof`/`--require-proof` 4-file receipts, `kuda verify --strict` + static `@requires`/`@ensures`, LRAT proof checking (`--stats`), `C2SP/wycheproof` (`1,977/1,977`) & OpenSSL 3.0.13 differential oracle (`168/168`) |
+| Science & SIMD | 3-way SIMD (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128` incl. explicit `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>`), `std.math`, `std.math3d`, `std.decimal`, `std.sci` (certified outward-rounded IEEE-754 intervals & transcendentals, strided views, `GradTape64` reverse-mode AD, FFT, TurboQuant) on native and zero-import `wasm32`, MIR `@grad_of`/`@value_and_grad` (`KD2602`) |
+| Graphics, shaders & desktop | `std.window` (static X11 + live resize/gamepad / Win32 GDI), `std.gpu` (`KFG4` coarse frame graphs), `std.selena`, `std.render` (OpenPBR/spectral path tracing, ReSTIR, SVGF, NanoVDB), `std.color` (ACES 2.0/spectral), `std.camera`, `std.mtlx`, `std.usda`, `std.scene`, `std.stage`, `std.studio`, `std.keyframes`, `std.imageqa`, `std.media`, `std.scene3d`, `std.textlayout` (i18n/BiDi/TTF/WOFF2), `--wayland-display` (pure-GPU Wayland Vulkan WSI), `--direct-display` (Linux Vulkan `VK_KHR_display` / headless), browser WebGPU modules (`stdlib/browser/*`, 7 in `v0.26.0`; `std.gpu.pprof` added post-`v0.26.0` in `#733`) |
 | Web & markup | `std.web` (HTTP/1.1 framing, WebSocket, SSE, signed sessions/CSRF, 24-byte `GSXM` patches), `std.mdpp` (Markdown++ with MathML), `std.json`, `std.toml`, `std.csv`, `std.cbor`, `std.xml`, `std.base64`, `std.hex`, `std.uuid`, `std.wire`, browser `std.scene` / `std.water` |
 
 ### Kuda `std.*` vs. Shimu (and DeltaDB)
@@ -167,11 +167,12 @@ Set a high bar for external dependencies: add one only when it contributes a sub
 | `--platform=darwin/arm64` | A macOS program for Apple silicon (including Metal graphs and pinned desktop cells) |
 | `--platform=windows/amd64` | A Windows program (including Win32 GDI windows, triangle overlays, and AppContainer desktop cells) |
 | `--platform=ios/arm64` | The program inside an iOS app. `ios-simulator/arm64` is for the simulator. |
+| `--wayland-display` | A Linux/amd64 window program presenting through pure-GPU Wayland Vulkan WSI (`#722`) |
 | `--direct-display` | A Linux/amd64 window program presenting through Vulkan `VK_KHR_display` or headless surface with no desktop display server |
-| `--target=wasm32` | A WebAssembly module with `simd128` elementwise `[M]f32` loops and zero-import `std.sci` |
+| `--target=wasm32` | A WebAssembly module with `simd128` explicit vectors & elementwise `[M]f32` loops and zero-import `std.sci` |
 | `--target=browser` | A JavaScript ES module that links local packages, embeds assets, and compiles `std.scene` / `std.water` OpenPBR WebGPU scenes |
 | `--target=gopkg` | A Go source file of numeric functions. In `main`, `-o <folder>` writes a package with assembly for amd64 and arm64. |
-| `--target=ptx` | Kernels for NVIDIA GPUs |
+| `--target=ptx\|wgsl\|metal\|spirv` | Portable `@kernel` compute kernels (`#668`, `#714`) or CUDA `par for` kernels (`--target=ptx`) |
 | `--target=webgpu` | One HTML page that runs a [Selena pass graph](docs/SELENA_GRAPHS.md) with WebGPU. |
 
 [Platforms and concurrency](docs/MULTIPLATFORM_AND_CONCURRENCY.md) says what each platform leaves out.
@@ -203,7 +204,7 @@ kuda run examples/selena/transport -- render studio --draft --size 160 200 --sam
 
 ## Run a WebGPU scene at 1440p
 
-[Open Dock 07 and High Pass in your browser](https://kuda.m31labs.dev/benchmarks). Choose **Watch scene** or time a run and save the results as JSON. Both scenes render at 2560 × 1440.
+[Open all five 1440p WebGPU benchmarks](https://kuda.m31labs.dev/benchmarks) (`Dock 07`, `High Pass`, `Whitecaps`, `Cut Glass`, and `Tidal Lock`) in your browser. Choose **Watch scene**, time a run, or download GPU pass profiles (`pprof` `.pb.gz`, `#733`, `#734`) and inspect them with `kuda pprof top`. All scenes render at 2560 × 1440.
 
 To run [Dock 07](bench/scene3d/live/README.md) locally, start the preview from the Kuda source root with `kuda` on your path.
 

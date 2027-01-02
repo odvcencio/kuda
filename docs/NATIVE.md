@@ -32,7 +32,21 @@ On amd64, `-O2` can also strip-mine dynamic `for i in 0..n` loops over the same 
 
 On arm64, `-O2` has full NEON parity with amd64 for `f32`, `f64`, `i32` and `u32`: fixed-trip `for i in 0..4` and `for i in 0..8` loops (4-byte lanes as one or two 4-lane NEON halves) and `for i in 0..2` and `for i in 0..4` loops (`f64` as one or two 2-lane `.2d` halves), including native integer multiplication (`mul.4s`), plus dynamic strip-mined `for i in 0..n` loops with scalar epilogues. Ordered min/max uses `fcmgt` and `bsl` so ties and unordered (`NaN`) inputs keep the second operand, matching scalar semantics. Register allocation stays strictly within caller-saved `v3..v7` and `v16..v23`.
 
-On `wasm32`, `--target=wasm32` completes 3-way SIMD parity (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128` with prefix `0xfd`): elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place updates, and scalar tails) lower directly to 128-bit WebAssembly vector instructions without external imports.
+On `wasm32`, `--target=wasm32` completes 3-way SIMD parity (`amd64` SSE2/AVX2, `arm64` NEON, `wasm32` `simd128` with prefix `0xfd`): explicit `Vec<f32, 4>`, `Vec<f64, 2>`, `Vec<i32, 4>`, and `Vec<u32, 4>` (`#631`) plus elementwise `[M]f32` loops (`+`, `-`, `*`, `/`, scalar broadcasts, `math.sqrt`, in-place updates, and scalar tails) lower directly to 128-bit WebAssembly vector instructions without external imports.
+
+## Fast builds: on-demand stdlib, `.kfc`, `--jobs`, and `kuda daemon`
+
+`v0.26.0` combines four orthogonal build-speed layers with bit-exact parity against cold single-threaded builds:
+
+- **Lazy on-demand bundled library checking (`#719`):** when checking or building against bundled `std.*`/`x.*` libraries, only transitively reachable function bodies are checked (root packages stay eagerly checked). On single-function synthetic probes: `std.selena` `5.6×` check / `4.3×` total (`191 -> 44 ms`), `std.render` `5.4×` check / `4.1×` total (`231 -> 57 ms`), `std.http` `3.0×` check / `1.6×` total (`21 -> 13 ms`).
+- **4-target `KDFN1`/`.kfc` per-function cache (`#669`, `#718`, `#726`):** content-addressed single-file indexed relocatable function blobs (`kuda-fn-cache-v3`) cover `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64` with cross-target isolation and bit-exact parity.
+- **Parallel MIR codegen (`--jobs=<N>`, `-j <N>`, `KUDA_JOBS=<N>`, `#675`, `#718`, `#726`):** compiles cache-missed MIR functions across forked CoW workers (`1..16`, auto up to 4 when `nfunc >= 64`) targeting all four native platforms from a **Linux host** (`mir_parallel.kd` disables workers on macOS and Windows hosts; `1.11×` `linux/amd64`, `1.23×` `linux/arm64`, `1.08×` `darwin/arm64` on self-builds). `--facts` disables both parallel MIR and the `.kfc` cache.
+- **Warm CoW fork server (`kuda daemon start|stop|status`, `#720`, `#725`):** Linux-only `AF_UNIX` `KDD1` server (`0700` dir, `0600` socket, symlink refusal, `SO_PEERCRED` peer-UID check, fast inode-tuple check with SHA-256 fallback). Pre-warming `unpackRuntime()` and self-hash cuts warm cached build latency **2.4×–2.7×**: `hello_cell` `8.68 -> 3.26 ms`, `lrat` `10.04 -> 3.95 ms`, `std.http` `12.11 -> 4.97 ms`. Pass `--daemon` or set `KUDA_DAEMON=1` on `check`/`build`.
+
+## Automatic differentiation (`@grad`) and portable `@kernel`
+
+- **MIR-lowered `@grad` (`#670`):** annotate pure scalar functions (`f32`/`f64`, arity `1..8`, no `uses` rows) with `@grad` and invoke `@grad_of(f, ...)` or `@value_and_grad(f, ...)` for compile-time reverse-mode SSA AD directly on MIR (strict IEEE-754 without fast-math reassociation, zero heap allocation, `@realtime(alloc = 0)` compatible, `KD2602` fail-closed outside the differentiable fragment). Cross-platform runtime verification beyond `linux/amd64` remains pending.
+- **Portable cross-GPU `@kernel` (`#668`, `#714`):** compile pure pointwise `@kernel` functions to `--target=ptx|wgsl|metal|spirv` (Vulkan 1.3 SPIR-V with optional scalar uniform buffer binding at slot `S`, Metal BF16 stride-2 + `_Params` at `buffer(2S)`). Native CPU scalar execution runs from the exact same `.kd` file; real cross-vendor GPU silicon dispatch parity remains unverified.
 
 On both amd64 and arm64, `-O2` lowers `math.sqrt`, `math.sin`, `math.cos`, `math.tan`, `math.exp`, `math.atan2`, `math.hypot`, `math.asin`, `math.acos` and bit-exact `math.copysign` directly in MIR (zero `math` fallbacks remain). After emitting each MIR function, the internal `mirAuditEmit` pass (`kudac/standalone/mir_verify.kd`) runs automatically to verify that `endPC >= startPC`, the function index is in range, and every reachable block's `pc` stays inside `[startPC, endPC]`. (This check is always on; it is not gated by a CLI flag.)
 
@@ -216,7 +230,7 @@ It prints `hello` and exits with 9, because `revoke` also ends every handle that
 
 Native windowing and desktop GPU presentation use `/window:rw` (and `/gpu:rw` for Vulkan/Metal shaders):
 
-- **Linux (`linux/amd64`)**: `std.window` speaks core X11 wire protocol directly over `/tmp/.X11-unix/X<display>` (reading `MIT-MAGIC-COOKIE-1` from `XAUTHORITY`/`~/.Xauthority` when present) with zero CGo and zero `dlopen`. For GPU shaders, `gpu.present_spirv` presents a compute dispatch through an XCB Vulkan swapchain (`libxcb` is linked only when window APIs are used). For kiosk or console setups without a desktop display server, `kuda build --direct-display` selects the direct Vulkan display runtime: visible windows use `VK_KHR_display` on a foreground Linux virtual console (Ctrl+Q ends polling; closing restores the terminal), and hidden windows use `VK_EXT_headless_surface`.
+- **Linux (`linux/amd64`)**: `std.window` speaks core X11 wire protocol directly over `/tmp/.X11-unix/X<display>` (reading `MIT-MAGIC-COOKIE-1` from `XAUTHORITY`/`~/.Xauthority` when present) with zero CGo and zero `dlopen`, including X11 live resize/fullscreen control flags and joystick/gamepad polling (`/dev/input/js0..3`, `#560`). For GPU shaders, `gpu.present_spirv` presents a compute dispatch through an XCB Vulkan swapchain (`libxcb` is linked only when window APIs are used). Two pure-GPU presentation flags avoid X11: `kuda build --wayland-display` (`#722`) uses Wayland Vulkan WSI, and `kuda build --direct-display` uses `VK_KHR_display` on a foreground Linux virtual console (Ctrl+Q ends polling; closing restores the terminal) or `VK_EXT_headless_surface` for hidden windows.
 - **macOS (`darwin/arm64`)**: Selena graphs present natively on Metal via `OpenWindowGraph`, `SubmitGraph`, and `ResizeGraph`, and `PollDesktopWindow` reports absolute pointer position, scroll wheel, and key/button events alongside the original poll formats. See [SELENA_GRAPHS.md](SELENA_GRAPHS.md#run-a-graph-on-metal).
 - **Windows (`windows/amd64`)**: `std.window` uses Win32 GDI for XRGB8888 pixel buffers, and `window.overlay(vertices, indices)` blends indexed triangles over an accelerated 3D scene. Low-level `window.*` calls below also draw directly on `windows/amd64`.
 - **Pinned desktop cells**: On `darwin/arm64` and `windows/amd64`, `std.cell.SpawnPinned` launches sandboxed worker processes (`sandbox-exec` on macOS, AppContainer + one-process job object on Windows) verified against trusted embedded bytes. See [Pinned desktop workers](CELLS_RUNTIME.md#pinned-desktop-workers).
@@ -644,7 +658,7 @@ The JSON has the profile, the declared size and, for each section, its tag, offs
 
 ## Reproduce a Linux release
 
-The release scripts build the compiler, rebuild it with itself, and pack it for Linux on amd64 and arm64.
+The release scripts build the compiler, rebuild it with itself, and pack archives for all four native host targets (`linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`).
 
 1. Use a Linux/amd64 machine with a clean checkout; the script refuses changed files.
 2. Install `git`, Bubblewrap, `qemu-aarch64`, `readelf`, GNU coreutils, GNU tar and gzip.
@@ -652,13 +666,16 @@ The release scripts build the compiler, rebuild it with itself, and pack it for 
 4. Build into a new folder:
 
 ```sh
-"$KUDA_BIN" run scripts/release_native.kd -- ./output
-cd output
-sha256sum -c kuda-selfhost-linux-amd64.tar.gz.sha256
-sha256sum -c kuda-selfhost-linux-arm64.tar.gz.sha256
+"$KUDA_BIN" run scripts/package_selfhost_native.kd -- "$KUDA_BIN" ./output --all-platforms
+(
+  cd ./output
+  sha256sum kuda-selfhost-*.tar.gz kuda-selfhost-*.zip > SHA256SUMS
+  sha256sum -c SHA256SUMS
+)
+"$KUDA_BIN" run scripts/package_dist.kd -- --version 0.26.0 --dist ./output --out ./dist-packages
 ```
 
-`"$KUDA_BIN" run build.kd -- release` does the same into `dist/standalone`.
+`scripts/release_native.kd -- ./output` and `"$KUDA_BIN" run build.kd -- release` produce the verified Linux archives. `--all-platforms` additionally writes `darwin/arm64` (Mach-O 64-bit ARM64 + ad-hoc signature) and `windows/amd64` (PE32+ tar + pure-Kuda `kuda-selfhost-windows-amd64.zip`, `#724`; `windows/amd64` supports MIR codegen for `97.6%` / `5,908 / 6,050` functions of `kudac/standalone`, `readlink` `sys_89` `#714`, and 32 MiB `PEImports` `#716`). `scripts/package_dist.kd` emits deterministic Debian `.deb` packages plus rendered Homebrew and WinGet 1.6 (`InstallerType: zip`) manifests alongside `packaging/docker/Dockerfile.scratch`. External Homebrew/WinGet tap submissions and OS code signing (macOS notarization / Windows Authenticode) are not yet automated.
 
 The script checks the amd64 compiler in an isolated file system, runs the arm64 compiler in the emulator, and compares both rebuilt compilers byte by byte. It stops at the first difference.
 

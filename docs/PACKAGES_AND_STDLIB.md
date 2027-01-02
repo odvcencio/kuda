@@ -19,7 +19,7 @@ func main() uses /io/stdout:wo {
 
 ### Standard library completeness vs. layered dependencies
 
-One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **59 embedded `std.*` modules** (listed in `kudac/standalone/native.libs`), plus compiler-linked `std.text`, `std.sort`, and `std.crypto`. Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
+One self-hosted pure-Kuda binary bundles the compiler, formatter, strict linter, test runner, formal verifier, LSP/MCP servers, and **62 embedded `std.*` modules** (59 named `std.*` entries in `kudac/standalone/native.libs` plus compiler-linked `std.text`, `std.crypto`, and `std.sort`, alongside 7 `--browser=` modules in `v0.26.0`; `std.gpu.pprof` is added on `main` post-`v0.26.0` in `#733`). Most CLI tools, network services, cryptographic protocols, data-format parsers, CGI renderers, native windows, and sandboxed workers need **zero external dependencies**.
 
 Pull in an external package only when it adds a substantial architectural layer above `std.*`:
 
@@ -100,7 +100,7 @@ Write each value on one line. A list over several lines stops the build with `KD
 - Only the manifest of the project that you build counts. The `allow` row of a dependency does not limit that dependency.
 - `caps` on a dependency limits what that dependency declares, and `pure = true` allows it to declare nothing. More than that stops the build with `KD4305`.
 
-These checks compare `uses` rows across the project and all transitively imported packages. When you run `kuda check kuda.toml` on a project without `kuda.lock`, the CLI also checks its source directory (`src/` or the manifest directory) so transitive `KD4202` errors are caught consistently. The compiler makes sure that the row of `main` is complete, also for what the libraries do, so `allow` holds for the whole program. The row of another function can miss an entry. A dependency with `pure = true` that reads the clock in a function without a row still builds, and only the row of `main` shows `/clock:ro`. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
+These checks compare `uses` rows across the project and all transitively imported packages. Every non-hidden function (exported or private) and callback must declare its minimal `uses` rows (`KD4201`, `#715`), and `@audited_unsafe` encapsulates `/unsafe/*` rights. When you run `kuda check kuda.toml` on a project without `kuda.lock`, the CLI also checks its source directory (`src/` or the manifest directory) so transitive `KD4202` errors are caught consistently. [`SPEC.md`](SPEC.md#41-paths-and-modes) has the rules for rows.
 
 To enforce limits on the running program, use [`kuda build --seal`](../kudac/standalone/README.md#seal-a-program) or [`kuda cell-run`](../kudac/standalone/README.md#run-a-sealed-program-in-a-sandbox).
 
@@ -243,7 +243,7 @@ The [compiler manual](../kudac/standalone/README.md#fetch-a-module) describes `k
 | `std.mesh` | post-quantum zero-trust UDP mesh (`X25519` + `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305`) with a 64-packet sliding `ReplayWindow`; see [the guide](#talk-to-another-node-over-udp) | `BuildHandshakeInit(local_id: &Identity, peer_pk: []u8, sender_id: u32, mut hs: &mut Handshake, mut out: []mut u8) -> !usize uses /rand:ro`, `RespondHandshake`, `CompleteHandshake`, `SealPacket`, `OpenPacket`, `CloseSession`, `WipeHandshake`, `UdpBind`, `UdpSendPacket`, `UdpRecvPacket` |
 | `std.web` | WebSocket, server-sent events, signed sessions, page patches | `WsEncode(mut out: []mut u8, op: u8, data: []u8, mask: []u8) -> usize` |
 
-Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked.
+Nobody outside this project has reviewed `std.tls` and `std.mesh`. `std.x509` does not ask whether a certificate was revoked. Automated verification covers the vendored `C2SP/wycheproof` corpus (`1,977 / 1,977` PASS) and the OpenSSL 3.0.13 differential oracle (`168 / 168` PASS; skips with exit `0` when `/usr/bin/openssl` is absent). `std.ec` does not expose an ECDH `Shared` API. See [`CRYPTO_VERIFICATION.md`](CRYPTO_VERIFICATION.md).
 
 For mutual TLS with `std.tls`:
 
@@ -301,9 +301,9 @@ For RFC 7301 ALPN with `std.tls`:
 | `std.scene3d` | write the data of 3D scenes and frames | `SceneEncodeFrameV2(mut state: []mut u8, packet: []u8, mut b: []mut u8) -> u32` |
 | `std.textlayout` | shape text (incl. i18n/BiDi/Arabic), break lines, present paragraphs, draw glyphs, and read/author/subset/encode fonts (`.kdfont`, TTF, TTC, WOFF1, WOFF2, Brotli). Keep the original file for glyph calls. Use index zero for a standalone font or a zero-based collection index. | `ParseFont(data: []u8) -> FontParseResult`, `ParseFontFace(data: []u8, index: usize) -> FontParseResult`, `EncodeTTF(doc: &FontDoc, mut out: []mut u8) -> EncodeResult` |
 | `std.media` | sound codecs, bit readers, PCM mixing and pixel helpers | `ReadBits(data: []u8, start_bit: usize, n: usize) -> u32` |
-| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, outward-rounded intervals, strided views, reverse-mode AD tape, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
+| `std.sci` | tensor indexes, signal processing, statistics, dual numbers, outward-rounded intervals (including certified `IvExp`, `IvLog`, `IvSin`, `IvCos`, `IvPowInt`, `IvPow`, `#713`), strided views, reverse-mode AD tape, and TurboQuant primitives (2/3/4-bit packing, FWHT, QJL sign dot, ADC LUT) | `Pack4bit(indices: []u8, mut dst: []mut u8) -> usize` |
 
-In `--target=browser` builds, the compiler also bundles browser-specific modules (`std.scene`, `std.scene3d`, `std.camera`, `std.render`, `std.water`, and `std.openpbr`) from `stdlib/browser/`. `x.browser` exists only in `--target=browser` builds; `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
+In `--target=browser` builds, the compiler also bundles browser-specific modules from `stdlib/browser/` (`scene3d`, `water`, `openpbr`, `camera`, `scene`, `render`, and `rig` in `v0.26.0`, plus `pprof` on `main` post-`v0.26.0` in `#733`). `x.browser` exists only in `--target=browser` builds; `browser.Global()` gives such a program the objects of the page. `kuda api web` has an example.
 
 ---
 

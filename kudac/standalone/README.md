@@ -1,6 +1,6 @@
 # Kuda compiler manual
 
-This manual covers the commands and build options of `kuda`, the Kuda compiler. It is for people who write, build and ship Kuda programs. The compiler is one static Linux program of about 11 MB and needs no other toolchain.
+This manual covers the commands and build options of `kuda`, the Kuda compiler. It is for people who write, build and ship Kuda programs. On `linux/amd64`, the `v0.26.0` compiler is one static program of about 18 MB (`18,020,850` bytes) and needs no other toolchain.
 
 Save this as `hello.kd`:
 
@@ -20,7 +20,7 @@ Run it, then build it as a program:
 ./hello
 ```
 
-Both print `hello`. The program for Linux/amd64 has 746 bytes and needs no library.
+Both print `hello`. The program for Linux/amd64 has `730` bytes and needs no library.
 
 `uses /io/stdout:wo` declares a **capability**: a path and a mode that say what a function may touch, here to write to standard output. Capability rows are enforced on every function, not only `main`, covering both direct runtime operations and transitive calls to other functions or function values. Otherwise the build stops with `KD4201`. [Section 4.1 of `docs/SPEC.md`](../../docs/SPEC.md#41-paths-and-modes) has the rules, and the rest of that file describes the language.
 
@@ -100,7 +100,17 @@ These options of `kuda build` have no section of their own:
 | `kuda font inspect file.ttf` | Reads, checks, cuts down and builds font files. `docs/TYPEFACES_AND_FONTS.md` has the details |
 | `kuda web-build app -o dist` | Makes a web page: `app.wasm`, `boot.js` and `index.html`. It compiles one file, so a call of a function in `std` or `x` does not build this way. [Build a folder for WebAssembly](#build-a-folder-for-webassembly) instead |
 | `kuda mll-dir` | Lists the sections of an MLL model file that it reads from standard input |
+| `kuda daemon start\|stop\|status` | Manages the Linux warm CoW fork server (`AF_UNIX` `KDD1`, `SO_PEERCRED`, `2.4×–2.7×` faster warm cached builds with `--daemon` or `KUDA_DAEMON=1`; `#720`, `#725`) |
 | `kuda doctor` | Prints the version, the module cache, the temporary folder and whether `git` is there |
+
+### What changed in `v0.26.0`
+
+- **Full non-`main` `uses` enforcement (`#715`):** every non-hidden function (exported or private) and callback declares minimal `uses` rows (`KD4201`), `@audited_unsafe` encapsulates `/unsafe/*`, and `KD4202` allowlists are preserved.
+- **`kuda verify --strict` (`#712`):** exits `1` on any `UNPROVEN` obligation (including locked `kuda.toml` projects); add `--json` (`kuda verify --strict --json`) for seal-compatible `"status":"FAIL"`/`"PROVED"` JSON. MCP `kuda_verify` reports `contracts` (`div_non_zero`, `slice_bounds`) without a top-level `"status"` field.
+- **Fast builds (`#669`, `#675`, `#718`, `#719`, `#720`, `#725`, `#726`):** lazy on-demand bundled stdlib checking, 4-target bit-exact `KDFN1`/`.kfc` per-function machine-code caching, `--jobs=<N>` / `KUDA_JOBS=<N>` parallel MIR codegen, and warm CoW `kuda daemon`.
+- **Windows `amd64` parity (`#714`, `#716`, `#724`, `#726`):** MIR codegen (`97.6%`, `5,908 / 6,050` functions), `readlink` `sys_89`, 32 MiB `PEImports`, and pure-Kuda `kuda-selfhost-windows-amd64.zip`.
+- **Compute, GPU & display (`#631`, `#668`, `#670`, `#713`, `#714`, `#722`):** explicit `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` on `wasm32` `simd128`, portable `@kernel` (`ptx|wgsl|metal|spirv`; real GPU silicon dispatch parity remains unverified), MIR-lowered `@grad_of`/`@value_and_grad` (`KD2602`), certified `Interval64` transcendentals, and Linux `--wayland-display` pure-GPU Wayland Vulkan WSI.
+- **4-platform release archives (`#709`, `#724`):** `scripts/package_selfhost_native.kd --all-platforms` and `scripts/package_dist.kd` emit tarballs, Windows `.zip`, Debian `.deb`s, Homebrew formula, WinGet 1.6 (`InstallerType: zip`), and `packaging/docker/Dockerfile.scratch`. External tap submissions and OS code signing are not yet automated.
 
 ### Print code as HTML
 
@@ -4811,7 +4821,7 @@ The type names the rights of the function, as a declaration does:
 type Handler = func([]u8) -> i32 uses /io/stdout:wo
 ```
 
-- A function becomes a value only if all its rights are in the type. The compiler looks at what the function does, too: a private function that prints needs `/io/stdout:wo` in the type, even if its declaration does not say so.
+- A function becomes a value only if all its rights are in the type. Every non-hidden function (exported or private) declares its own minimal `uses` row (`KD4201`, `#715`), and the compiler verifies that both its declared row and its transitive effects fit the function type.
 - A call through a value needs the rights of the type, whichever function the value holds.
 - Both errors are `KD4201`.
 
@@ -6118,7 +6128,7 @@ func main() -> !i32 uses /proc:exec, /fs:rw, /clock:ro, /io/stdout:wo {
 
 #### On Windows
 
-[`proc.run`, `proc.spawn`, `proc.exec` and `proc.start_pipes`](#build-for-windows) work on Windows. Use `proc.wait_nb` to collect a pipe child's exit status. Windows lacks `proc.fork`, `proc.start`, `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all`, `fs.symlink` and `fs.readlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits even in a program without tasks.
+[`proc.run`, `proc.spawn`, `proc.exec` and `proc.start_pipes`](#build-for-windows) work on Windows. Use `proc.wait_nb` to collect a pipe child's exit status. `fs.readlink` (`sys_89`) is implemented on Windows via Win32 reparse-point inspection (`#714`). Windows lacks `proc.fork`, `proc.start`, `fs.chmod`, `fs.mode`, `fs.rmdir`, `fs.remove_all` and `fs.symlink`. The program builds, and such a call fails with error 38. `clock.sleep_ms` waits even in a program without tasks.
 
 ## Select native source files by target
 

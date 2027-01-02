@@ -1264,12 +1264,21 @@ The compiler is written in Kuda and builds itself. [`SELF_HOSTING.md`](SELF_HOST
 
 | Target | Command | Input |
 |---|---|---|
-| Native program | `kuda build -o app main.kd` | a file or a folder with `func main` |
-| WebAssembly module | `kuda build --target=wasm32 twice.kd twice.wasm` | a file or a folder with functions that only compute |
+| Native program | `kuda build -o app main.kd` | a file or a folder with `func main` (`--jobs=<N>`/`KUDA_JOBS=<N>` parallel MIR + 4-target `.kfc` cache; `--direct-display` or `--wayland-display` on Linux/amd64) |
+| Warm fork server | `kuda daemon start\|stop\|status` | Linux-only `AF_UNIX` `KDD1` server; pass `--daemon` or `KUDA_DAEMON=1` to `kuda check`/`build` (`#720`, `#725`) |
+| WebAssembly module | `kuda build --target=wasm32 twice.kd twice.wasm` | a file or a folder with functions that only compute (supports explicit `Vec<f32, 4>`/`Vec<f64, 2>`/`Vec<i32, 4>`/`Vec<u32, 4>` on `simd128`, `#631`) |
 | Go file | `kuda build --target=gopkg twice.kd twice.go` | functions that only compute |
-| GPU kernels | `kuda build --target=ptx maps.kd maps.ptx` | functions with one `par for` |
+| Portable GPU kernels | `kuda build --target=ptx\|wgsl\|metal\|spirv maps.kd out` | `@kernel` pointwise functions (`#668`, `#714`) or `par for` CUDA kernels (`--target=ptx`) |
 | Browser module | `kuda build --target=browser -o app.js app.kd` | functions that use `x.browser` |
 | WebGPU page | `kuda build --target=webgpu -o scene.html scene.sel` | a Selena graph, see [`SELENA_GRAPHS.md`](SELENA_GRAPHS.md) |
+
+Key developer commands added or hardened through `v0.26.0`:
+
+- `kuda verify --strict` exits `1` on any `UNPROVEN` obligation (including locked `kuda.toml` projects); add `--json` (`kuda verify --strict --json`) for seal-compatible `"status":"FAIL"`/`"PROVED"` JSON (`#712`).
+- `kuda test --cell` runs each test inside a fresh Linux cell, `--embed name=path` passes embedded assets, and `--changed` skips unchanged tests.
+- `kuda fix` proposes missing `uses` entries for `main` and conservative `KD7015`/`KD7019` rewrites (`#638`).
+- `kuda style` prints the embedded project-level style guide ([`KUDA_STYLE_GUIDE.md`](KUDA_STYLE_GUIDE.md)), alongside `kuda idioms` and `kuda api`.
+- Automatic differentiation (`@grad`, `@grad_of`, `@value_and_grad`) lowers reverse-mode SSA AD on MIR (`f32`/`f64`, arity `1..8`, `@realtime(alloc = 0)`, `KD2602`, `#670`).
 
 `kuda targets` prints the targets and the platforms of a native build. `kuda help` lists the commands, and `kuda help build` the options of one. The [compiler manual](../kudac/standalone/README.md) explains them.
 

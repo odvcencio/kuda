@@ -1,14 +1,18 @@
 <!-- topic: overview | What Kuda is, its targets, and where to look next. -->
-Kuda is a systems language without a garbage collector.
-- The row of `main` names everything that the program may touch:
-  `func main() uses /fs:ro`. The compiler refuses a program that reaches more.
+Kuda is a systems language without a garbage collector (`v0.26.0`).
+- Every non-hidden function (exported or private) and callback declares minimal
+  `uses` rows, such as `func main() uses /fs:ro`. The compiler refuses any
+  function that reaches more (`KD4201`). `@audited_unsafe` encapsulates `/unsafe/*`.
 - A name that starts with a capital letter is exported from its package.
-- `kuda build -o app main.kd` writes one static program. --platform selects the system.
-- Other targets: --target=wasm32, --target=gopkg, --target=ptx, --target=browser and
-  --target=webgpu.
+- `kuda build -o app main.kd` writes one static program. `--platform` selects the
+  system (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `windows/amd64`, `ios/*`).
+- `--jobs=<N>` / `KUDA_JOBS=<N>` runs parallel MIR codegen with a 4-target
+  bit-exact `.kfc` cache. `kuda daemon start` enables the Linux warm CoW fork server.
+- Other targets: `--target=wasm32`, `--target=gopkg`, `--target=ptx|wgsl|metal|spirv`,
+  `--target=browser`, and `--target=webgpu`.
   `kuda targets` lists the targets and the platforms.
 
-Next: `kuda api syntax`, `kuda api sugar`, `kuda api modules`, `kuda idioms`.
+Next: `kuda api syntax`, `kuda api sugar`, `kuda api modules`, `kuda idioms`, `kuda style`.
 `kuda help <command>` prints the usage of a command.
 `kuda explain-error KD3203` describes a diagnostic.
 
@@ -214,10 +218,10 @@ What the calls of the runtime need:
    os.argc, os.argv, os.pid           nothing
    format, panic, assert              nothing
 
-The `uses` row of main must cover everything that the program reaches (KD4201), also
-through other functions and packages. Rows of other functions are checked less
-completely, so read the row of main to see what a program can do. A private function
-needs no row: its callers need what it uses.
+Every non-hidden function (exported or private) and callback must declare a `uses`
+row covering everything it does directly or reaches through callees (`KD4201`).
+Pure functions need no `uses` row. `@audited_unsafe` encapsulates `/unsafe/*`
+rights so pure callers do not inherit them.
 [capabilities] allow in kuda.toml limits the project and every package that it imports
 (KD4202).
 `kuda build --seal` adds a check by the Linux kernel: it kills the program at a system
@@ -258,6 +262,8 @@ func main() uses /io/stdout:wo {
 
 N is a power of two from 2 to 64, and a vector has at most 64 bytes (KD2410).
 vec4f is Vec<f32, 4>, vec4i is Vec<i32, 4>, vec16u8 is Vec<u8, 16>.
+Explicit Vec<f32, 4>, Vec<f64, 2>, Vec<i32, 4>, and Vec<u32, 4> also lower on
+--target=wasm32 using simd128 (0xfd prefix), matching amd64 SSE2/AVX2 and arm64 NEON.
 
 make splat               build a vector
 load store               read or write xs at an element offset
@@ -301,13 +307,15 @@ Pages: a .kdm file in the folder of a package holds HTML components. `kuda check
 
 <!-- topic: modules | The std and x modules inside the compiler. -->
 Import a module by name: `import std.text`, then `text.Trim...`. No download is needed.
+The compiler embeds 62 `std.*` modules (59 named `std.*` entries plus compiler-linked
+`std.text`, `std.crypto`, and `std.sort`).
 
 Text and data
    std.text  std.json  std.toml  std.xml  std.csv  std.cbor  std.wire
    std.time  std.decimal  std.path  std.collections  std.sort  std.core  std.base64
    std.hex  std.uuid  std.mdpp
-Files and archives
-   std.fs  std.tar  std.flate  std.env
+Files, sandboxes and archives
+   std.fs  std.tar  std.flate  std.env  std.cell  std.evdev
 Network
    std.http  std.https  std.url  std.tls  std.x509  std.mesh  std.web
 Cryptography
@@ -315,12 +323,16 @@ Cryptography
    std.mldsa  std.factotum
 Numbers and space
    std.math  std.math3d  std.sci  std.space  std.keyframes
-Graphics, fonts and media
-   std.scene  std.selena  std.scene3d  std.textlayout  std.media
+Graphics, fonts, scenes and media
+   std.camera  std.color  std.gpu  std.imageqa  std.media  std.mtlx  std.render
+   std.scene  std.scene3d  std.selena  std.stage  std.studio  std.textlayout
+   std.usda  std.window
 Protocols
    std.plan9  std.task
 
-x.browser exists only in a build with --target=browser. See `kuda api web`.
+x.browser and 7 --browser= WebGPU modules in v0.26.0 (including std.water and
+std.openpbr; std.gpu.pprof added post-v0.26.0 in #733) exist only in a build
+with --target=browser. See `kuda api web`.
 `kuda doc <file.kd>` prints the exported declarations of a file.
 Every module has an entry in docs/PACKAGES_AND_STDLIB.md of the Kuda repository.
 
@@ -330,27 +342,37 @@ kuda init [name]                       make a project in this folder
 kuda run <file.kd|dir> [-- args...]    compile a program and start it
 kuda build -o <output> <file.kd|dir>   compile a program
 kuda check <file.kd|dir|kuda.toml>     report errors, and write no program; also *.sel
-kuda test <file.kd|dir>                run the test blocks
-kuda verify <file.kd|dir>              check, and prove contracts and layouts
+kuda test [--cell] [--embed n=p] [--changed] <file.kd|dir>  run test blocks
+kuda verify [--strict] [--json] <path> check, and prove contracts and layouts
 kuda lint [--strict] <file.kd>         report doubtful code
+kuda fix [--write] <file.kd>           propose main uses & KD7015/KD7019 rewrites
 kuda fmt [--check] <file.kd>           print a file in the standard format
+kuda daemon start|stop|status          manage the Linux warm CoW fork server
 kuda get                               fetch the dependencies of kuda.toml
 kuda lock [--verify], kuda audit       write or check kuda.lock
 kuda doc <file.kd>                     print the documentation of a file
 kuda md render -                       turn Markdown from standard input into HTML
 kuda highlight <file|->                print code as HTML with colours
 kuda api [topic|word]                  search these topics and the reference
-kuda idioms [section]                  print the style guide
+kuda idioms [section]                  print the idioms guide
+kuda style [section]                   print the project-level style guide
 kuda explain-error <KDxxxx|--all>      describe a diagnostic
 kuda facts <file.kd|dir>               print what each function costs
+kuda pprof top [--cum] [--focus NAME]  inspect CPU/GPU profiles (--focus post-v0.26.0)
 kuda lsp, kuda mcp                     serve an editor, serve an agent
 
 Common flags of build:
    --platform=<os/arch>   the system of the program; `kuda targets` lists them
+   --target=<t>           wasm32, gopkg, ptx, wgsl, metal, spirv, browser, webgpu
+   --jobs=<N>, -j <N>     parallel MIR codegen (1..16; 4-target .kfc cache)
+   --daemon               send check/build to the warm kuda daemon (Linux only)
+   --direct-display       direct Vulkan VK_KHR_display/headless (Linux amd64)
+   --wayland-display      pure-GPU Wayland Vulkan WSI (Linux amd64)
    --seal                 let the Linux kernel refuse other system calls
    --seal=strict          also deny undeclared network and process calls
+   --proof=<verdict.json> bind a verify/LRAT verdict into the signed receipt
    --sign-key=<file>      sign the sealed program with a mod keygen key
-kuda verify-receipt --require-signed --pubkey <trusted-hex> <program>
+kuda verify-receipt --require-signed --pubkey <trusted-hex> [--require-facts] [--require-proof] <program>
    --pprof                sample CPU use
    --embed <name>=<path>  put a file into the program
 
