@@ -193,17 +193,25 @@ const (
     EFF_GPU: u64 = 1u64 << 31
     EFF_UNSAFE_RAW: u64 = 1u64 << 32
     EFF_FACTOTUM_CTL: u64 = 1u64 << 33
+    EFF_FACTOTUM_RO: u64 = 1u64 << 34
     EFF_ALL_FS: u64 = 15u64
     EFF_ALL_NET: u64 = 31u64 << 4
     EFF_ALL_TCP: u64 = 31u64 << 9
     EFF_ALL_UDP: u64 = 31u64 << 14
-    EFF_ALL: u64 = 0x3ffffffffu64
+    EFF_ALL: u64 = 0x7ffffffffu64
 )
 
 struct EntEdge {
     caller: u32,
     callee_name: u32,
     side: u32,
+    is_method: bool,
+}
+
+struct EntCbCap {
+    name: u32,
+    path: u32,
+    mode: u32,
 }
 
 struct EntEffCap {
@@ -1669,6 +1677,7 @@ func ent_build(blob: []u8, root: u32, raw: []u8, src: []u8) -> u32 {
     g_ent_const_spec = ast_find_sym(blob, "const_spec")
     g_ent_var_spec = ast_find_sym(blob, "var_spec")
     g_ent_ssym_func_row = ast_find_sym(blob, "func_row")
+    g_ent_ssym_param = ast_find_sym(blob, "param")
     return ar.decl_count
 }
 
@@ -2170,13 +2179,13 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
             root_m |= EFF_FS_STAT
         }
         if is_ro {
-            root_m |= EFF_FS_RO | EFF_STDIN | EFF_CLOCK | EFF_ENV | EFF_RAND | EFF_UNSAFE_RAW | EFF_FACTOTUM
+            root_m |= EFF_FS_RO | EFF_STDIN | EFF_CLOCK | EFF_ENV | EFF_RAND | EFF_UNSAFE_RAW | EFF_FACTOTUM_RO
         }
         if is_wo {
             root_m |= EFF_FS_WO | EFF_STDOUT | EFF_STDERR
         }
         if is_rw {
-            root_m |= EFF_FS_RW | EFF_AUDIO | EFF_WINDOW | EFF_GPU
+            root_m |= EFF_FS_RW | EFF_AUDIO | EFF_WINDOW | EFF_GPU | EFF_FACTOTUM
         }
         if is_ctl {
             root_m |= EFF_FACTOTUM_CTL
@@ -2206,10 +2215,13 @@ func ent_eff_from_path_mode(path: str, mode: u32) -> u64 {
     }
     if path == "/factotum" || path.starts_with("/factotum/") {
         if mode == SEMA_MODE_CTL {
-            return EFF_FACTOTUM | EFF_FACTOTUM_CTL
+            return EFF_FACTOTUM_RO | EFF_FACTOTUM | EFF_FACTOTUM_CTL
         }
-        if mode == SEMA_MODE_RW || mode == SEMA_MODE_RO {
-            return EFF_FACTOTUM
+        if mode == SEMA_MODE_RW {
+            return EFF_FACTOTUM_RO | EFF_FACTOTUM
+        }
+        if mode == SEMA_MODE_RO {
+            return EFF_FACTOTUM_RO
         }
         return 0
     }
@@ -2338,9 +2350,9 @@ func ent_extra_builtin_eff(src: []u8, st: u32, en: u32) -> u64 {
     if name.starts_with("factotum.") {
         let op = str.slice(name, 9, name.len)
         if op == "dial_unix" {
-            return EFF_FACTOTUM | EFF_FACTOTUM_CTL
+            return EFF_FACTOTUM_RO | EFF_FACTOTUM | EFF_FACTOTUM_CTL
         }
-        return EFF_FACTOTUM
+        return EFF_FACTOTUM_RO | EFF_FACTOTUM
     }
     if name.starts_with("proc.") {
         let op = str.slice(name, 5, name.len)
@@ -2404,6 +2416,62 @@ func ent_add_eff_pcap(owner: u32, side: u32, path: u32, mode: u32) -> bool {
     return true
 }
 
+var g_ent_ssym_param: u32
+
+func ent_collect_fn_cb_params(src: []u8, nd: u32, decl_start: u32, mut cbs: []mut EntCbCap, n_cbs: &mut usize) {
+    // Collect callback parameter func_rows strictly from the signature header
+    // (before `{`) so invoking `cb(...)` propagates `cb`'s declared effects.
+    var cur_param_name: u32
+    var param_sym_seen = false
+    walk_begin(nd, decl_start)
+    while walk_next() {
+        let node = walk_node()
+        let sym = cst_sym[node] as u32
+        if walk_leaving {
+            if sym == g_ent_ssym_param {
+                cur_param_name = 0
+                param_sym_seen = false
+            }
+            continue
+        }
+        if sym == g_sym_identifier && !param_sym_seen {
+            let st = walk_start()
+            let en = st + cst_size[node]
+            if en > st && (en as usize) <= src.len && st > decl_start {
+                var seen_lparen = false
+                var q = decl_start
+                while q < st {
+                    if src[q as usize] == 40u8 {
+                        seen_lparen = true
+                    } else if src[q as usize] == 123u8 {
+                        return
+                    }
+                    q += 1
+                }
+                if seen_lparen {
+                    cur_param_name = ent_source(st, en)
+                    param_sym_seen = true
+                }
+            }
+        }
+        if sym == g_ent_ssym_func_row && cur_param_name != 0 {
+            let path = walk_child(0)
+            let label = walk_child(2)
+            var mode = SEMA_MODE_RO
+            if label.en > label.st {
+                mode = sema_mode_bits(src, label.st, label.en)
+                if ast_src_eq(src, label.st, label.en, "exec") {
+                    mode = ENT_EXEC
+                }
+            }
+            if path.en > path.st && *n_cbs < cbs.len {
+                cbs[*n_cbs] = EntCbCap.{ name: cur_param_name, path: ent_source(path.st, path.en), mode: mode }
+                * n_cbs += 1
+            }
+        }
+    }
+}
+
 func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
     let nd = ast_cst_node[di]
     let v = g_ent_values[key * 3 + side]
@@ -2423,16 +2491,15 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         if g_ent_error != 0 {
             return
         }
-        if owner != key {
-            g_ent_eff_mask[key * 3 + side] |= ent_eff_from_path_mode(ent_text(row.path), row.mode)
-            let _a2 = ent_add_eff_pcap(key, side, row.path, row.mode)
-            if g_ent_error != 0 {
-                return
-            }
-        }
+    }
+    var cbs: [64]EntCbCap
+    var n_cbs: usize
+    if ast_kind[di] == AST_DECL_FN {
+        ent_collect_fn_cb_params(src, nd, sema_compute_cst_decl_start(di), cbs[..], &mut n_cbs)
     }
     var mask: u64
     var cur_method: u32
+    let is_impl = ast_kind[di] == AST_DECL_IMPL
     walk_begin(nd, sema_compute_cst_decl_start(di))
     while walk_next() {
         let node = walk_node()
@@ -2443,7 +2510,7 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
             }
             continue
         }
-        if ast_kind[di] == AST_DECL_IMPL && sym == g_ent_impl_method {
+        if is_impl && sym == g_ent_impl_method {
             let mname = ent_member_name(sym)
             if mname != 0 {
                 cur_method = ent_key(key, ENT_METHOD, mname)
@@ -2453,9 +2520,10 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         if sym == g_ssym_rfork {
             let st = walk_start()
             if st < (src.len as u32) && NamespaceRfork(src[(st as usize)..]) {
-                mask |= EFF_PROC_NS
                 if cur_method != 0 {
                     g_ent_eff_mask[cur_method * 3 + side] |= EFF_PROC_NS
+                } else {
+                    mask |= EFF_PROC_NS
                 }
             }
             continue
@@ -2471,15 +2539,40 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
         }
         let eff = ent_extra_builtin_eff(src, id_st, id_en)
         if eff != 0 {
-            mask |= eff
             if cur_method != 0 {
                 g_ent_eff_mask[cur_method * 3 + side] |= eff
+            } else {
+                mask |= eff
             }
             continue
         }
         var ename: u32
-        if callee.sym == g_sym_identifier && !sema_builtin_call(src[(id_st as usize)..(id_en as usize)].as_str()) {
-            ename = ent_source(id_st, id_en)
+        var is_method_call = false
+        if callee.sym == g_sym_identifier {
+            let ident_s = src[(id_st as usize)..(id_en as usize)].as_str()
+            var matched_cb = false
+            for ci in 0..n_cbs {
+                if ent_text(cbs[ci].name) == ident_s {
+                    matched_cb = true
+                    let cb_eff = ent_eff_from_path_mode(ent_text(cbs[ci].path), cbs[ci].mode)
+                    let target_owner = if cur_method != 0 {
+                        cur_method
+                    } else {
+                        key
+                    }
+                    g_ent_eff_mask[target_owner * 3 + side] |= cb_eff
+                    let _cb_pc = ent_add_eff_pcap(target_owner, side, cbs[ci].path, cbs[ci].mode)
+                    if g_ent_error != 0 {
+                        return
+                    }
+                }
+            }
+            if matched_cb {
+                continue
+            }
+            if !sema_builtin_call(ident_s) {
+                ename = ent_source(id_st, id_en)
+            }
         } else if callee.sym == g_ssym_field_expr {
             var dot_pos = id_en
             while dot_pos > id_st && src[(dot_pos - 1) as usize] != ENT_BYTE_DOT {
@@ -2487,30 +2580,30 @@ func ent_scan_fn_effects(src: []u8, key: u32, di: u32, side: u32) {
             }
             if dot_pos > id_st && dot_pos < id_en {
                 ename = ent_source(dot_pos, id_en)
+                is_method_call = true
             }
         }
         if ename != 0 {
+            let caller_key = if cur_method != 0 {
+                cur_method
+            } else {
+                key
+            }
             guard g_ent_nedges < ENT_MAX_EDGES else {
                 ent_full(ENT_OF_KEYS, ENT_MAX_EDGES, ENT_MAX_EDGES + 1)
                 return
             }
-            g_ent_edges[g_ent_nedges] = EntEdge.{ caller: key, callee_name: ename, side: side }
+            g_ent_edges[g_ent_nedges] = EntEdge.{ caller: caller_key, callee_name: ename, side: side, is_method: is_method_call }
             g_ent_nedges += 1
-            if cur_method != 0 {
-                guard g_ent_nedges < ENT_MAX_EDGES else {
-                    ent_full(ENT_OF_KEYS, ENT_MAX_EDGES, ENT_MAX_EDGES + 1)
-                    return
-                }
-                g_ent_edges[g_ent_nedges] = EntEdge.{ caller: cur_method, callee_name: ename, side: side }
-                g_ent_nedges += 1
-            }
         }
     }
     if walk_overflow {
         g_ent_error = ENT_PARSER
         return
     }
-    g_ent_eff_mask[key * 3 + side] |= mask
+    if !is_impl {
+        g_ent_eff_mask[key * 3 + side] |= mask
+    }
 }
 
 func ent_fn_matches_short_name(ke: EntKey, short_name: str) -> bool {
@@ -2574,18 +2667,25 @@ func ent_merge_callee_into(caller: u32, side: u32, callee: u32, cside: u32) -> b
     return changed
 }
 
-func ent_propagate_edge_side(e: EntEdge, cside: u32) -> bool {
+func ent_propagate_edge_side(e: EntEdge, cside: u32, only_if_unique: bool) -> bool {
     let cname = ent_text(e.callee_name)
+    var unique_match: u32
+    var match_count: u32
     var changed = false
     var k = g_ent_keys[0].child
     while k != 0 {
         let ke = g_ent_keys[k]
         if g_ent_values[k * 3 + cside].full != 0 && ent_fn_matches_short_name(ke, cname) {
-            if ent_merge_callee_into(e.caller, e.side, k, cside) {
-                changed = true
-            }
-            if g_ent_error != 0 {
-                return changed
+            if only_if_unique {
+                unique_match = k
+                match_count += 1
+            } else {
+                if ent_merge_callee_into(e.caller, e.side, k, cside) {
+                    changed = true
+                }
+                if g_ent_error != 0 {
+                    return changed
+                }
             }
         }
         // Also inspect child methods of impl/trait blocks.
@@ -2594,11 +2694,16 @@ func ent_propagate_edge_side(e: EntEdge, cside: u32) -> bool {
             while mk != 0 {
                 let mke = g_ent_keys[mk]
                 if g_ent_values[mk * 3 + cside].full != 0 && ent_fn_matches_short_name(mke, cname) {
-                    if ent_merge_callee_into(e.caller, e.side, mk, cside) {
-                        changed = true
-                    }
-                    if g_ent_error != 0 {
-                        return changed
+                    if only_if_unique {
+                        unique_match = mk
+                        match_count += 1
+                    } else {
+                        if ent_merge_callee_into(e.caller, e.side, mk, cside) {
+                            changed = true
+                        }
+                        if g_ent_error != 0 {
+                            return changed
+                        }
                     }
                 }
                 mk = mke.next
@@ -2606,10 +2711,16 @@ func ent_propagate_edge_side(e: EntEdge, cside: u32) -> bool {
         }
         k = ke.next
     }
+    // On the old (baseline) side, only inherit effects from an unambiguously
+    // resolved callee so pure A.Read() never inherits effectful B.Read().
+    if only_if_unique && match_count == 1 && unique_match != 0 {
+        return ent_merge_callee_into(e.caller, e.side, unique_match, cside)
+    }
     return changed
 }
 
 func ent_finalize_eff_caps(side: u32, is_snip: bool) {
+    let only_unique = side == ENT_OURS
     let max_rounds = g_ent_nkeys + 1
     var changed = true
     var rounds: u32
@@ -2621,14 +2732,14 @@ func ent_finalize_eff_caps(side: u32, is_snip: bool) {
             if e.side != side {
                 continue
             }
-            if ent_propagate_edge_side(e, side) {
+            if ent_propagate_edge_side(e, side, only_unique) {
                 changed = true
             }
             if g_ent_error != 0 {
                 return
             }
             if is_snip {
-                if ent_propagate_edge_side(e, ENT_OURS) {
+                if ent_propagate_edge_side(e, ENT_OURS, false) {
                     changed = true
                 }
                 if g_ent_error != 0 {
@@ -2693,6 +2804,8 @@ func ent_eff_gains_append(gained: u64) {
         ent_eff_append_name(&mut started, "/factotum:ctl")
     } else if (gained & EFF_FACTOTUM) != 0 {
         ent_eff_append_name(&mut started, "/factotum:rw")
+    } else if (gained & EFF_FACTOTUM_RO) != 0 {
+        ent_eff_append_name(&mut started, "/factotum:ro")
     }
     if (gained & EFF_STDOUT) != 0 {
         ent_eff_append_name(&mut started, "/io/stdout:wo")
@@ -2726,19 +2839,19 @@ func ent_eff_gains_append(gained: u64) {
     }
 }
 
-func ent_cap_widened_check(old_key: u32, fresh_key: u32, old_val: EntValue, fresh_val: EntValue) -> bool {
-    if ent_wider(old_val, fresh_val) {
-        ent_cap_widened_fail(old_key, old_val, fresh_val)
-        return false
+func ent_check_eff_pair(old_key: u32, fresh_key: u32, label_key: u32) -> bool {
+    let old_eff = if old_key != 0 {
+        g_ent_eff_mask[old_key * 3 + ENT_OURS]
+    } else {
+        0u64
     }
-    let old_eff = g_ent_eff_mask[old_key * 3 + ENT_OURS]
     let fresh_eff = g_ent_eff_mask[fresh_key * 3 + ENT_THEIRS]
     let gained = fresh_eff & (EFF_ALL ^ old_eff)
     if gained != 0 {
         g_ent_error = ENT_CAP_WIDENED
         g_ent_detail_len = 0
         ent_detail_put("capability widened for ")
-        ent_detail_put(ent_text(g_ent_keys[old_key].name))
+        ent_detail_put(ent_text(g_ent_keys[label_key].name))
         ent_detail_put(": ")
         ent_eff_gains_append(gained)
         ent_detail_put(" (inferred; use --allow-cap-widening to allow)")
@@ -2752,28 +2865,67 @@ func ent_cap_widened_check(old_key: u32, fresh_key: u32, old_val: EntValue, fres
         }
         let n = g_ent_spans[need.path]
         var covered = false
-        for j in 0u32..g_ent_neff_pcaps {
-            let have = g_ent_eff_pcaps[j]
-            if have.owner != old_key || have.side != ENT_OURS {
-                continue
-            }
-            let h = g_ent_spans[have.path]
-            if sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
-                covered = true
-                break
+        if old_key != 0 {
+            for j in 0u32..g_ent_neff_pcaps {
+                let have = g_ent_eff_pcaps[j]
+                if have.owner != old_key || have.side != ENT_OURS {
+                    continue
+                }
+                let h = g_ent_spans[have.path]
+                if sema_mode_covers(have.mode, need.mode) && sema_path_covers(g_ent_pool[0usize..(g_ent_used as usize)], h.start, h.end, n.start, n.end) {
+                    covered = true
+                    break
+                }
             }
         }
         guard covered else {
             g_ent_error = ENT_CAP_WIDENED
             g_ent_detail_len = 0
             ent_detail_put("capability widened for ")
-            ent_detail_put(ent_text(g_ent_keys[old_key].name))
+            ent_detail_put(ent_text(g_ent_keys[label_key].name))
             ent_detail_put(": ")
             ent_detail_put(ent_text(need.path))
             ent_detail_put(":")
             ent_detail_put(ent_mode_name(need.mode))
             ent_detail_put(" (transitive path scope; use --allow-cap-widening to allow)")
             return false
+        }
+    }
+    return true
+}
+
+func ent_cap_widened_check(old_key: u32, fresh_key: u32, old_val: EntValue, fresh_val: EntValue) -> bool {
+    if ent_wider(old_val, fresh_val) {
+        ent_cap_widened_fail(old_key, old_val, fresh_val)
+        return false
+    }
+    if !ent_check_eff_pair(old_key, fresh_key, old_key) {
+        return false
+    }
+    // Compare each method of an impl/trait independently so effects in method A
+    // never mask newly added effects in method B.
+    let fkind = g_ent_keys[fresh_key].kind
+    if fkind == AST_DECL_IMPL || fkind == AST_DECL_TRAIT {
+        var fm = g_ent_keys[fresh_key].child
+        while fm != 0 {
+            let fm_ke = g_ent_keys[fm]
+            if fm_ke.kind == ENT_METHOD && g_ent_values[fm * 3 + ENT_THEIRS].full != 0 {
+                let mname = ent_text(fm_ke.name)
+                var om = g_ent_keys[old_key].child
+                var matched_om: u32
+                while om != 0 {
+                    let om_ke = g_ent_keys[om]
+                    if om_ke.kind == ENT_METHOD && g_ent_values[om * 3 + ENT_OURS].full != 0 && ent_text(om_ke.name) == mname {
+                        matched_om = om
+                        break
+                    }
+                    om = om_ke.next
+                }
+                if !ent_check_eff_pair(matched_om, fm, fm) {
+                    return false
+                }
+            }
+            fm = fm_ke.next
         }
     }
     return true
