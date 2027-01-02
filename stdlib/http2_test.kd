@@ -1,0 +1,521 @@
+// Comprehensive unit & RFC vector tests for std.http2:
+// - RFC 9113 binary frame codec, control frame helpers, padding/priority stripping
+// - @fsm H2StreamState lifecycle and formal guard helpers
+// - RFC 7541 Appendix C.1, C.2, C.3, C.4, C.5, C.6 HPACK vectors
+// - Dynamic table 4096B byte-cap eviction, 128-entry wrap, compaction, and SetMaxSize
+// - Malformed frame, malformed HPACK, integer overflow, and Huffman error rejection
+pkg std.http2
+
+func fillStressNameVal(seq: usize, mut nbuf: []mut u8, mut vbuf: []mut u8) -> (usize, usize) {
+    let nlen: usize = 6 + (seq % 19)
+    let vlen: usize = 8 + ((seq * 7) % 33)
+    nbuf[0] = b"h"[0]
+    nbuf[1] = (48 + ((seq / 100) % 10)) as u8
+    nbuf[2] = (48 + ((seq / 10) % 10)) as u8
+    nbuf[3] = (48 + (seq % 10)) as u8
+    nbuf[4] = b"-"[0]
+    for i in 5..nlen {
+        nbuf[i] = (97 + ((seq + i) % 26)) as u8
+    }
+    vbuf[0] = b"v"[0]
+    vbuf[1] = (48 + ((seq / 100) % 10)) as u8
+    vbuf[2] = (48 + ((seq / 10) % 10)) as u8
+    vbuf[3] = (48 + (seq % 10)) as u8
+    vbuf[4] = b"-"[0]
+    for i in 5..vlen {
+        vbuf[i] = (65 + ((seq * 3 + i) % 26)) as u8
+    }
+    return (nlen, vlen)
+}
+
+test "RFC 9113 preface and frame header encode/decode + malformed rejection" {
+    assert(H2Preface().len == H2_PREFACE_LEN)
+    assert(bytesEqual(H2Preface(), b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+    var buf: [64]u8
+    let hdr = H2FrameHeader.{ length: 42u32, stream_id: 7u32, frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM }
+    assert(EncodeH2FrameHeader(&hdr, buf[..]))
+    var dec: H2FrameHeader
+    assert(DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    assert(dec.length == 42u32 && dec.stream_id == 7u32 && dec.frame_type == H2_FRAME_HEADERS && dec.flags == (H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM))
+    // Reserved top bit on stream_id must be cleared on encode and ignored on decode (RFC 9113 §4.1).
+    let hdr_r = H2FrameHeader.{ length: 12u32, stream_id: 0x80000005u32, frame_type: H2_FRAME_DATA, flags: 0u8 }
+    assert(EncodeH2FrameHeader(&hdr_r, buf[..]))
+    assert((buf[5] & 0x80u8) == 0u8)
+    buf[5] |= 0x80u8
+    assert(DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    assert(dec.stream_id == 5u32)
+    // Oversized frame length (> max_frame_size) rejected on decode.
+    let over = H2FrameHeader.{ length: H2_DEFAULT_MAX_FRAME_SIZE + 1u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: 0u8 }
+    assert(EncodeH2FrameHeader(&over, buf[..]))
+    assert(!DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    // Allowed if peer raised max_frame_size.
+    assert(DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE + 1u32, &mut dec))
+    // Length > 24-bit max rejected on encode.
+    let too_big = H2FrameHeader.{ length: H2_MAX_ALLOWED_FRAME_SIZE + 1u32, stream_id: 1u32, frame_type: H2_FRAME_DATA, flags: 0u8 }
+    assert(!EncodeH2FrameHeader(&too_big, buf[..]))
+    // Short buffers rejected on encode and decode.
+    var short8: [8]u8
+    assert(!EncodeH2FrameHeader(&hdr, short8[..]))
+    assert(!DecodeH2FrameHeader(short8[..], H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    assert(!DecodeH2FrameHeader(b"", H2_DEFAULT_MAX_FRAME_SIZE, &mut dec))
+    // Invalid max_frame_size bounds rejected on decode.
+    assert(EncodeH2FrameHeader(&hdr, buf[..]))
+    assert(!DecodeH2FrameHeader(buf[..], H2_DEFAULT_MAX_FRAME_SIZE - 1u32, &mut dec))
+    assert(!DecodeH2FrameHeader(buf[..], H2_MAX_ALLOWED_FRAME_SIZE + 1u32, &mut dec))
+}
+
+test "RFC 9113 control frame encoders and malformed rejection" {
+    var buf: [64]u8
+    var hdr: H2FrameHeader
+    // EncodeH2Frame basic + short buffer rejection.
+    let n_data = EncodeH2Frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, 3u32, b"hello", buf[..])
+    assert(n_data == H2_FRAME_HDR_LEN + 5)
+    assert(DecodeH2FrameHeader(buf[0..n_data], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_DATA && hdr.flags == H2_FLAG_END_STREAM && hdr.stream_id == 3u32 && hdr.length == 5u32)
+    assert(bytesEqual(buf[H2_FRAME_HDR_LEN..n_data], b"hello"))
+    var tiny: [12]u8
+    assert(EncodeH2Frame(H2_FRAME_DATA, 0u8, 1u32, b"hello", tiny[..]) == 0)
+    // SETTINGS (3 params = 18B payload -> 27B wire).
+    let n_set = EncodeH2Settings(16u32, 65535u32, 16384u32, buf[..])
+    assert(n_set == 27)
+    assert(DecodeH2FrameHeader(buf[0..n_set], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_SETTINGS && hdr.flags == 0u8 && hdr.stream_id == 0u32 && hdr.length == 18u32)
+    assert(getU16BE(buf[..], 9) == H2_SET_MAX_CONCURRENT_STREAMS && getU32BE(buf[..], 11) == 16u32)
+    assert(getU16BE(buf[..], 15) == H2_SET_INITIAL_WINDOW_SIZE && getU32BE(buf[..], 17) == 65535u32)
+    assert(getU16BE(buf[..], 21) == H2_SET_MAX_FRAME_SIZE && getU32BE(buf[..], 23) == 16384u32)
+    // SETTINGS ACK (empty payload -> 9B).
+    let n_ack = EncodeH2SettingsAck(buf[..])
+    assert(n_ack == 9)
+    assert(DecodeH2FrameHeader(buf[0..n_ack], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_SETTINGS && hdr.flags == H2_FLAG_ACK && hdr.stream_id == 0u32 && hdr.length == 0u32)
+    // PING (requires exactly 8 opaque bytes).
+    assert(EncodeH2Ping(0u8, b"short", buf[..]) == 0)
+    assert(EncodeH2Ping(0u8, b"toolong99", buf[..]) == 0)
+    let n_ping = EncodeH2Ping(H2_FLAG_ACK, b"12345678", buf[..])
+    assert(n_ping == 17)
+    assert(DecodeH2FrameHeader(buf[0..n_ping], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_PING && hdr.flags == H2_FLAG_ACK && hdr.stream_id == 0u32 && hdr.length == 8u32)
+    assert(bytesEqual(buf[9..17], b"12345678"))
+    // GOAWAY (masks reserved bit on last_stream_id).
+    let n_go = EncodeH2Goaway(0x80000009u32, H2_ERR_PROTOCOL_ERROR, buf[..])
+    assert(n_go == 17)
+    assert(DecodeH2FrameHeader(buf[0..n_go], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_GOAWAY && hdr.stream_id == 0u32 && hdr.length == 8u32)
+    assert(getU32BE(buf[..], 9) == 9u32 && getU32BE(buf[..], 13) == H2_ERR_PROTOCOL_ERROR)
+    // WINDOW_UPDATE (rejects 0 and > 2^31-1).
+    assert(EncodeH2WindowUpdate(0u32, 0u32, buf[..]) == 0)
+    assert(EncodeH2WindowUpdate(1u32, 0x80000000u32, buf[..]) == 0)
+    let n_wu = EncodeH2WindowUpdate(5u32, 1024u32, buf[..])
+    assert(n_wu == 13)
+    assert(DecodeH2FrameHeader(buf[0..n_wu], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_WINDOW_UPDATE && hdr.stream_id == 5u32 && hdr.length == 4u32)
+    assert(getU32BE(buf[..], 9) == 1024u32)
+    // RST_STREAM (rejects stream 0).
+    assert(EncodeH2RstStream(0u32, H2_ERR_NO_ERROR, buf[..]) == 0)
+    let n_rst = EncodeH2RstStream(7u32, H2_ERR_REFUSED_STREAM, buf[..])
+    assert(n_rst == 13)
+    assert(DecodeH2FrameHeader(buf[0..n_rst], H2_DEFAULT_MAX_FRAME_SIZE, &mut hdr))
+    assert(hdr.frame_type == H2_FRAME_RST_STREAM && hdr.stream_id == 7u32 && hdr.length == 4u32)
+    assert(getU32BE(buf[..], 9) == H2_ERR_REFUSED_STREAM)
+}
+
+test "RFC 9113 padding and priority stripping + malformed rejection" {
+    // Unpadded DATA
+    let d0 = StripDataPad(0u8, b"abcd")
+    assert(d0.ok && d0.start == 0 && d0.end == 4)
+    // Padded DATA: pad_len=2, payload="hi", pad=0,0
+    let d1 = StripDataPad(H2_FLAG_PADDED, [2u8, 104u8, 105u8, 0u8, 0u8])
+    assert(d1.ok && d1.start == 1 && d1.end == 3)
+    // Malformed padded DATA: empty or pad_len >= remaining
+    assert(!StripDataPad(H2_FLAG_PADDED, b"").ok)
+    assert(!StripDataPad(H2_FLAG_PADDED, [4u8, 1u8, 2u8, 3u8]).ok)
+    // HEADERS PADDED + PRIORITY valid
+    let h_ok = StripHeadersPadAndPriority(1u32, H2_FLAG_PADDED | H2_FLAG_PRIORITY, [2u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0x82u8, 0u8, 0u8])
+    assert(h_ok.ok && h_ok.start == 6 && h_ok.end == 7)
+    // Self-dependency rejected
+    assert(!StripHeadersPadAndPriority(3u32, H2_FLAG_PRIORITY, [0u8, 0u8, 0u8, 3u8, 16u8, 0x82u8]).ok)
+    // Reserved bit ignored when checking self-dependency
+    assert(!StripHeadersPadAndPriority(3u32, H2_FLAG_PRIORITY, [0x80u8, 0u8, 0u8, 3u8, 16u8, 0x82u8]).ok)
+    // Truncated PRIORITY rejected
+    assert(!StripHeadersPadAndPriority(1u32, H2_FLAG_PRIORITY, [0u8, 0u8, 0u8, 0u8]).ok)
+    // Padded overflow rejected
+    assert(!StripHeadersPadAndPriority(1u32, H2_FLAG_PADDED | H2_FLAG_PRIORITY, [3u8, 0u8, 0u8, 0u8, 0u8, 16u8, 0x82u8, 0u8]).ok)
+}
+
+test "RFC 9113 @fsm H2StreamState and formal guard helpers" {
+    assert(CanH2Transition(H2StreamState.Idle, H2StreamState.Open))
+    assert(CanH2Transition(H2StreamState.Idle, H2StreamState.HalfClosedRemote))
+    assert(CanH2Transition(H2StreamState.Idle, H2StreamState.Closed))
+    assert(CanH2Transition(H2StreamState.Open, H2StreamState.HalfClosedRemote))
+    assert(CanH2Transition(H2StreamState.Open, H2StreamState.HalfClosedLocal))
+    assert(CanH2Transition(H2StreamState.Open, H2StreamState.Closed))
+    assert(CanH2Transition(H2StreamState.HalfClosedRemote, H2StreamState.Closed))
+    assert(CanH2Transition(H2StreamState.HalfClosedLocal, H2StreamState.Closed))
+    assert(!CanH2Transition(H2StreamState.Closed, H2StreamState.Open))
+    assert(!CanH2Transition(H2StreamState.HalfClosedRemote, H2StreamState.Open))
+    let s1 = AdvanceH2State(H2StreamState.Idle, H2StreamState.Open)
+    assert(s1.err == 0 && s1.val == H2StreamState.Open)
+    let s2 = AdvanceH2State(s1.val, H2StreamState.HalfClosedRemote)
+    assert(s2.err == 0 && s2.val == H2StreamState.HalfClosedRemote)
+    let s3 = AdvanceH2State(s2.val, H2StreamState.Closed)
+    assert(s3.err == 0 && s3.val == H2StreamState.Closed)
+    assert(AdvanceH2State(H2StreamState.Closed, H2StreamState.Idle).err != 0)
+    assert(IsValidFrameLen(0u32, H2_DEFAULT_MAX_FRAME_SIZE))
+    assert(IsValidFrameLen(H2_DEFAULT_MAX_FRAME_SIZE, H2_DEFAULT_MAX_FRAME_SIZE))
+    assert(!IsValidFrameLen(H2_DEFAULT_MAX_FRAME_SIZE + 1u32, H2_DEFAULT_MAX_FRAME_SIZE))
+    assert(!IsValidFrameLen(0u32, H2_DEFAULT_MAX_FRAME_SIZE - 1u32))
+    assert(IsMonotonicStreamId(0u32, 1u32))
+    assert(IsMonotonicStreamId(1u32, 3u32))
+    assert(!IsMonotonicStreamId(1u32, 1u32))
+    assert(!IsMonotonicStreamId(1u32, 2u32))
+    assert(!IsMonotonicStreamId(0u32, 0u32))
+    assert(!IsMonotonicStreamId(0u32, 0x80000001u32))
+    assert(!CanAcceptData(H2StreamState.Idle))
+    assert(CanAcceptData(H2StreamState.Open))
+    assert(!CanAcceptData(H2StreamState.HalfClosedRemote))
+    assert(CanAcceptData(H2StreamState.HalfClosedLocal))
+    assert(!CanAcceptData(H2StreamState.Closed))
+    assert(CanAcceptHeaders(H2StreamState.Idle))
+    assert(CanAcceptHeaders(H2StreamState.Open))
+    assert(!CanAcceptHeaders(H2StreamState.Closed))
+    assert(IsValidWindowUpdate(1u32))
+    assert(IsValidWindowUpdate(0x7fffffffu32))
+    assert(!IsValidWindowUpdate(0u32))
+    assert(!IsValidWindowUpdate(0x80000000u32))
+    assert(H2FrameWireSize(9u64, 100u64, 16384u64) == 109u64)
+    assert(H2FrameWireSize(9u64, 20000u64, 16384u64) == 16393u64)
+}
+
+test "RFC 7541 Appendix C.1 integers and C.2 header field representations" {
+    var enc: [16]u8
+    // C.1.1: Encoding 10 using a 5-bit prefix.
+    let n1 = hpackEncodeInt(enc[..], 0, 5u8, 0x00u8, 10)
+    assert(n1 == 1 && enc[0] == 0x0au8)
+    let d1 = hpackDecodeInt([0x0au8], 0, 5u8)
+    assert(d1.ok && d1.val == 10 && d1.pos == 1)
+    // C.1.2: Encoding 1337 using a 5-bit prefix.
+    let n2 = hpackEncodeInt(enc[..], 0, 5u8, 0x00u8, 1337)
+    assert(n2 == 3 && enc[0] == 0x1fu8 && enc[1] == 0x9au8 && enc[2] == 0x0au8)
+    let d2 = hpackDecodeInt([0x1fu8, 0x9au8, 0x0au8], 0, 5u8)
+    assert(d2.ok && d2.val == 1337 && d2.pos == 3)
+    // C.1.3: Encoding 42 starting at an octet boundary (8-bit prefix).
+    let n3 = hpackEncodeInt(enc[..], 0, 8u8, 0x00u8, 42)
+    assert(n3 == 1 && enc[0] == 0x2au8)
+    let d3 = hpackDecodeInt([0x2au8], 0, 8u8)
+    assert(d3.ok && d3.val == 42 && d3.pos == 1)
+    // Truncated and overflowing integers must fail closed.
+    assert(!hpackDecodeInt([0x1fu8, 0x9au8], 0, 5u8).ok)
+    assert(!hpackDecodeInt([0x1fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x7fu8], 0, 5u8).ok)
+    assert(!hpackDecodeInt([0x1fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x01u8], 0, 5u8).ok)
+    assert(!hpackDecodeInt(b"", 0, 5u8).ok)
+    // C.2.1: Literal Header Field with Indexing (new name).
+    var dt: HpackDynTable
+    dt.Init()
+    var hl: H2HeaderList
+    let c21: [27]u8 = [0x40u8, 0x0au8, 0x63u8, 0x75u8, 0x73u8, 0x74u8, 0x6fu8, 0x6du8, 0x2du8, 0x6bu8, 0x65u8, 0x79u8, 0x0du8, 0x63u8, 0x75u8, 0x73u8, 0x74u8, 0x6fu8, 0x6du8, 0x2du8, 0x68u8, 0x65u8, 0x61u8, 0x64u8, 0x65u8, 0x72u8, 0u8]
+    assert(HpackDecodeHeadersWithTable(c21[0..26], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b"custom-key"), b"custom-header"))
+    assert(dt.count == 1 && dt.size == 55)
+    // C.2.2: Literal Header Field without Indexing (indexed name :path).
+    let c22: [14]u8 = [0x04u8, 0x0cu8, 0x2fu8, 0x73u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8, 0x2fu8, 0x70u8, 0x61u8, 0x74u8, 0x68u8]
+    assert(HpackDecodeHeadersWithTable(c22[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":path"), b"/sample/path"))
+    assert(dt.count == 1)
+    // C.2.3: Literal Header Field Never Indexed (new name password: secret).
+    let c23: [17]u8 = [0x10u8, 0x08u8, 0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x77u8, 0x6fu8, 0x72u8, 0x64u8, 0x06u8, 0x73u8, 0x65u8, 0x63u8, 0x72u8, 0x65u8, 0x74u8]
+    assert(HpackDecodeHeadersWithTable(c23[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b"password"), b"secret"))
+    assert(dt.count == 1)
+    // C.2.4: Indexed Header Field (:method: GET).
+    assert(HpackDecodeHeadersWithTable([0x82u8], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":method"), b"GET"))
+    assert(dt.count == 1)
+}
+
+test "RFC 7541 Appendix C.3 request examples without Huffman" {
+    var dt: HpackDynTable
+    dt.Init()
+    var hl: H2HeaderList
+    // C.3.1: First request.
+    let c31: [20]u8 = [0x82u8, 0x86u8, 0x84u8, 0x41u8, 0x0fu8, 0x77u8, 0x77u8, 0x77u8, 0x2eu8, 0x65u8, 0x78u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8, 0x2eu8, 0x63u8, 0x6fu8, 0x6du8]
+    assert(HpackDecodeHeadersWithTable(c31[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":method"), b"GET"))
+    assert(bytesEqual(hl.Get(b":scheme"), b"http"))
+    assert(bytesEqual(hl.Get(b":path"), b"/"))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(dt.count == 1 && dt.size == 57)
+    // C.3.2: Second request.
+    let c32: [14]u8 = [0x82u8, 0x86u8, 0x84u8, 0xbeu8, 0x58u8, 0x08u8, 0x6eu8, 0x6fu8, 0x2du8, 0x63u8, 0x61u8, 0x63u8, 0x68u8, 0x65u8]
+    assert(HpackDecodeHeadersWithTable(c32[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"no-cache"))
+    assert(dt.count == 2 && dt.size == 110)
+    // C.3.3: Third request.
+    let c33: [29]u8 = [0x82u8, 0x87u8, 0x85u8, 0xbfu8, 0x40u8, 0x0au8, 0x63u8, 0x75u8, 0x73u8, 0x74u8, 0x6fu8, 0x6du8, 0x2du8, 0x6bu8, 0x65u8, 0x79u8, 0x0cu8, 0x63u8, 0x75u8, 0x73u8, 0x74u8, 0x6fu8, 0x6du8, 0x2du8, 0x76u8, 0x61u8, 0x6cu8, 0x75u8, 0x65u8]
+    assert(HpackDecodeHeadersWithTable(c33[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":scheme"), b"https"))
+    assert(bytesEqual(hl.Get(b":path"), b"/index.html"))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(bytesEqual(hl.Get(b"custom-key"), b"custom-value"))
+    assert(dt.count == 3 && dt.size == 164)
+}
+
+test "RFC 7541 Appendix C.4 request examples with Huffman and error rejection" {
+    var dt: HpackDynTable
+    dt.Init()
+    var hl: H2HeaderList
+    // All 61 static table entries resolvable.
+    for idx in 1..62 {
+        let (n, _) = hpackStaticEntry(idx)
+        assert(n.len > 0)
+    }
+    let (s16n, s16v) = hpackStaticEntry(16)
+    assert(bytesEqual(s16n, b"accept-encoding") && bytesEqual(s16v, b"gzip, deflate"))
+    let (s61n, _) = hpackStaticEntry(61)
+    assert(bytesEqual(s61n, b"www-authenticate"))
+    // C.4.1 (Huffman + incremental indexing).
+    let c41: [17]u8 = [0x82u8, 0x86u8, 0x84u8, 0x41u8, 0x8cu8, 0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8]
+    assert(HpackDecodeHeadersWithTable(c41[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":method"), b"GET"))
+    assert(bytesEqual(hl.Get(b":scheme"), b"http"))
+    assert(bytesEqual(hl.Get(b":path"), b"/"))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(dt.count == 1 && dt.size == 57)
+    // C.4.2 (dynamic table reuse idx 62 + Huffman value).
+    let c42: [12]u8 = [0x82u8, 0x86u8, 0x84u8, 0xbeu8, 0x58u8, 0x86u8, 0xa8u8, 0xebu8, 0x10u8, 0x64u8, 0x9cu8, 0xbfu8]
+    assert(HpackDecodeHeadersWithTable(c42[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"no-cache"))
+    assert(dt.count == 2 && dt.size == 110)
+    // C.4.3 (dynamic table reuse idx 63 + Huffman name & value).
+    let c43: [24]u8 = [0x82u8, 0x87u8, 0x85u8, 0xbfu8, 0x40u8, 0x88u8, 0x25u8, 0xa8u8, 0x49u8, 0xe9u8, 0x5bu8, 0xa9u8, 0x7du8, 0x7fu8, 0x89u8, 0x25u8, 0xa8u8, 0x49u8, 0xe9u8, 0x5bu8, 0xb8u8, 0xe8u8, 0xb4u8, 0xbfu8]
+    assert(HpackDecodeHeadersWithTable(c43[..], &mut dt, &mut hl))
+    assert(bytesEqual(hl.Get(b":scheme"), b"https"))
+    assert(bytesEqual(hl.Get(b":path"), b"/index.html"))
+    assert(bytesEqual(hl.Get(b":authority"), b"www.example.com"))
+    assert(bytesEqual(hl.Get(b"custom-key"), b"custom-value"))
+    assert(dt.count == 3 && dt.size == 164)
+    // Dynamic table size update at start of block -> evicts oldest entry (57B).
+    let upd110: [3]u8 = [0x3fu8, 0x4fu8, 0x82u8]
+    assert(HpackDecodeHeadersWithTable(upd110[..], &mut dt, &mut hl))
+    assert(dt.max_size == 110 && dt.count == 2 && dt.size == 107)
+    // Size update after a header MUST be rejected (RFC 7541 §4.2).
+    assert(!HpackDecodeHeadersWithTable([0x82u8, 0x20u8], &mut dt, &mut hl))
+    // Size update > protocol_max_size (4096) MUST be rejected.
+    assert(!HpackDecodeHeadersWithTable([0x3fu8, 0xe2u8, 0x1fu8], &mut dt, &mut hl))
+    // Invalid Huffman padding (non-1 trailing bit) rejected.
+    var bad_huff: [32]u8
+    assert(hpackDecodeHuffman([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xfeu8], bad_huff[..]) < 0)
+    // Huffman EOS symbol (30 ones) rejected.
+    assert(hpackDecodeHuffman([0xffu8, 0xffu8, 0xffu8, 0xffu8], bad_huff[..]) < 0)
+    // Huffman decoded length > dst.len rejected.
+    var tiny_huff: [4]u8
+    assert(hpackDecodeHuffman([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8], tiny_huff[..]) < 0)
+}
+
+test "RFC 7541 Appendix C.5 and C.6 response examples with 256B dynamic table" {
+    // C.5: without Huffman, dynamic table max_size = 256.
+    var dt5: HpackDynTable
+    dt5.Init()
+    assert(dt5.SetMaxSize(256))
+    var hl: H2HeaderList
+    let c51: [70]u8 = [0x48u8, 0x03u8, 0x33u8, 0x30u8, 0x32u8, 0x58u8, 0x07u8, 0x70u8, 0x72u8, 0x69u8, 0x76u8, 0x61u8, 0x74u8, 0x65u8, 0x61u8, 0x1du8, 0x4du8, 0x6fu8, 0x6eu8, 0x2cu8, 0x20u8, 0x32u8, 0x31u8, 0x20u8, 0x4fu8, 0x63u8, 0x74u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x33u8, 0x20u8, 0x32u8, 0x30u8, 0x3au8, 0x31u8, 0x33u8, 0x3au8, 0x32u8, 0x31u8, 0x20u8, 0x47u8, 0x4du8, 0x54u8, 0x6eu8, 0x17u8, 0x68u8, 0x74u8, 0x74u8, 0x70u8, 0x73u8, 0x3au8, 0x2fu8, 0x2fu8, 0x77u8, 0x77u8, 0x77u8, 0x2eu8, 0x65u8, 0x78u8, 0x61u8, 0x6du8, 0x70u8, 0x6cu8, 0x65u8, 0x2eu8, 0x63u8, 0x6fu8, 0x6du8]
+    assert(HpackDecodeHeadersWithTable(c51[..], &mut dt5, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"302"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"private"))
+    assert(bytesEqual(hl.Get(b"date"), b"Mon, 21 Oct 2013 20:13:21 GMT"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(dt5.count == 4 && dt5.size == 222)
+    let c52: [8]u8 = [0x48u8, 0x03u8, 0x33u8, 0x30u8, 0x37u8, 0xc1u8, 0xc0u8, 0xbfu8]
+    assert(HpackDecodeHeadersWithTable(c52[..], &mut dt5, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"307"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"private"))
+    assert(bytesEqual(hl.Get(b"date"), b"Mon, 21 Oct 2013 20:13:21 GMT"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(dt5.count == 4 && dt5.size == 222)
+    let c53: [98]u8 = [0x88u8, 0xc1u8, 0x61u8, 0x1du8, 0x4du8, 0x6fu8, 0x6eu8, 0x2cu8, 0x20u8, 0x32u8, 0x31u8, 0x20u8, 0x4fu8, 0x63u8, 0x74u8, 0x20u8, 0x32u8, 0x30u8, 0x31u8, 0x33u8, 0x20u8, 0x32u8, 0x30u8, 0x3au8, 0x31u8, 0x33u8, 0x3au8, 0x32u8, 0x32u8, 0x20u8, 0x47u8, 0x4du8, 0x54u8, 0xc0u8, 0x5au8, 0x04u8, 0x67u8, 0x7au8, 0x69u8, 0x70u8, 0x77u8, 0x38u8, 0x66u8, 0x6fu8, 0x6fu8, 0x3du8, 0x41u8, 0x53u8, 0x44u8, 0x4au8, 0x4bu8, 0x48u8, 0x51u8, 0x4bu8, 0x42u8, 0x5au8, 0x58u8, 0x4fu8, 0x51u8, 0x57u8, 0x45u8, 0x4fu8, 0x50u8, 0x49u8, 0x55u8, 0x41u8, 0x58u8, 0x51u8, 0x57u8, 0x45u8, 0x4fu8, 0x49u8, 0x55u8, 0x3bu8, 0x20u8, 0x6du8, 0x61u8, 0x78u8, 0x2du8, 0x61u8, 0x67u8, 0x65u8, 0x3du8, 0x33u8, 0x36u8, 0x30u8, 0x30u8, 0x3bu8, 0x20u8, 0x76u8, 0x65u8, 0x72u8, 0x73u8, 0x69u8, 0x6fu8, 0x6eu8, 0x3du8, 0x31u8]
+    assert(HpackDecodeHeadersWithTable(c53[..], &mut dt5, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"200"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"private"))
+    assert(bytesEqual(hl.Get(b"date"), b"Mon, 21 Oct 2013 20:13:22 GMT"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(bytesEqual(hl.Get(b"content-encoding"), b"gzip"))
+    assert(bytesEqual(hl.Get(b"set-cookie"), b"foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"))
+    assert(dt5.count == 3 && dt5.size == 215)
+    // C.6: with Huffman, dynamic table max_size = 256.
+    var dt6: HpackDynTable
+    dt6.Init()
+    assert(dt6.SetMaxSize(256))
+    let c61: [54]u8 = [0x48u8, 0x82u8, 0x64u8, 0x02u8, 0x58u8, 0x85u8, 0xaeu8, 0xc3u8, 0x77u8, 0x1au8, 0x4bu8, 0x61u8, 0x96u8, 0xd0u8, 0x7au8, 0xbeu8, 0x94u8, 0x10u8, 0x54u8, 0xd4u8, 0x44u8, 0xa8u8, 0x20u8, 0x05u8, 0x95u8, 0x04u8, 0x0bu8, 0x81u8, 0x66u8, 0xe0u8, 0x82u8, 0xa6u8, 0x2du8, 0x1bu8, 0xffu8, 0x6eu8, 0x91u8, 0x9du8, 0x29u8, 0xadu8, 0x17u8, 0x18u8, 0x63u8, 0xc7u8, 0x8fu8, 0x0bu8, 0x97u8, 0xc8u8, 0xe9u8, 0xaeu8, 0x82u8, 0xaeu8, 0x43u8, 0xd3u8]
+    assert(HpackDecodeHeadersWithTable(c61[..], &mut dt6, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"302"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"private"))
+    assert(bytesEqual(hl.Get(b"date"), b"Mon, 21 Oct 2013 20:13:21 GMT"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(dt6.count == 4 && dt6.size == 222)
+    let c62: [8]u8 = [0x48u8, 0x83u8, 0x64u8, 0x0eu8, 0xffu8, 0xc1u8, 0xc0u8, 0xbfu8]
+    assert(HpackDecodeHeadersWithTable(c62[..], &mut dt6, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"307"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(dt6.count == 4 && dt6.size == 222)
+    let c63: [79]u8 = [0x88u8, 0xc1u8, 0x61u8, 0x96u8, 0xd0u8, 0x7au8, 0xbeu8, 0x94u8, 0x10u8, 0x54u8, 0xd4u8, 0x44u8, 0xa8u8, 0x20u8, 0x05u8, 0x95u8, 0x04u8, 0x0bu8, 0x81u8, 0x66u8, 0xe0u8, 0x84u8, 0xa6u8, 0x2du8, 0x1bu8, 0xffu8, 0xc0u8, 0x5au8, 0x83u8, 0x9bu8, 0xd9u8, 0xabu8, 0x77u8, 0xadu8, 0x94u8, 0xe7u8, 0x82u8, 0x1du8, 0xd7u8, 0xf2u8, 0xe6u8, 0xc7u8, 0xb3u8, 0x35u8, 0xdfu8, 0xdfu8, 0xcdu8, 0x5bu8, 0x39u8, 0x60u8, 0xd5u8, 0xafu8, 0x27u8, 0x08u8, 0x7fu8, 0x36u8, 0x72u8, 0xc1u8, 0xabu8, 0x27u8, 0x0fu8, 0xb5u8, 0x29u8, 0x1fu8, 0x95u8, 0x87u8, 0x31u8, 0x60u8, 0x65u8, 0xc0u8, 0x03u8, 0xedu8, 0x4eu8, 0xe5u8, 0xb1u8, 0x06u8, 0x3du8, 0x50u8, 0x07u8]
+    assert(HpackDecodeHeadersWithTable(c63[..], &mut dt6, &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"200"))
+    assert(bytesEqual(hl.Get(b"cache-control"), b"private"))
+    assert(bytesEqual(hl.Get(b"date"), b"Mon, 21 Oct 2013 20:13:22 GMT"))
+    assert(bytesEqual(hl.Get(b"location"), b"https://www.example.com"))
+    assert(bytesEqual(hl.Get(b"content-encoding"), b"gzip"))
+    assert(bytesEqual(hl.Get(b"set-cookie"), b"foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"))
+    assert(dt6.count == 3 && dt6.size == 215)
+}
+
+test "HPACK encode/decode round-trip and malformed block rejection" {
+    var buf: [512]u8
+    var hl: H2HeaderList
+    // Request headers with authority.
+    let rn = HpackEncodeRequestHeadersWithAuthority(b"POST", b"/api/items", b"https", b"api.example.com", buf[..])
+    assert(rn > 0)
+    assert(HpackDecodeHeaders(buf[0..rn], &mut hl))
+    assert(bytesEqual(hl.Get(b":method"), b"POST"))
+    assert(bytesEqual(hl.Get(b":path"), b"/api/items"))
+    assert(bytesEqual(hl.Get(b":scheme"), b"https"))
+    assert(bytesEqual(hl.Get(b":authority"), b"api.example.com"))
+    // Custom method and scheme.
+    let rn2 = HpackEncodeRequestHeaders(b"DELETE", b"/index.html", b"http", buf[..])
+    assert(rn2 > 0)
+    assert(HpackDecodeHeaders(buf[0..rn2], &mut hl))
+    assert(bytesEqual(hl.Get(b":method"), b"DELETE"))
+    assert(bytesEqual(hl.Get(b":path"), b"/index.html"))
+    assert(bytesEqual(hl.Get(b":scheme"), b"http"))
+    // Response headers (standard + custom status codes + security headers).
+    let resp_n = HpackEncodeResponseHeaders(200u16, b"application/json", 128, buf[..])
+    assert(resp_n > 0)
+    assert(HpackDecodeHeaders(buf[0..resp_n], &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"200"))
+    assert(bytesEqual(hl.Get(b"content-type"), b"application/json"))
+    assert(bytesEqual(hl.Get(b"content-length"), b"128"))
+    assert(bytesEqual(hl.Get(b"x-content-type-options"), b"nosniff"))
+    assert(bytesEqual(hl.Get(b"x-frame-options"), b"DENY"))
+    assert(hl.Get(b"strict-transport-security").len > 0)
+    let resp_custom = HpackEncodeResponseHeaders(418u16, b"text/plain", 0, buf[..])
+    assert(resp_custom > 0)
+    assert(HpackDecodeHeaders(buf[0..resp_custom], &mut hl))
+    assert(bytesEqual(hl.Get(b":status"), b"418"))
+    assert(bytesEqual(hl.Get(b"content-length"), b"0"))
+    // Short output buffers return 0.
+    var tiny: [4]u8
+    assert(HpackEncodeRequestHeaders(b"GET", b"/very/long/path", b"https", tiny[..]) == 0)
+    assert(HpackEncodeResponseHeaders(200u16, b"text/plain", 42, tiny[..]) == 0)
+    // Malformed HPACK blocks must fail closed.
+    assert(!HpackDecodeHeaders([0x80u8], &mut hl)) // index 0 forbidden
+    assert(!HpackDecodeHeaders([0xbeu8], &mut hl)) // out-of-range dynamic index 62 on empty table
+    assert(!HpackDecodeHeaders([0x40u8, 0x05u8, 0x61u8, 0x62u8], &mut hl)) // truncated string
+    assert(!HpackDecodeHeaders([0x40u8], &mut hl)) // missing name/value
+    assert(!HpackDecodeHeaders([0x04u8], &mut hl)) // indexed name missing value
+}
+
+test "RFC 7541 HPACK dynamic table 4096B eviction, 128-entry wrap, and compaction stress" {
+    var dt: HpackDynTable
+    dt.Init()
+    assert(HPACK_DYN_MAX_ENTRIES == 128 && dt.max_size == 4096)
+    var m_sizes: [128]usize
+    var m_head: usize = 0
+    var m_count: usize = 0
+    var m_bytes: usize = 0
+    var m_max: usize = 4096
+    // Fill all 128 slots with empty (32 B each) entries -> exact 4096 B.
+    for _ in 0..128 {
+        assert(dt.Add(b"", b""))
+        m_head = (m_head + 1) % 128
+        m_sizes[m_head] = 32
+        m_count += 1
+        m_bytes += 32
+    }
+    assert(dt.count == 128 && dt.size == 4096)
+    // Wrap head twice with variable-length entries forcing repeated compactions.
+    var nb: [32]u8
+    var vb: [48]u8
+    var exp_n: [32]u8
+    var exp_v: [48]u8
+    for seq in 0..256 {
+        let (nl, vl) = fillStressNameVal(seq, nb[..], vb[..])
+        let esz = nl + vl + 32
+        while m_count > 0 && (m_bytes + esz > m_max || m_count >= 128) {
+            let old_idx = (m_head + 128 - m_count + 1) % 128
+            m_bytes -= m_sizes[old_idx]
+            m_count -= 1
+        }
+        if esz <= m_max {
+            m_head = (m_head + 1) % 128
+            m_sizes[m_head] = esz
+            m_count += 1
+            m_bytes += esz
+        }
+        assert(dt.Add(nb[0..nl], vb[0..vl]))
+        assert(dt.count == m_count && dt.size == m_bytes)
+        if seq == 127 || seq == 191 || seq == 255 {
+            var expected_total: usize = 0
+            for k in 1..(m_count + 1) {
+                let s = (seq + 1) - k
+                let (enl, evl) = fillStressNameVal(s, exp_n[..], exp_v[..])
+                let (gn, gv) = dt.Lookup(HPACK_STATIC_COUNT + k)
+                assert(bytesEqual(gn, exp_n[0..enl]))
+                assert(bytesEqual(gv, exp_v[0..evl]))
+                expected_total += enl + evl + 32
+            }
+            assert(dt.size == expected_total)
+            let (out_n, out_v) = dt.Lookup(HPACK_STATIC_COUNT + m_count + 1)
+            assert(out_n.len == 0 && out_v.len == 0)
+        }
+    }
+    // Shrink/grow max_size during active churn (including 0 and rejecting > protocol_max_size).
+    assert(!dt.SetMaxSize(HPACK_DEFAULT_TABLE_SIZE + 1))
+    let caps: [6]usize = [1024, 512, 0, 2048, 384, 4096]
+    var seq: usize = 256
+    for ci in 0..6 {
+        m_max = caps[ci]
+        while m_count > 0 && m_bytes > m_max {
+            let old_idx = (m_head + 128 - m_count + 1) % 128
+            m_bytes -= m_sizes[old_idx]
+            m_count -= 1
+        }
+        assert(dt.SetMaxSize(caps[ci]))
+        assert(dt.count == m_count && dt.size == m_bytes && dt.size <= dt.max_size)
+        if caps[ci] == 0 {
+            let (nl, vl) = fillStressNameVal(seq, nb[..], vb[..])
+            seq += 1
+            assert(dt.Add(nb[0..nl], vb[0..vl]))
+            assert(dt.count == 0 && dt.size == 0)
+            continue
+        }
+        for _ in 0..64 {
+            let (nl, vl) = fillStressNameVal(seq, nb[..], vb[..])
+            let esz = nl + vl + 32
+            while m_count > 0 && (m_bytes + esz > m_max || m_count >= 128) {
+                let old_idx = (m_head + 128 - m_count + 1) % 128
+                m_bytes -= m_sizes[old_idx]
+                m_count -= 1
+            }
+            if esz <= m_max {
+                m_head = (m_head + 1) % 128
+                m_sizes[m_head] = esz
+                m_count += 1
+                m_bytes += esz
+            }
+            assert(dt.Add(nb[0..nl], vb[0..vl]))
+            assert(dt.count == m_count && dt.size == m_bytes)
+            seq += 1
+        }
+        let last_seq = seq - 1
+        var recomputed: usize = 0
+        for k in 1..(m_count + 1) {
+            let s = (last_seq + 1) - k
+            let (enl, evl) = fillStressNameVal(s, exp_n[..], exp_v[..])
+            let (gn, gv) = dt.Lookup(HPACK_STATIC_COUNT + k)
+            assert(bytesEqual(gn, exp_n[0..enl]))
+            assert(bytesEqual(gv, exp_v[0..evl]))
+            recomputed += enl + evl + 32
+        }
+        assert(dt.size == recomputed && recomputed <= caps[ci])
+    }
+}

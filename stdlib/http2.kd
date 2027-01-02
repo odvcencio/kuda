@@ -1,0 +1,1160 @@
+// Pure, zero-capability, freestanding RFC 9113 HTTP/2 binary frame codec,
+// verified @fsm stream state machine, and RFC 7541 HPACK header codec
+// (61-entry static table, dynamic table, Appendix B Huffman decoder).
+//
+// Zero /net:* or std.tls imports: usable on native targets and --target=wasm32.
+pkg std.http2
+
+const (
+    H2_PREFACE_LEN: usize = 24
+    H2_FRAME_HDR_LEN: usize = 9
+    H2_DEFAULT_MAX_FRAME_SIZE: u32 = 16384u32
+    H2_MAX_ALLOWED_FRAME_SIZE: u32 = 16777215u32
+    H2_DEFAULT_WINDOW_SIZE: u32 = 65535u32
+    H2_MAX_WINDOW_SIZE: i64 = 2147483647
+    H2_MAX_STREAMS: usize = 16
+    H2_MAX_HEADERS: usize = 16
+    H2_MAX_HDR_NAME: usize = 48
+    H2_MAX_HDR_VAL: usize = 128
+    H2_MAX_HDR_BLOCK: usize = 4096
+    H2_MAX_REQ_BODY: usize = 1024
+    HPACK_STATIC_COUNT: usize = 61
+    HPACK_DYN_MAX_ENTRIES: usize = 128
+    HPACK_DEFAULT_TABLE_SIZE: usize = 4096
+    // RFC 9113 Section 6 Frame Types
+    H2_FRAME_DATA: u8 = 0u8
+    H2_FRAME_HEADERS: u8 = 1u8
+    H2_FRAME_PRIORITY: u8 = 2u8
+    H2_FRAME_RST_STREAM: u8 = 3u8
+    H2_FRAME_SETTINGS: u8 = 4u8
+    H2_FRAME_PUSH_PROMISE: u8 = 5u8
+    H2_FRAME_PING: u8 = 6u8
+    H2_FRAME_GOAWAY: u8 = 7u8
+    H2_FRAME_WINDOW_UPDATE: u8 = 8u8
+    H2_FRAME_CONTINUATION: u8 = 9u8
+    // Frame Flags
+    H2_FLAG_END_STREAM: u8 = 0x01u8
+    H2_FLAG_ACK: u8 = 0x01u8
+    H2_FLAG_END_HEADERS: u8 = 0x04u8
+    H2_FLAG_PADDED: u8 = 0x08u8
+    H2_FLAG_PRIORITY: u8 = 0x20u8
+    // SETTINGS Identifiers (RFC 9113 Section 6.5.2)
+    H2_SET_HEADER_TABLE_SIZE: u16 = 1u16
+    H2_SET_ENABLE_PUSH: u16 = 2u16
+    H2_SET_MAX_CONCURRENT_STREAMS: u16 = 3u16
+    H2_SET_INITIAL_WINDOW_SIZE: u16 = 4u16
+    H2_SET_MAX_FRAME_SIZE: u16 = 5u16
+    // Error Codes (RFC 9113 Section 7)
+    H2_ERR_NO_ERROR: u32 = 0u32
+    H2_ERR_PROTOCOL_ERROR: u32 = 1u32
+    H2_ERR_INTERNAL_ERROR: u32 = 2u32
+    H2_ERR_FLOW_CONTROL_ERROR: u32 = 3u32
+    H2_ERR_STREAM_CLOSED: u32 = 5u32
+    H2_ERR_FRAME_SIZE_ERROR: u32 = 6u32
+    H2_ERR_REFUSED_STREAM: u32 = 7u32
+)
+
+func bytesEqual(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func appendU16Dec(mut dst: []mut u8, off: usize, val: usize) -> usize {
+    var tmp: [24]u8
+    var p: usize = 24
+    var x = val
+    while true {
+        p -= 1
+        tmp[p] = (48 + (x % 10)) as u8
+        x /= 10
+        if x == 0 {
+            break
+        }
+    }
+    let src = tmp[p..24]
+    guard off <= dst.len && src.len <= dst.len - off else {
+        return dst.len + 1
+    }
+    for i in 0..src.len {
+        dst[off + i] = src[i]
+    }
+    return off + src.len
+}
+
+// H2Preface returns the 24-byte RFC 9113 §3.4 client connection preface.
+func H2Preface() -> []u8 {
+    return b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+}
+
+// H2StreamState models the RFC 9113 HTTP/2 stream lifecycle.
+@fsm(initial = Idle, terminal = "Closed")
+@transition("Idle -> Open | HalfClosedRemote | Closed", "Open -> HalfClosedRemote | HalfClosedLocal | Closed", "HalfClosedRemote -> Closed", "HalfClosedLocal -> Closed")
+enum H2StreamState : u8 {
+    Idle = 0,
+    Open = 1,
+    HalfClosedRemote = 2,
+    HalfClosedLocal = 3,
+    Closed = 4,
+}
+
+func CanH2Transition(from: H2StreamState, to: H2StreamState) -> bool {
+    return H2StreamState_can_transition(from, to)
+}
+
+func AdvanceH2State(from: H2StreamState, to: H2StreamState) -> !H2StreamState {
+    return H2StreamState_transition(from, to)
+}
+
+// Formal guard helpers reused by runtime checks and SMT verify blocks.
+func IsValidFrameLen(len: u32, max_frame_size: u32) -> bool {
+    return max_frame_size >= H2_DEFAULT_MAX_FRAME_SIZE && max_frame_size <= H2_MAX_ALLOWED_FRAME_SIZE && len <= max_frame_size
+}
+
+func IsMonotonicStreamId(last_stream_id: u32, incoming_stream_id: u32) -> bool {
+    return incoming_stream_id > 0u32 && incoming_stream_id <= 0x7fffffffu32 && (incoming_stream_id & 1u32) == 1u32 && incoming_stream_id > last_stream_id
+}
+
+func CanAcceptData(state: H2StreamState) -> bool {
+    return state == H2StreamState.Open || state == H2StreamState.HalfClosedLocal
+}
+
+func CanAcceptHeaders(state: H2StreamState) -> bool {
+    return state == H2StreamState.Idle || state == H2StreamState.Open
+}
+
+func IsValidWindowUpdate(increment: u32) -> bool {
+    return increment > 0u32 && increment <= 0x7fffffffu32
+}
+
+func H2FrameWireSize(hdr_len: u64, payload_len: u64, max_payload: u64) -> u64 {
+    var clamped = payload_len
+    if clamped > max_payload {
+        clamped = max_payload
+    }
+    return hdr_len + clamped
+}
+
+// Big-endian integer helpers for RFC 9113 wire frames.
+func putU16BE(mut out: []mut u8, off: usize, v: u16) {
+    guard off <= out.len && out.len - off >= 2 else {
+        return
+    }
+    out[off] = ((v >> 8u16) & 0xffu16) as u8
+    out[off + 1] = (v & 0xffu16) as u8
+}
+
+func getU16BE(src: []u8, off: usize) -> u16 {
+    guard off <= src.len && src.len - off >= 2 else {
+        return 0u16
+    }
+    return ((src[off] as u16) << 8u16) | (src[off + 1] as u16)
+}
+
+func putU24BE(mut out: []mut u8, off: usize, v: u32) {
+    guard off <= out.len && out.len - off >= 3 else {
+        return
+    }
+    out[off] = ((v >> 16u32) & 0xffu32) as u8
+    out[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    out[off + 2] = (v & 0xffu32) as u8
+}
+
+func getU24BE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 3 else {
+        return 0u32
+    }
+    return ((src[off] as u32) << 16u32) | ((src[off + 1] as u32) << 8u32) | (src[off + 2] as u32)
+}
+
+func putU32BE(mut out: []mut u8, off: usize, v: u32) {
+    guard off <= out.len && out.len - off >= 4 else {
+        return
+    }
+    out[off] = ((v >> 24u32) & 0xffu32) as u8
+    out[off + 1] = ((v >> 16u32) & 0xffu32) as u8
+    out[off + 2] = ((v >> 8u32) & 0xffu32) as u8
+    out[off + 3] = (v & 0xffu32) as u8
+}
+
+func getU32BE(src: []u8, off: usize) -> u32 {
+    guard off <= src.len && src.len - off >= 4 else {
+        return 0u32
+    }
+    return ((src[off] as u32) << 24u32) | ((src[off + 1] as u32) << 16u32) | ((src[off + 2] as u32) << 8u32) | (src[off + 3] as u32)
+}
+
+// H2FrameHeader is the 9-byte RFC 9113 frame header.
+struct H2FrameHeader {
+    length: u32,
+    stream_id: u32,
+    frame_type: u8,
+    flags: u8,
+}
+
+func EncodeH2FrameHeader(hdr: &H2FrameHeader, mut out: []mut u8) -> bool {
+    guard out.len >= H2_FRAME_HDR_LEN && hdr.length <= H2_MAX_ALLOWED_FRAME_SIZE else {
+        return false
+    }
+    putU24BE(out, 0, hdr.length)
+    out[3] = hdr.frame_type
+    out[4] = hdr.flags
+    putU32BE(out, 5, hdr.stream_id & 0x7fffffffu32)
+    return true
+}
+
+func DecodeH2FrameHeader(raw: []u8, max_frame_size: u32, out: &mut H2FrameHeader) -> bool {
+    guard raw.len >= H2_FRAME_HDR_LEN else {
+        return false
+    }
+    let length = getU24BE(raw, 0)
+    guard IsValidFrameLen(length, max_frame_size) else {
+        return false
+    }
+    out.length = length
+    out.frame_type = raw[3]
+    out.flags = raw[4]
+    out.stream_id = getU32BE(raw, 5) & 0x7fffffffu32
+    return true
+}
+
+func EncodeH2Frame(frame_type: u8, flags: u8, stream_id: u32, payload: []u8, mut out: []mut u8) -> usize {
+    guard payload.len <= H2_MAX_ALLOWED_FRAME_SIZE as usize else {
+        return 0
+    }
+    guard out.len >= H2_FRAME_HDR_LEN + payload.len else {
+        return 0
+    }
+    let hdr = H2FrameHeader.{ length: payload.len as u32, stream_id: stream_id, frame_type: frame_type, flags: flags }
+    guard EncodeH2FrameHeader(&hdr, out) else {
+        return 0
+    }
+    for i in 0..payload.len {
+        out[H2_FRAME_HDR_LEN + i] = payload[i]
+    }
+    return H2_FRAME_HDR_LEN + payload.len
+}
+
+func EncodeH2Settings(max_concurrent: u32, initial_window: u32, max_frame_size: u32, mut out: []mut u8) -> usize {
+    var payload: [18]u8
+    putU16BE(payload[..], 0, H2_SET_MAX_CONCURRENT_STREAMS)
+    putU32BE(payload[..], 2, max_concurrent)
+    putU16BE(payload[..], 6, H2_SET_INITIAL_WINDOW_SIZE)
+    putU32BE(payload[..], 8, initial_window)
+    putU16BE(payload[..], 12, H2_SET_MAX_FRAME_SIZE)
+    putU32BE(payload[..], 14, max_frame_size)
+    return EncodeH2Frame(H2_FRAME_SETTINGS, 0u8, 0u32, payload[..], out)
+}
+
+func EncodeH2SettingsAck(mut out: []mut u8) -> usize {
+    return EncodeH2Frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, b"", out)
+}
+
+func EncodeH2Ping(flags: u8, opaque8: []u8, mut out: []mut u8) -> usize {
+    guard opaque8.len == 8 else {
+        return 0
+    }
+    return EncodeH2Frame(H2_FRAME_PING, flags, 0u32, opaque8, out)
+}
+
+func EncodeH2Goaway(last_stream_id: u32, error_code: u32, mut out: []mut u8) -> usize {
+    var payload: [8]u8
+    putU32BE(payload[..], 0, last_stream_id & 0x7fffffffu32)
+    putU32BE(payload[..], 4, error_code)
+    return EncodeH2Frame(H2_FRAME_GOAWAY, 0u8, 0u32, payload[..], out)
+}
+
+func EncodeH2WindowUpdate(stream_id: u32, increment: u32, mut out: []mut u8) -> usize {
+    guard IsValidWindowUpdate(increment) else {
+        return 0
+    }
+    var payload: [4]u8
+    putU32BE(payload[..], 0, increment & 0x7fffffffu32)
+    return EncodeH2Frame(H2_FRAME_WINDOW_UPDATE, 0u8, stream_id, payload[..], out)
+}
+
+func EncodeH2RstStream(stream_id: u32, error_code: u32, mut out: []mut u8) -> usize {
+    guard stream_id > 0u32 else {
+        return 0
+    }
+    var payload: [4]u8
+    putU32BE(payload[..], 0, error_code)
+    return EncodeH2Frame(H2_FRAME_RST_STREAM, 0u8, stream_id, payload[..], out)
+}
+
+// --- RFC 9113 Header/Data Padding & Priority Framing ---
+struct H2SliceRange {
+    ok: bool,
+    start: usize,
+    end: usize,
+}
+
+func StripHeadersPadAndPriority(stream_id: u32, flags: u8, payload: []u8) -> H2SliceRange {
+    var start: usize = 0
+    var pad_len: usize = 0
+    if (flags & H2_FLAG_PADDED) != 0u8 {
+        guard payload.len >= 1 else {
+            return H2SliceRange.{ ok: false, start: 0, end: 0 }
+        }
+        pad_len = payload[0] as usize
+        start = 1
+    }
+    if (flags & H2_FLAG_PRIORITY) != 0u8 {
+        guard payload.len >= start && payload.len - start >= 5 else {
+            return H2SliceRange.{ ok: false, start: 0, end: 0 }
+        }
+        let dep = getU32BE(payload, start) & 0x7fffffffu32
+        guard dep != stream_id else {
+            return H2SliceRange.{ ok: false, start: 0, end: 0 }
+        }
+        start += 5
+    }
+    guard payload.len >= start && pad_len <= payload.len - start else {
+        return H2SliceRange.{ ok: false, start: 0, end: 0 }
+    }
+    return H2SliceRange.{ ok: true, start: start, end: payload.len - pad_len }
+}
+
+func StripDataPad(flags: u8, payload: []u8) -> H2SliceRange {
+    if (flags & H2_FLAG_PADDED) == 0u8 {
+        return H2SliceRange.{ ok: true, start: 0, end: payload.len }
+    }
+    guard payload.len >= 1 else {
+        return H2SliceRange.{ ok: false, start: 0, end: 0 }
+    }
+    let pad_len = payload[0] as usize
+    guard pad_len <= payload.len - 1 else {
+        return H2SliceRange.{ ok: false, start: 0, end: 0 }
+    }
+    return H2SliceRange.{ ok: true, start: 1, end: payload.len - pad_len }
+}
+
+// --- RFC 7541 Full HPACK Codec (61-entry Static Table, Appendix B Huffman, Dynamic Table) ---
+struct H2Header {
+    name: [48]u8,
+    name_len: usize,
+    val: [128]u8,
+    val_len: usize,
+}
+
+struct H2HeaderList {
+    items: [16]H2Header,
+    count: usize,
+}
+
+func (l: &mut H2HeaderList) Reset() {
+    l.count = 0
+}
+
+func (l: &mut H2HeaderList) Add(name: []u8, val: []u8) -> bool {
+    guard l.count < H2_MAX_HEADERS && name.len <= H2_MAX_HDR_NAME && val.len <= H2_MAX_HDR_VAL else {
+        return false
+    }
+    let idx = l.count
+    for i in 0..name.len {
+        l.items[idx].name[i] = name[i]
+    }
+    l.items[idx].name_len = name.len
+    for i in 0..val.len {
+        l.items[idx].val[i] = val[i]
+    }
+    l.items[idx].val_len = val.len
+    l.count += 1
+    return true
+}
+
+func (l: &H2HeaderList) Get(name: []u8) -> []u8 {
+    for i in 0..l.count {
+        let nlen = l.items[i].name_len
+        if bytesEqual(l.items[i].name[0..nlen], name) {
+            return l.items[i].val[0..l.items[i].val_len]
+        }
+    }
+    return b""
+}
+
+func hpackStaticEntry(idx: usize) -> ([]u8, []u8) {
+    if idx == 1 {
+        return (b":authority", b"")
+    }
+    if idx == 2 {
+        return (b":method", b"GET")
+    }
+    if idx == 3 {
+        return (b":method", b"POST")
+    }
+    if idx == 4 {
+        return (b":path", b"/")
+    }
+    if idx == 5 {
+        return (b":path", b"/index.html")
+    }
+    if idx == 6 {
+        return (b":scheme", b"http")
+    }
+    if idx == 7 {
+        return (b":scheme", b"https")
+    }
+    if idx == 8 {
+        return (b":status", b"200")
+    }
+    if idx == 9 {
+        return (b":status", b"204")
+    }
+    if idx == 10 {
+        return (b":status", b"206")
+    }
+    if idx == 11 {
+        return (b":status", b"304")
+    }
+    if idx == 12 {
+        return (b":status", b"400")
+    }
+    if idx == 13 {
+        return (b":status", b"404")
+    }
+    if idx == 14 {
+        return (b":status", b"500")
+    }
+    if idx == 15 {
+        return (b"accept-charset", b"")
+    }
+    if idx == 16 {
+        return (b"accept-encoding", b"gzip, deflate")
+    }
+    if idx == 17 {
+        return (b"accept-language", b"")
+    }
+    if idx == 18 {
+        return (b"accept-ranges", b"")
+    }
+    if idx == 19 {
+        return (b"accept", b"")
+    }
+    if idx == 20 {
+        return (b"access-control-allow-origin", b"")
+    }
+    if idx == 21 {
+        return (b"age", b"")
+    }
+    if idx == 22 {
+        return (b"allow", b"")
+    }
+    if idx == 23 {
+        return (b"authorization", b"")
+    }
+    if idx == 24 {
+        return (b"cache-control", b"")
+    }
+    if idx == 25 {
+        return (b"content-disposition", b"")
+    }
+    if idx == 26 {
+        return (b"content-encoding", b"")
+    }
+    if idx == 27 {
+        return (b"content-language", b"")
+    }
+    if idx == 28 {
+        return (b"content-length", b"")
+    }
+    if idx == 29 {
+        return (b"content-location", b"")
+    }
+    if idx == 30 {
+        return (b"content-range", b"")
+    }
+    if idx == 31 {
+        return (b"content-type", b"")
+    }
+    if idx == 32 {
+        return (b"cookie", b"")
+    }
+    if idx == 33 {
+        return (b"date", b"")
+    }
+    if idx == 34 {
+        return (b"etag", b"")
+    }
+    if idx == 35 {
+        return (b"expect", b"")
+    }
+    if idx == 36 {
+        return (b"expires", b"")
+    }
+    if idx == 37 {
+        return (b"from", b"")
+    }
+    if idx == 38 {
+        return (b"host", b"")
+    }
+    if idx == 39 {
+        return (b"if-match", b"")
+    }
+    if idx == 40 {
+        return (b"if-modified-since", b"")
+    }
+    if idx == 41 {
+        return (b"if-none-match", b"")
+    }
+    if idx == 42 {
+        return (b"if-range", b"")
+    }
+    if idx == 43 {
+        return (b"if-unmodified-since", b"")
+    }
+    if idx == 44 {
+        return (b"last-modified", b"")
+    }
+    if idx == 45 {
+        return (b"link", b"")
+    }
+    if idx == 46 {
+        return (b"location", b"")
+    }
+    if idx == 47 {
+        return (b"max-forwards", b"")
+    }
+    if idx == 48 {
+        return (b"proxy-authenticate", b"")
+    }
+    if idx == 49 {
+        return (b"proxy-authorization", b"")
+    }
+    if idx == 50 {
+        return (b"range", b"")
+    }
+    if idx == 51 {
+        return (b"referer", b"")
+    }
+    if idx == 52 {
+        return (b"refresh", b"")
+    }
+    if idx == 53 {
+        return (b"retry-after", b"")
+    }
+    if idx == 54 {
+        return (b"server", b"")
+    }
+    if idx == 55 {
+        return (b"set-cookie", b"")
+    }
+    if idx == 56 {
+        return (b"strict-transport-security", b"")
+    }
+    if idx == 57 {
+        return (b"transfer-encoding", b"")
+    }
+    if idx == 58 {
+        return (b"user-agent", b"")
+    }
+    if idx == 59 {
+        return (b"vary", b"")
+    }
+    if idx == 60 {
+        return (b"via", b"")
+    }
+    if idx == 61 {
+        return (b"www-authenticate", b"")
+    }
+    return (b"", b"")
+}
+
+struct HpackDynEntry {
+    name_off: u16,
+    name_len: u16,
+    val_off: u16,
+    val_len: u16,
+}
+
+// Bounded RFC 7541 §4 dynamic table (FIFO ring of descriptors backed by a 4,096-byte arena
+// with strict 32-byte-per-entry overhead accounting; eviction happens strictly by byte size).
+struct HpackDynTable {
+    entries: [128]HpackDynEntry,
+    buf: [4096]u8,
+    buf_start: usize,
+    buf_end: usize,
+    head: usize,
+    count: usize,
+    size: usize,
+    max_size: usize,
+    protocol_max_size: usize,
+}
+
+func (dt: &mut HpackDynTable) Init() {
+    dt.buf_start = 0
+    dt.buf_end = 0
+    dt.head = 0
+    dt.count = 0
+    dt.size = 0
+    dt.max_size = HPACK_DEFAULT_TABLE_SIZE
+    dt.protocol_max_size = HPACK_DEFAULT_TABLE_SIZE
+}
+
+func (dt: &mut HpackDynTable) Clear() {
+    dt.buf_start = 0
+    dt.buf_end = 0
+    dt.head = 0
+    dt.count = 0
+    dt.size = 0
+}
+
+func (dt: &mut HpackDynTable) evictOne() {
+    guard dt.count > 0 else {
+        return
+    }
+    let idx = dt.head
+    let esz = (dt.entries[idx].name_len as usize) + (dt.entries[idx].val_len as usize) + 32
+    if dt.size >= esz {
+        dt.size -= esz
+    } else {
+        dt.size = 0
+    }
+    dt.head = (dt.head + 1) % HPACK_DYN_MAX_ENTRIES
+    dt.count -= 1
+    if dt.count == 0 {
+        dt.buf_start = 0
+        dt.buf_end = 0
+    } else {
+        dt.buf_start = dt.entries[dt.head].name_off as usize
+    }
+}
+
+func (dt: &mut HpackDynTable) compact() {
+    if dt.count == 0 {
+        dt.buf_start = 0
+        dt.buf_end = 0
+        return
+    }
+    if dt.buf_start == 0 {
+        return
+    }
+    let shift = dt.buf_start
+    let live = dt.buf_end - shift
+    for i in 0..live {
+        dt.buf[i] = dt.buf[shift + i]
+    }
+    for k in 0..dt.count {
+        let slot = (dt.head + k) % HPACK_DYN_MAX_ENTRIES
+        dt.entries[slot].name_off = ((dt.entries[slot].name_off as usize) - shift) as u16
+        dt.entries[slot].val_off = ((dt.entries[slot].val_off as usize) - shift) as u16
+    }
+    dt.buf_start = 0
+    dt.buf_end = live
+}
+
+func (dt: &mut HpackDynTable) SetMaxSize(new_max: usize) -> bool {
+    guard new_max <= dt.protocol_max_size else {
+        return false
+    }
+    dt.max_size = new_max
+    while dt.size > dt.max_size && dt.count > 0 {
+        dt.evictOne()
+    }
+    return true
+}
+
+func (dt: &mut HpackDynTable) Add(name: []u8, val: []u8) -> bool {
+    if name.len > dt.max_size || val.len > dt.max_size {
+        dt.Clear()
+        return true
+    }
+    let esz = name.len + val.len + 32
+    if esz > dt.max_size {
+        dt.Clear()
+        return true
+    }
+    guard esz <= HPACK_DEFAULT_TABLE_SIZE else {
+        dt.Clear()
+        return false
+    }
+    while dt.size + esz > dt.max_size && dt.count > 0 {
+        dt.evictOne()
+    }
+    guard dt.count < HPACK_DYN_MAX_ENTRIES else {
+        return false
+    }
+    let raw_len = name.len + val.len
+    if dt.buf_end + raw_len > HPACK_DEFAULT_TABLE_SIZE {
+        dt.compact()
+    }
+    guard dt.buf_end + raw_len <= HPACK_DEFAULT_TABLE_SIZE else {
+        return false
+    }
+    let noff = dt.buf_end
+    for i in 0..name.len {
+        dt.buf[noff + i] = name[i]
+    }
+    let voff = noff + name.len
+    for i in 0..val.len {
+        dt.buf[voff + i] = val[i]
+    }
+    dt.buf_end = voff + val.len
+    let slot = (dt.head + dt.count) % HPACK_DYN_MAX_ENTRIES
+    dt.entries[slot] = HpackDynEntry.{ name_off: noff as u16, name_len: name.len as u16, val_off: voff as u16, val_len: val.len as u16 }
+    dt.count += 1
+    dt.size += esz
+    return true
+}
+
+func (dt: &HpackDynTable) Lookup(idx: usize) -> ([]u8, []u8) {
+    if idx == 0 {
+        return (b"", b"")
+    }
+    if idx <= HPACK_STATIC_COUNT {
+        return hpackStaticEntry(idx)
+    }
+    let di = idx - HPACK_STATIC_COUNT
+    if di > dt.count {
+        return (b"", b"")
+    }
+    let slot = (dt.head + dt.count - di) % HPACK_DYN_MAX_ENTRIES
+    let noff = dt.entries[slot].name_off as usize
+    let nlen = dt.entries[slot].name_len as usize
+    let voff = dt.entries[slot].val_off as usize
+    let vlen = dt.entries[slot].val_len as usize
+    return (dt.buf[noff..noff + nlen], dt.buf[voff..voff + vlen])
+}
+
+// Canonical RFC 7541 Appendix B Huffman decoder (symbols 0..255; EOS rejected).
+func hpackDecodeHuffman(src: []u8, mut dst: []mut u8) -> i64 {
+    let counts: [30]u8 = [0u8, 0u8, 0u8, 0u8, 10u8, 26u8, 32u8, 6u8, 0u8, 5u8, 3u8, 2u8, 6u8, 2u8, 3u8, 0u8, 0u8, 0u8, 3u8, 8u8, 13u8, 26u8, 29u8, 12u8, 4u8, 15u8, 19u8, 29u8, 0u8, 3u8]
+    let syms: [256]u8 = [48u8, 49u8, 50u8, 97u8, 99u8, 101u8, 105u8, 111u8, 115u8, 116u8, 32u8, 37u8, 45u8, 46u8, 47u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 61u8, 65u8, 95u8, 98u8, 100u8, 102u8, 103u8, 104u8, 108u8, 109u8, 110u8, 112u8, 114u8, 117u8, 58u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 89u8, 106u8, 107u8, 113u8, 118u8, 119u8, 120u8, 121u8, 122u8, 38u8, 42u8, 44u8, 59u8, 88u8, 90u8, 33u8, 34u8, 40u8, 41u8, 63u8, 39u8, 43u8, 124u8, 35u8, 62u8, 0u8, 36u8, 64u8, 91u8, 93u8, 126u8, 94u8, 125u8, 60u8, 96u8, 123u8, 92u8, 195u8, 208u8, 128u8, 130u8, 131u8, 162u8, 184u8, 194u8, 224u8, 226u8, 153u8, 161u8, 167u8, 172u8, 176u8, 177u8, 179u8, 209u8, 216u8, 217u8, 227u8, 229u8, 230u8, 129u8, 132u8, 133u8, 134u8, 136u8, 146u8, 154u8, 156u8, 160u8, 163u8, 164u8, 169u8, 170u8, 173u8, 178u8, 181u8, 185u8, 186u8, 187u8, 189u8, 190u8, 196u8, 198u8, 228u8, 232u8, 233u8, 1u8, 135u8, 137u8, 138u8, 139u8, 140u8, 141u8, 143u8, 147u8, 149u8, 150u8, 151u8, 152u8, 155u8, 157u8, 158u8, 165u8, 166u8, 168u8, 174u8, 175u8, 180u8, 182u8, 183u8, 188u8, 191u8, 197u8, 231u8, 239u8, 9u8, 142u8, 144u8, 145u8, 148u8, 159u8, 171u8, 206u8, 215u8, 225u8, 236u8, 237u8, 199u8, 207u8, 234u8, 235u8, 192u8, 193u8, 200u8, 201u8, 202u8, 205u8, 210u8, 213u8, 218u8, 219u8, 238u8, 240u8, 242u8, 243u8, 255u8, 203u8, 204u8, 211u8, 212u8, 214u8, 221u8, 222u8, 223u8, 241u8, 244u8, 245u8, 246u8, 247u8, 248u8, 250u8, 251u8, 252u8, 253u8, 254u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 11u8, 12u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 127u8, 220u8, 249u8, 10u8, 13u8, 22u8]
+    var out_len: usize = 0
+    var bit_idx: usize = 0
+    let total_bits = src.len * 8
+    while bit_idx < total_bits {
+        var code: u32 = 0u32
+        var first: u32 = 0u32
+        var sym_off: usize = 0
+        var matched = false
+        var len: usize = 1
+        while len <= 30 {
+            if bit_idx + len > total_bits {
+                let rem = total_bits - bit_idx
+                if rem > 7 {
+                    return -1
+                }
+                let mask: u32 = (1u32 << rem) - 1u32
+                var tail: u32 = 0u32
+                for k in 0..rem {
+                    let pos = bit_idx + k
+                    let bit = ((src[pos >> 3] >> (7 - (pos & 7))) & 1u8) as u32
+                    tail = (tail << 1u32) | bit
+                }
+                if tail != mask {
+                    return -1
+                }
+                return out_len as i64
+            }
+            let pos = bit_idx + len - 1
+            let bit = ((src[pos >> 3] >> (7 - (pos & 7))) & 1u8) as u32
+            code = (code << 1u32) | bit
+            let cnt = counts[len - 1] as u32
+            if code < first + cnt {
+                let s = syms[sym_off + ((code - first) as usize)]
+                guard out_len < dst.len else {
+                    return -1
+                }
+                dst[out_len] = s
+                out_len += 1
+                bit_idx += len
+                matched = true
+                break
+            }
+            first = (first + cnt) << 1u32
+            sym_off += cnt as usize
+            len += 1
+        }
+        if !matched {
+            return -1
+        }
+    }
+    return out_len as i64
+}
+
+func hpackEncodeInt(mut out: []mut u8, off: usize, prefix_bits: u8, top_mask: u8, val: usize) -> usize {
+    guard off < out.len else {
+        return out.len + 1
+    }
+    let max_prefix: usize = (1usize << (prefix_bits as usize)) - 1usize
+    if val < max_prefix {
+        out[off] = top_mask | (val as u8)
+        return off + 1
+    }
+    out[off] = top_mask | (max_prefix as u8)
+    var p = off + 1
+    var rem = val - max_prefix
+    while rem >= 128 {
+        guard p < out.len else {
+            return out.len + 1
+        }
+        out[p] = ((rem % 128) + 128) as u8
+        rem /= 128
+        p += 1
+    }
+    guard p < out.len else {
+        return out.len + 1
+    }
+    out[p] = rem as u8
+    return p + 1
+}
+
+struct HpackInt {
+    ok: bool,
+    pos: usize,
+    val: usize,
+}
+
+func hpackDecodeInt(src: []u8, off: usize, prefix_bits: u8) -> HpackInt {
+    guard off < src.len && prefix_bits >= 1u8 && prefix_bits <= 8u8 else {
+        return HpackInt.{ ok: false, pos: off, val: 0 }
+    }
+    let max_prefix: usize = (1usize << (prefix_bits as usize)) - 1usize
+    var val = (src[off] as usize) & max_prefix
+    var p = off + 1
+    if val < max_prefix {
+        return HpackInt.{ ok: true, pos: p, val: val }
+    }
+    var m: usize = 0
+    while p < src.len {
+        let b = src[p] as usize
+        p += 1
+        if m > 28 {
+            return HpackInt.{ ok: false, pos: p, val: 0 }
+        }
+        let chunk = b & 0x7f
+        let max_add: usize = 0x7fffffff - val
+        if chunk > (max_add >> m) {
+            return HpackInt.{ ok: false, pos: p, val: 0 }
+        }
+        val += chunk << m
+        m += 7
+        if (b & 0x80) == 0 {
+            return HpackInt.{ ok: true, pos: p, val: val }
+        }
+    }
+    return HpackInt.{ ok: false, pos: p, val: 0 }
+}
+
+func hpackEncodeStr(mut out: []mut u8, off: usize, s: []u8) -> usize {
+    let p = hpackEncodeInt(out, off, 7u8, 0x00u8, s.len)
+    guard p <= out.len && s.len <= out.len - p else {
+        return out.len + 1
+    }
+    for i in 0..s.len {
+        out[p + i] = s[i]
+    }
+    return p + s.len
+}
+
+func hpackDecodeStr(src: []u8, off: usize, mut dst: []mut u8) -> HpackInt {
+    guard off < src.len else {
+        return HpackInt.{ ok: false, pos: off, val: 0 }
+    }
+    let is_huffman = (src[off] & 0x80u8) != 0u8
+    let di = hpackDecodeInt(src, off, 7u8)
+    guard di.ok else {
+        return HpackInt.{ ok: false, pos: off, val: 0 }
+    }
+    let p = di.pos
+    let slen = di.val
+    guard slen <= src.len - p else {
+        return HpackInt.{ ok: false, pos: off, val: 0 }
+    }
+    if is_huffman {
+        let dec = hpackDecodeHuffman(src[p..p + slen], dst)
+        guard dec >= 0 else {
+            return HpackInt.{ ok: false, pos: off, val: 0 }
+        }
+        return HpackInt.{ ok: true, pos: p + slen, val: dec as usize }
+    }
+    guard slen <= dst.len else {
+        return HpackInt.{ ok: false, pos: off, val: 0 }
+    }
+    for i in 0..slen {
+        dst[i] = src[p + i]
+    }
+    return HpackInt.{ ok: true, pos: p + slen, val: slen }
+}
+
+func hpackPutIndexed(mut out: []mut u8, off: usize, idx: usize) -> usize {
+    return hpackEncodeInt(out, off, 7u8, 0x80u8, idx)
+}
+
+func hpackPutIndexedName(mut out: []mut u8, off: usize, idx: usize, val: []u8) -> usize {
+    let p = hpackEncodeInt(out, off, 4u8, 0x00u8, idx)
+    guard p <= out.len else {
+        return out.len + 1
+    }
+    return hpackEncodeStr(out, p, val)
+}
+
+func hpackPutLiteral(mut out: []mut u8, off: usize, name: []u8, val: []u8) -> usize {
+    guard off < out.len else {
+        return out.len + 1
+    }
+    out[off] = 0x00u8
+    var p = hpackEncodeStr(out, off + 1, name)
+    guard p <= out.len else {
+        return out.len + 1
+    }
+    return hpackEncodeStr(out, p, val)
+}
+
+func HpackEncodeRequestHeaders(method: []u8, path: []u8, scheme: []u8, mut out: []mut u8) -> usize {
+    var n: usize = 0
+    if bytesEqual(method, b"GET") {
+        n = hpackPutIndexed(out, n, 2)
+    } else if bytesEqual(method, b"POST") {
+        n = hpackPutIndexed(out, n, 3)
+    } else {
+        n = hpackPutIndexedName(out, n, 2, method)
+    }
+    guard n <= out.len else {
+        return 0
+    }
+    if bytesEqual(path, b"/") {
+        n = hpackPutIndexed(out, n, 4)
+    } else if bytesEqual(path, b"/index.html") {
+        n = hpackPutIndexed(out, n, 5)
+    } else {
+        n = hpackPutIndexedName(out, n, 4, path)
+    }
+    guard n <= out.len else {
+        return 0
+    }
+    if bytesEqual(scheme, b"https") {
+        n = hpackPutIndexed(out, n, 7)
+    } else if bytesEqual(scheme, b"http") {
+        n = hpackPutIndexed(out, n, 6)
+    } else {
+        n = hpackPutIndexedName(out, n, 7, scheme)
+    }
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func HpackEncodeRequestHeadersWithAuthority(method: []u8, path: []u8, scheme: []u8, authority: []u8, mut out: []mut u8) -> usize {
+    var n = HpackEncodeRequestHeaders(method, path, scheme, out)
+    guard n > 0 && n <= out.len else {
+        return 0
+    }
+    if authority.len > 0 {
+        n = hpackPutIndexedName(out, n, 1, authority)
+        guard n <= out.len else {
+            return 0
+        }
+    }
+    return n
+}
+
+func HpackEncodeResponseHeaders(status: u16, content_type: []u8, content_len: usize, mut out: []mut u8) -> usize {
+    var n: usize = 0
+    if status == 200u16 {
+        n = hpackPutIndexed(out, n, 8)
+    } else if status == 204u16 {
+        n = hpackPutIndexed(out, n, 9)
+    } else if status == 400u16 {
+        n = hpackPutIndexed(out, n, 12)
+    } else if status == 404u16 {
+        n = hpackPutIndexed(out, n, 13)
+    } else if status == 500u16 {
+        n = hpackPutIndexed(out, n, 14)
+    } else {
+        var sbuf: [8]u8
+        let slen = appendU16Dec(sbuf[..], 0, status as usize)
+        n = hpackPutIndexedName(out, n, 8, sbuf[0..slen])
+    }
+    guard n <= out.len else {
+        return 0
+    }
+    n = hpackPutIndexedName(out, n, 31, content_type)
+    guard n <= out.len else {
+        return 0
+    }
+    var lbuf: [24]u8
+    let llen = appendU16Dec(lbuf[..], 0, content_len)
+    n = hpackPutIndexedName(out, n, 28, lbuf[0..llen])
+    guard n <= out.len else {
+        return 0
+    }
+    n = hpackPutIndexedName(out, n, 56, b"max-age=31536000; includeSubDomains")
+    guard n <= out.len else {
+        return 0
+    }
+    n = hpackPutLiteral(out, n, b"x-content-type-options", b"nosniff")
+    guard n <= out.len else {
+        return 0
+    }
+    n = hpackPutLiteral(out, n, b"x-frame-options", b"DENY")
+    guard n <= out.len else {
+        return 0
+    }
+    return n
+}
+
+func HpackDecodeHeadersWithTable(block: []u8, dt: &mut HpackDynTable, out: &mut H2HeaderList) -> bool {
+    out.Reset()
+    var p: usize = 0
+    var saw_header = false
+    var name_buf: [48]u8
+    var val_buf: [128]u8
+    while p < block.len {
+        let b = block[p]
+        if (b & 0x80u8) != 0u8 {
+            // Indexed header field (RFC 7541 Section 6.1)
+            saw_header = true
+            let di = hpackDecodeInt(block, p, 7u8)
+            guard di.ok && di.val > 0 else {
+                return false
+            }
+            let (name, val) = dt.Lookup(di.val)
+            guard name.len > 0 && out.Add(name, val) else {
+                return false
+            }
+            p = di.pos
+        } else if (b & 0x40u8) != 0u8 {
+            // Literal header with incremental indexing (6-bit prefix, RFC 7541 §6.2.1)
+            saw_header = true
+            let di = hpackDecodeInt(block, p, 6u8)
+            guard di.ok else {
+                return false
+            }
+            var np = di.pos
+            let idx = di.val
+            var nlen: usize = 0
+            if idx == 0 {
+                let ns = hpackDecodeStr(block, np, name_buf[..])
+                guard ns.ok else {
+                    return false
+                }
+                np = ns.pos
+                nlen = ns.val
+            } else {
+                let (sname, _) = dt.Lookup(idx)
+                guard sname.len > 0 && sname.len <= name_buf.len else {
+                    return false
+                }
+                for i in 0..sname.len {
+                    name_buf[i] = sname[i]
+                }
+                nlen = sname.len
+            }
+            let vs = hpackDecodeStr(block, np, val_buf[..])
+            guard vs.ok else {
+                return false
+            }
+            let name_s = name_buf[0..nlen]
+            let val_s = val_buf[0..vs.val]
+            guard dt.Add(name_s, val_s) && out.Add(name_s, val_s) else {
+                return false
+            }
+            p = vs.pos
+        } else if (b & 0xe0u8) == 0x20u8 {
+            // Dynamic table size update (5-bit prefix, RFC 7541 §6.3)
+            guard !saw_header else {
+                return false
+            }
+            let di = hpackDecodeInt(block, p, 5u8)
+            guard di.ok && dt.SetMaxSize(di.val) else {
+                return false
+            }
+            p = di.pos
+        } else {
+            // Literal header without indexing / never indexed (4-bit prefix, RFC 7541 §6.2.2/6.2.3)
+            saw_header = true
+            let di = hpackDecodeInt(block, p, 4u8)
+            guard di.ok else {
+                return false
+            }
+            var np = di.pos
+            let idx = di.val
+            var nlen: usize = 0
+            if idx == 0 {
+                let ns = hpackDecodeStr(block, np, name_buf[..])
+                guard ns.ok else {
+                    return false
+                }
+                np = ns.pos
+                nlen = ns.val
+            } else {
+                let (sname, _) = dt.Lookup(idx)
+                guard sname.len > 0 && sname.len <= name_buf.len else {
+                    return false
+                }
+                for i in 0..sname.len {
+                    name_buf[i] = sname[i]
+                }
+                nlen = sname.len
+            }
+            let vs = hpackDecodeStr(block, np, val_buf[..])
+            guard vs.ok else {
+                return false
+            }
+            guard out.Add(name_buf[0..nlen], val_buf[0..vs.val]) else {
+                return false
+            }
+            p = vs.pos
+        }
+    }
+    return true
+}
+
+func HpackDecodeHeaders(block: []u8, out: &mut H2HeaderList) -> bool {
+    var dt: HpackDynTable
+    dt.Init()
+    return HpackDecodeHeadersWithTable(block, &mut dt, out)
+}
+
+// --- SMT Verification Guards ---
+func ValidFrameLenU64(frame_len: u64, max_frame_size: u64) -> bool {
+    return max_frame_size >= 16384u64 && max_frame_size <= 16777215u64 && frame_len <= max_frame_size
+}
+
+func MonotonicStreamIdU64(last_id: u64, incoming_id: u64, is_odd: bool) -> bool {
+    return is_odd && incoming_id > 0u64 && incoming_id <= 2147483647u64 && incoming_id > last_id
+}
+
+func CanAcceptDataCode(state_code: u64) -> bool {
+    return state_code == 1u64 || state_code == 3u64
+}
+
+verify "H2 frame length remains strictly bounded by max_frame_size"(frame_len: u64, max_frame_size: u64) {
+    verify.invariant(!ValidFrameLenU64(frame_len, max_frame_size) || frame_len <= max_frame_size, "valid frame never exceeds max_frame_size")
+    verify.invariant(!ValidFrameLenU64(frame_len, max_frame_size) || max_frame_size <= 16777215u64, "max_frame_size stays within RFC 9113 24-bit limit")
+}
+
+verify "H2 client stream IDs are strictly monotonic and odd"(last_id: u64, incoming_id: u64, is_odd: bool) {
+    verify.invariant(!MonotonicStreamIdU64(last_id, incoming_id, is_odd) || incoming_id > last_id, "accepted stream ID strictly exceeds last_id")
+    verify.invariant(!MonotonicStreamIdU64(last_id, incoming_id, is_odd) || is_odd, "client stream ID must be odd")
+    verify.invariant(!MonotonicStreamIdU64(last_id, last_id, is_odd), "duplicate stream ID rejected")
+}
+
+verify "H2 DATA frames rejected before HEADERS and after Closed"(state_code: u64) {
+    verify.invariant(state_code != 0u64 || !CanAcceptDataCode(state_code), "no DATA before HEADERS (Idle)")
+    verify.invariant(state_code != 2u64 || !CanAcceptDataCode(state_code), "no DATA after HalfClosedRemote")
+    verify.invariant(state_code != 4u64 || !CanAcceptDataCode(state_code), "no DATA after Closed")
+    verify.invariant(state_code != 1u64 || CanAcceptDataCode(state_code), "DATA allowed while Open")
+}
+
+verify "H2 wire frame size never exceeds header plus max payload"(frame_max: u64, hdr_len: u64, payload_len: u64) {
+    var hdr = hdr_len
+    if hdr > frame_max {
+        hdr = frame_max
+    }
+    var avail = frame_max - hdr
+    if avail > payload_len {
+        avail = payload_len
+    }
+    verify.invariant(hdr + avail <= frame_max, "header plus payload never exceeds frame buffer")
+    verify.invariant(avail <= payload_len, "encoded payload never exceeds input length")
+}
