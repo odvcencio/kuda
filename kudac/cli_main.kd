@@ -4200,6 +4200,91 @@ func cli_ent_write_atomic(out_path: str, data: []u8, must_exist: bool, has_expec
 }
 
 // Returns 0 on success, 1 on atomic write/symlink error, 2 on concurrent content change.
+var g_ent_val_out_active: bool
+
+var g_ent_val_has_out: bool
+
+var g_ent_val_out_canon: [4096]u8
+
+var g_ent_val_out_len: usize
+
+var g_ent_val_in_path: str
+
+var g_ent_val_has_in: bool
+
+var g_ent_val_in_canon: [4096]u8
+
+var g_ent_val_in_len: usize
+
+var g_ent_val_sec_path: str
+
+var g_ent_val_has_sec: bool
+
+var g_ent_val_sec_canon: [4096]u8
+
+var g_ent_val_sec_len: usize
+
+var g_ent_val_gram_path: str
+
+var g_ent_val_has_gram: bool
+
+var g_ent_val_gram_canon: [4096]u8
+
+var g_ent_val_gram_len: usize
+
+func cli_ent_check_alias_pre_rename(out_path: str, cur_out_canon: []u8, has_cur_out: bool) -> bool uses /fs:ro {
+    if !g_ent_val_out_active {
+        return true
+    }
+    if g_ent_val_has_out {
+        guard has_cur_out && cli_ent_same_canonical(g_ent_val_out_canon[0..g_ent_val_out_len], cur_out_canon) else {
+            return false
+        }
+    }
+    if !has_cur_out {
+        return true
+    }
+    var check_buf: [4096]u8
+    var check_len: usize
+    if g_ent_val_in_path != "" && g_ent_val_in_path != "-" {
+        let r = cli_ent_resolve_path(g_ent_val_in_path, check_buf[..], &mut check_len)
+        guard r == 0 else {
+            return false
+        }
+        if g_ent_val_has_in && !cli_ent_same_canonical(g_ent_val_in_canon[0..g_ent_val_in_len], check_buf[0..check_len]) {
+            return false
+        }
+        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+            return false
+        }
+    }
+    if g_ent_val_sec_path != "" && g_ent_val_sec_path != "-" {
+        let r = cli_ent_resolve_path(g_ent_val_sec_path, check_buf[..], &mut check_len)
+        guard r == 0 else {
+            return false
+        }
+        if g_ent_val_has_sec && !cli_ent_same_canonical(g_ent_val_sec_canon[0..g_ent_val_sec_len], check_buf[0..check_len]) {
+            return false
+        }
+        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+            return false
+        }
+    }
+    if g_ent_val_gram_path != "" {
+        let r = cli_ent_resolve_path(g_ent_val_gram_path, check_buf[..], &mut check_len)
+        guard r == 0 else {
+            return false
+        }
+        if g_ent_val_has_gram && !cli_ent_same_canonical(g_ent_val_gram_canon[0..g_ent_val_gram_len], check_buf[0..check_len]) {
+            return false
+        }
+        if cli_ent_same_canonical(cur_out_canon, check_buf[0..check_len]) {
+            return false
+        }
+    }
+    return true
+}
+
 func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path: str, data: []u8, must_exist: bool, has_old_mode: bool, mode: usize, has_orig_canon: bool, orig_canon: []u8, has_expected: bool, expected_len: usize, expected_hash: []u8) -> i32 uses /fs:rw {
     defer fs.close(fd)
     var written: usize
@@ -4260,13 +4345,16 @@ func cli_ent_write_atomic_inner(fd: i32, tmp_path: str, tmp_base: str, out_path:
         let _rm = fs.unlink_checked(tmp_path)
         return 1
     }
-    if has_orig_canon {
-        var cur_canon: [4096]u8
-        var cur_canon_len: usize
-        if cli_ent_resolve_path(out_path, cur_canon[..], &mut cur_canon_len) != 0 || !cli_ent_same_canonical(orig_canon, cur_canon[0..cur_canon_len]) {
-            let _rm = fs.unlink_checked(tmp_path)
-            return 1
-        }
+    var cur_out_canon: [4096]u8
+    var cur_out_canon_len: usize
+    let cur_out_res = cli_ent_resolve_path(out_path, cur_out_canon[..], &mut cur_out_canon_len)
+    if cur_out_res == -1 || (has_orig_canon && (cur_out_res != 0 || !cli_ent_same_canonical(orig_canon, cur_out_canon[0..cur_out_canon_len]))) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return 1
+    }
+    if !must_exist && !cli_ent_check_alias_pre_rename(out_path, cur_out_canon[0..cur_out_canon_len], cur_out_res == 0) {
+        let _rm = fs.unlink_checked(tmp_path)
+        return 1
     }
     // Revalidate target content digest immediately before rename so external
     // unlocked writers cannot be silently overwritten.
@@ -4407,8 +4495,20 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
         eprintln("{}: stdin (-) can only be used for one input", cli_program())
         return 2
     }
+    g_ent_val_out_active = false
+    g_ent_val_has_out = false
+    g_ent_val_has_in = false
+    g_ent_val_has_sec = false
+    g_ent_val_has_gram = false
+    g_ent_val_in_path = file_path
+    g_ent_val_sec_path = src_path
+    g_ent_val_gram_path = if gidx < argc {
+        cli_arg(gidx)
+    } else {
+        ""
+    }
     if out_path != "" {
-        if out_path == file_path || (src_path != "" && out_path == src_path) {
+        if out_path == file_path || (src_path != "" && out_path == src_path) || (g_ent_val_gram_path != "" && out_path == g_ent_val_gram_path) {
             eprintln("{}: -o path must differ from input files (use -i for in-place edits)", cli_program())
             return 2
         }
@@ -4416,53 +4516,47 @@ func cli_ent_mutate(sub: str, argc: usize) -> !i32 uses /fs:rw, /io/stdin:ro, /i
             eprintln("{}: {}: cannot write file atomically (target may be a symlink or non-regular file)", cli_program(), out_path)
             return 1
         }
-        var out_canon: [4096]u8
-        var out_canon_len: usize
-        let out_res = cli_ent_resolve_path(out_path, out_canon[..], &mut out_canon_len)
+        let out_res = cli_ent_resolve_path(out_path, g_ent_val_out_canon[..], &mut g_ent_val_out_len)
         if out_res == -1 {
             eprintln("{}: {}: cannot inspect output path", cli_program(), out_path)
             return 1
         }
-        if out_res == 0 {
-            if file_path != "-" {
-                var in_canon: [4096]u8
-                var in_canon_len: usize
-                let in_res = cli_ent_resolve_path(file_path, in_canon[..], &mut in_canon_len)
-                if in_res == -1 {
-                    eprintln("{}: {}: cannot inspect input path", cli_program(), file_path)
-                    return 1
-                }
-                if in_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], in_canon[0..in_canon_len]) {
-                    eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
-                    return 2
-                }
+        g_ent_val_out_active = true
+        g_ent_val_has_out = out_res == 0
+        if file_path != "-" {
+            let in_res = cli_ent_resolve_path(file_path, g_ent_val_in_canon[..], &mut g_ent_val_in_len)
+            if in_res == -1 {
+                eprintln("{}: {}: cannot inspect input path", cli_program(), file_path)
+                return 1
             }
-            if src_path != "" && src_path != "-" {
-                var sec_canon: [4096]u8
-                var sec_canon_len: usize
-                let sec_res = cli_ent_resolve_path(src_path, sec_canon[..], &mut sec_canon_len)
-                if sec_res == -1 {
-                    eprintln("{}: {}: cannot inspect input path", cli_program(), src_path)
-                    return 1
-                }
-                if sec_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], sec_canon[0..sec_canon_len]) {
-                    eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
-                    return 2
-                }
+            g_ent_val_has_in = in_res == 0
+            if g_ent_val_has_out && g_ent_val_has_in && cli_ent_same_canonical(g_ent_val_out_canon[0..g_ent_val_out_len], g_ent_val_in_canon[0..g_ent_val_in_len]) {
+                eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
+                return 2
             }
-            if gidx < argc {
-                let gram_path = cli_arg(gidx)
-                var gram_canon: [4096]u8
-                var gram_canon_len: usize
-                let gram_res = cli_ent_resolve_path(gram_path, gram_canon[..], &mut gram_canon_len)
-                if gram_res == -1 {
-                    eprintln("{}: {}: cannot inspect grammar path", cli_program(), gram_path)
-                    return 1
-                }
-                if gram_res == 0 && cli_ent_same_canonical(out_canon[0..out_canon_len], gram_canon[0..gram_canon_len]) {
-                    eprintln("{}: -o path resolves to the same file as grammar input", cli_program())
-                    return 2
-                }
+        }
+        if src_path != "" && src_path != "-" {
+            let sec_res = cli_ent_resolve_path(src_path, g_ent_val_sec_canon[..], &mut g_ent_val_sec_len)
+            if sec_res == -1 {
+                eprintln("{}: {}: cannot inspect input path", cli_program(), src_path)
+                return 1
+            }
+            g_ent_val_has_sec = sec_res == 0
+            if g_ent_val_has_out && g_ent_val_has_sec && cli_ent_same_canonical(g_ent_val_out_canon[0..g_ent_val_out_len], g_ent_val_sec_canon[0..g_ent_val_sec_len]) {
+                eprintln("{}: -o path resolves to the same file as input (use -i for in-place edits)", cli_program())
+                return 2
+            }
+        }
+        if g_ent_val_gram_path != "" {
+            let gram_res = cli_ent_resolve_path(g_ent_val_gram_path, g_ent_val_gram_canon[..], &mut g_ent_val_gram_len)
+            if gram_res == -1 {
+                eprintln("{}: {}: cannot inspect grammar path", cli_program(), g_ent_val_gram_path)
+                return 1
+            }
+            g_ent_val_has_gram = gram_res == 0
+            if g_ent_val_has_out && g_ent_val_has_gram && cli_ent_same_canonical(g_ent_val_out_canon[0..g_ent_val_out_len], g_ent_val_gram_canon[0..g_ent_val_gram_len]) {
+                eprintln("{}: -o path resolves to the same file as grammar input", cli_program())
+                return 2
             }
         }
     }
