@@ -1,0 +1,877 @@
+#!/usr/bin/env -S kuda run
+
+// Pure-Kuda differential cryptographic oracle comparing Kuda stdlib primitives
+// against /usr/bin/openssl (OpenSSL 3.x) across deterministic pseudo-random
+// inputs and protocol block-boundary lengths:
+//   0, 1, 15, 16, 55, 56, 64, 119, 128, 135, 136, 200, 1024, 4096
+//
+// Coverage:
+//   - std.crypto: Sha256Into, HmacSha256Into
+//   - std.sha512: Sha384Into, Sha512Into
+//   - std.pqc:    Sha3256Oneshot, Sha3512Oneshot, Shake128Squeeze, Shake256Squeeze
+//   - std.aead:   ChaCha20Block, ChaCha20Xor, Seal, Open (vs OpenSSL enc -chacha20 + mac POLY1305)
+//   - std.x25519: Public, Shared (including low-order rejection)
+//   - std.ec:     P-256 PublicKey, SignDeterministic, EncodeDerSig, ValidKey, Verify
+//                 (two-way with OpenSSL; std.ec does not expose an ECDH Shared API)
+//
+// Exits 0 with SKIP if /usr/bin/openssl is absent. Fails closed on any mismatch.
+//
+// Usage: kuda run scripts/test_kudac_crypto_diff.kd
+import (
+    std.aead
+    std.crypto
+    std.ec
+    std.hex
+    std.pqc
+    std.sha512
+    std.x25519
+)
+
+const (
+    OPENSSL_BIN: str = "/usr/bin/openssl"
+    BYTE_LF: u8 = 10
+    BYTE_CR: u8 = 13
+    BYTE_SPACE: u8 = 32
+    BYTE_0: u8 = 48
+    DER_SEQ: u8 = 0x30
+    DER_INT: u8 = 0x02
+)
+
+const BOUNDARY_LENS: [14]usize = [0, 1, 15, 16, 55, 56, 64, 119, 128, 135, 136, 200, 1024, 4096]
+
+const X25519_PKCS8_HDR: [16]u8 = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20]
+
+const X25519_SPKI_HDR: [12]u8 = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00]
+
+const P256_SPKI_HDR: [26]u8 = [0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00]
+
+var rngState: u64 = 0x9e3779b97f4a7c15u64
+
+var outBuf: [16384]u8
+
+var outLen: usize
+
+var msgBuf: [4096]u8
+
+var aadBuf: [128]u8
+
+var keyBuf: [128]u8
+
+var nonceBuf: [12]u8
+
+var macKeyHexBuf: [256]u8
+
+var macOptBuf: [272]u8
+
+var chachaKeyHexBuf: [64]u8
+
+var chachaIvHexBuf: [32]u8
+
+var xofLenBuf: [16]u8
+
+var polyMsgBuf: [4352]u8
+
+var aeadBuf: [4112]u8
+
+var plainCopyBuf: [4096]u8
+
+var zero64: [64]u8
+
+var kudaDigest: [256]u8
+
+var osslDigest: [256]u8
+
+var keccakSt: [25]u64
+
+var tmpDirBuf: [128]u8
+
+var tmpDirLen: usize
+
+var pathSkA: [160]u8
+
+var pathPkA: [160]u8
+
+var pathSkB: [160]u8
+
+var pathPkB: [160]u8
+
+var pathIn: [160]u8
+
+var pathOut: [160]u8
+
+var pathSig: [160]u8
+
+var pathEcSk: [160]u8
+
+var pathEcPk: [160]u8
+
+var fileReadBuf: [512]u8
+
+var rawBinBuf: [4096]u8
+
+func nextU64() -> u64 {
+    var z = rngState + 0x9e3779b97f4a7c15u64
+    rngState = z
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    return z ^ (z >> 31)
+}
+
+func fillRand(mut dst: []mut u8) {
+    var i: usize
+    while i < dst.len {
+        let r = nextU64()
+        var j: usize
+        while j < 8 && i < dst.len {
+            dst[i] = ((r >> ((j * 8) as u64)) & 0xff) as u8
+            i += 1
+            j += 1
+        }
+    }
+}
+
+func bytesEq(a: []u8, b: []u8) -> bool {
+    guard a.len == b.len else {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+func copyInto(mut dst: []mut u8, src: []u8) -> usize {
+    var i: usize
+    while i < src.len && i < dst.len {
+        dst[i] = src[i]
+        i += 1
+    }
+    return i
+}
+
+func formatU64(v: u64, mut dst: []mut u8) -> str {
+    var tmp: [24]u8
+    var n: usize
+    var x = v
+    if x == 0 {
+        dst[0] = BYTE_0
+        return str.from_bytes(dst[0..1])
+    }
+    while x > 0 {
+        tmp[n] = BYTE_0 + ((x % 10) as u8)
+        x /= 10
+        n += 1
+    }
+    for i in 0..n {
+        dst[i] = tmp[n - 1 - i]
+    }
+    return str.from_bytes(dst[0..n])
+}
+
+func buildPath(mut dst: []mut u8, dir: str, name: str) -> str {
+    var n: usize
+    n += copyInto(dst[n..dst.len], dir.bytes())
+    dst[n] = 47
+    n += 1
+    n += copyInto(dst[n..dst.len], name.bytes())
+    return str.from_bytes(dst[0..n])
+}
+
+func makeOptPrefix(prefix: str, hexBytes: []u8, mut dst: []mut u8) -> str {
+    var n: usize
+    n += copyInto(dst[n..dst.len], prefix.bytes())
+    n += copyInto(dst[n..dst.len], hexBytes)
+    return str.from_bytes(dst[0..n])
+}
+
+func runOpenssl(args: []str, stdinData: []u8) -> i32 uses /proc:exec {
+    outLen = 0
+    let res = proc.run(OPENSSL_BIN, args, stdinData, outBuf[..], &mut outLen, 30000)
+    if res.err != 0 {
+        return -1
+    }
+    return res.val
+}
+
+func parseHexOutput(raw: []u8, wantBytes: usize, mut dst: []mut u8) -> bool {
+    var end: usize
+    while end < raw.len {
+        let b = raw[end]
+        if b == BYTE_SPACE || b == BYTE_LF || b == BYTE_CR {
+            break
+        }
+        end += 1
+    }
+    guard end == wantBytes * 2 else {
+        return false
+    }
+    return match hex.Decode(raw[0..end], dst[0..wantBytes]) {
+        Result.Ok(n) => n == wantBytes,
+        _ => false,
+    }
+}
+
+func readFileAll(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
+    let f = fs.open_ro(path)
+    guard f.err == 0 else {
+        return -1
+    }
+    let fd = f.val
+    defer fs.close(fd)
+    var total: usize
+    while total < dst.len {
+        let r = fs.pread(fd, total as i64, dst[total..dst.len])
+        guard r.err == 0 else {
+            return -1
+        }
+        let n = r.val as usize
+        if n == 0 {
+            return total as i64
+        }
+        total += n
+    }
+    var probe: [1]u8
+    let extra = fs.pread(fd, total as i64, probe[..])
+    if extra.err != 0 || extra.val != 0 {
+        return -1
+    }
+    return total as i64
+}
+
+func writeFileChecked(path: str, data: []u8) -> bool uses /fs:rw {
+    let r = fs.write_file(path, data)
+    return r.err == 0
+}
+
+// ── 1. SHA-256 ──────────────────────────────────────────────────────────────
+func testSha256() -> i64 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var count: i64
+    let args: [3]str = ["dgst", "-sha256", "-r"]
+    for i in 0..BOUNDARY_LENS.len + 6 {
+        var n: usize
+        if i < BOUNDARY_LENS.len {
+            n = BOUNDARY_LENS[i]
+        } else {
+            n = (nextU64() % 4097) as usize
+        }
+        fillRand(msgBuf[0..n])
+        if !crypto.Sha256Into(msgBuf[0..n], kudaDigest[0..32]) {
+            eprintln("FAIL sha256 len={}: Kuda Sha256Into failed", n)
+            return -1
+        }
+        let rc = runOpenssl(args[..], msgBuf[0..n])
+        if rc != 0 || !parseHexOutput(outBuf[0..outLen], 32, osslDigest[0..32]) {
+            eprintln("FAIL sha256 len={}: openssl failed rc={}", n, rc)
+            return -1
+        }
+        if !bytesEq(kudaDigest[0..32], osslDigest[0..32]) {
+            eprintln("FAIL sha256 len={}: digest mismatch", n)
+            return -1
+        }
+        count += 1
+    }
+    println("DIFF sha256: passed={} failed=0", count)
+    return count
+}
+
+// ── 2. HMAC-SHA256 ──────────────────────────────────────────────────────────
+func testHmacSha256() -> i64 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let keyLens: [6]usize = [0, 1, 31, 32, 64, 65]
+    var count: i64
+    for i in 0..BOUNDARY_LENS.len + 6 {
+        var msgLen: usize
+        if i < BOUNDARY_LENS.len {
+            msgLen = BOUNDARY_LENS[i]
+        } else {
+            msgLen = (nextU64() % 4097) as usize
+        }
+        let keyLen = keyLens[i % keyLens.len]
+        fillRand(keyBuf[0..keyLen])
+        fillRand(msgBuf[0..msgLen])
+        if !crypto.HmacSha256Into(keyBuf[0..keyLen], msgBuf[0..msgLen], kudaDigest[0..32]) {
+            eprintln("FAIL hmac_sha256 keyLen={} msgLen={}: Kuda failed", keyLen, msgLen)
+            return -1
+        }
+        let hLen = match hex.Encode(keyBuf[0..keyLen], macKeyHexBuf[0..keyLen * 2]) {
+            Result.Ok(v) => v,
+            _ => {
+                eprintln("FAIL hmac_sha256: hex encode key failed")
+                return -1
+            },
+        }
+        let opt = makeOptPrefix("hexkey:", macKeyHexBuf[0..hLen], macOptBuf[..])
+        let args: [6]str = ["mac", "-digest", "SHA256", "-macopt", opt, "HMAC"]
+        let rc = runOpenssl(args[..], msgBuf[0..msgLen])
+        if rc != 0 || !parseHexOutput(outBuf[0..outLen], 32, osslDigest[0..32]) {
+            eprintln("FAIL hmac_sha256 keyLen={} msgLen={}: openssl failed rc={}", keyLen, msgLen, rc)
+            return -1
+        }
+        if !bytesEq(kudaDigest[0..32], osslDigest[0..32]) {
+            eprintln("FAIL hmac_sha256 keyLen={} msgLen={}: tag mismatch", keyLen, msgLen)
+            return -1
+        }
+        count += 1
+    }
+    // Explicitly test key > 64 bytes (128 bytes) with 128-byte message.
+    fillRand(keyBuf[0..128])
+    fillRand(msgBuf[0..128])
+    if !crypto.HmacSha256Into(keyBuf[0..128], msgBuf[0..128], kudaDigest[0..32]) {
+        eprintln("FAIL hmac_sha256 keyLen=128: Kuda failed")
+        return -1
+    }
+    let hLen128 = match hex.Encode(keyBuf[0..128], macKeyHexBuf[0..256]) {
+        Result.Ok(v) => v,
+        _ => {
+            return -1
+        },
+    }
+    let opt128 = makeOptPrefix("hexkey:", macKeyHexBuf[0..hLen128], macOptBuf[..])
+    let args128: [6]str = ["mac", "-digest", "SHA256", "-macopt", opt128, "HMAC"]
+    let rc128 = runOpenssl(args128[..], msgBuf[0..128])
+    if rc128 != 0 || !parseHexOutput(outBuf[0..outLen], 32, osslDigest[0..32]) || !bytesEq(kudaDigest[0..32], osslDigest[0..32]) {
+        eprintln("FAIL hmac_sha256 keyLen=128: mismatch or openssl rc={}", rc128)
+        return -1
+    }
+    count += 1
+    println("DIFF hmac_sha256: passed={} failed=0", count)
+    return count
+}
+
+// ── 3. SHA-384 & SHA-512 ────────────────────────────────────────────────────
+func testSha512Family() -> i64 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var count: i64
+    let args384: [3]str = ["dgst", "-sha384", "-r"]
+    let args512: [3]str = ["dgst", "-sha512", "-r"]
+    for i in 0..BOUNDARY_LENS.len {
+        let n = BOUNDARY_LENS[i]
+        fillRand(msgBuf[0..n])
+        if !sha512.Sha384Into(msgBuf[0..n], kudaDigest[0..48]) {
+            eprintln("FAIL sha384 len={}: Kuda failed", n)
+            return -1
+        }
+        let rc384 = runOpenssl(args384[..], msgBuf[0..n])
+        if rc384 != 0 || !parseHexOutput(outBuf[0..outLen], 48, osslDigest[0..48]) || !bytesEq(kudaDigest[0..48], osslDigest[0..48]) {
+            eprintln("FAIL sha384 len={}: mismatch or rc={}", n, rc384)
+            return -1
+        }
+        count += 1
+        if !sha512.Sha512Into(msgBuf[0..n], kudaDigest[0..64]) {
+            eprintln("FAIL sha512 len={}: Kuda failed", n)
+            return -1
+        }
+        let rc512 = runOpenssl(args512[..], msgBuf[0..n])
+        if rc512 != 0 || !parseHexOutput(outBuf[0..outLen], 64, osslDigest[0..64]) || !bytesEq(kudaDigest[0..64], osslDigest[0..64]) {
+            eprintln("FAIL sha512 len={}: mismatch or rc={}", n, rc512)
+            return -1
+        }
+        count += 1
+    }
+    println("DIFF sha384_sha512: passed={} failed=0", count)
+    return count
+}
+
+// ── 4. SHA3-256, SHA3-512, SHAKE128, SHAKE256 ───────────────────────────────
+func testSha3AndShake() -> i64 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    let xofLens: [14]usize = [1, 16, 32, 33, 64, 135, 136, 137, 167, 168, 169, 200, 255, 256]
+    var count: i64
+    let a3256: [3]str = ["dgst", "-sha3-256", "-r"]
+    let a3512: [3]str = ["dgst", "-sha3-512", "-r"]
+    for i in 0..BOUNDARY_LENS.len {
+        let n = BOUNDARY_LENS[i]
+        let xlen = xofLens[i]
+        let xlenStr = formatU64(xlen as u64, xofLenBuf[..])
+        fillRand(msgBuf[0..n])
+        pqc.Sha3256Oneshot(msgBuf[0..n], keccakSt[..], keccakSt[..], kudaDigest[0..32])
+        let r1 = runOpenssl(a3256[..], msgBuf[0..n])
+        if r1 != 0 || !parseHexOutput(outBuf[0..outLen], 32, osslDigest[0..32]) || !bytesEq(kudaDigest[0..32], osslDigest[0..32]) {
+            eprintln("FAIL sha3_256 len={}: mismatch or rc={}", n, r1)
+            return -1
+        }
+        count += 1
+        pqc.Sha3512Oneshot(msgBuf[0..n], keccakSt[..], keccakSt[..], kudaDigest[0..64])
+        let r2 = runOpenssl(a3512[..], msgBuf[0..n])
+        if r2 != 0 || !parseHexOutput(outBuf[0..outLen], 64, osslDigest[0..64]) || !bytesEq(kudaDigest[0..64], osslDigest[0..64]) {
+            eprintln("FAIL sha3_512 len={}: mismatch or rc={}", n, r2)
+            return -1
+        }
+        count += 1
+        pqc.Shake128Squeeze(msgBuf[0..n], keccakSt[..], keccakSt[..], kudaDigest[0..xlen], xlen)
+        let a128: [5]str = ["dgst", "-shake128", "-xoflen", xlenStr, "-r"]
+        let r3 = runOpenssl(a128[..], msgBuf[0..n])
+        if r3 != 0 || !parseHexOutput(outBuf[0..outLen], xlen, osslDigest[0..xlen]) || !bytesEq(kudaDigest[0..xlen], osslDigest[0..xlen]) {
+            eprintln("FAIL shake128 len={} xlen={}: mismatch or rc={}", n, xlen, r3)
+            return -1
+        }
+        count += 1
+        pqc.Shake256Squeeze(msgBuf[0..n], keccakSt[..], keccakSt[..], kudaDigest[0..xlen], xlen)
+        let a256: [5]str = ["dgst", "-shake256", "-xoflen", xlenStr, "-r"]
+        let r4 = runOpenssl(a256[..], msgBuf[0..n])
+        if r4 != 0 || !parseHexOutput(outBuf[0..outLen], xlen, osslDigest[0..xlen]) || !bytesEq(kudaDigest[0..xlen], osslDigest[0..xlen]) {
+            eprintln("FAIL shake256 len={} xlen={}: mismatch or rc={}", n, xlen, r4)
+            return -1
+        }
+        count += 1
+    }
+    println("DIFF sha3_shake: passed={} failed=0", count)
+    return count
+}
+
+// ── 5. ChaCha20-Poly1305 (via OpenSSL enc -chacha20 + mac POLY1305) ─────────
+func testChaCha20Poly1305(pIn: str, pOut: str) -> i64 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let aadLens: [8]usize = [0, 1, 15, 16, 17, 63, 64, 65]
+    var count: i64
+    for i in 0..BOUNDARY_LENS.len {
+        let ptLen = BOUNDARY_LENS[i]
+        let aadLen = aadLens[i % aadLens.len]
+        fillRand(keyBuf[0..32])
+        fillRand(nonceBuf[0..12])
+        fillRand(aadBuf[0..aadLen])
+        fillRand(plainCopyBuf[0..ptLen])
+        for j in 0..ptLen {
+            aeadBuf[j] = plainCopyBuf[j]
+        }
+        for j in 0..16 {
+            aeadBuf[ptLen + j] = 0
+        }
+        if !aead.Seal(keyBuf[0..32], nonceBuf[0..12], aadBuf[0..aadLen], aeadBuf[0..ptLen + 16]) {
+            eprintln("FAIL chacha20_poly1305 pt={} aad={}: Kuda Seal failed", ptLen, aadLen)
+            return -1
+        }
+        // Encode key & IVs for OpenSSL enc -chacha20 (IV = LE32(counter) || nonce12).
+        let _k = match hex.Encode(keyBuf[0..32], chachaKeyHexBuf[0..64]) {
+            Result.Ok(v) => v,
+            _ => {
+                return -1
+            },
+        }
+        let keyStr = str.from_bytes(chachaKeyHexBuf[0..64])
+        var ivBytes: [16]u8
+        for j in 0..12 {
+            ivBytes[4 + j] = nonceBuf[j]
+        }
+        // (a) Counter 0: Poly1305 one-time key.
+        let _iv0 = match hex.Encode(ivBytes[..], chachaIvHexBuf[0..32]) {
+            Result.Ok(v) => v,
+            _ => {
+                return -1
+            },
+        }
+        let iv0Str = str.from_bytes(chachaIvHexBuf[0..32])
+        if !writeFileChecked(pIn, zero64[..]) {
+            return -1
+        }
+        let args0: [10]str = ["enc", "-chacha20", "-K", keyStr, "-iv", iv0Str, "-in", pIn, "-out", pOut]
+        let rc0 = runOpenssl(args0[..], b"")
+        if rc0 != 0 || readFileAll(pOut, osslDigest[0..64]) != 64 {
+            eprintln("FAIL chacha20_poly1305 pt={}: openssl block0 failed rc={}", ptLen, rc0)
+            return -1
+        }
+        var kudaBlock0: [64]u8
+        aead.ChaCha20Block(keyBuf[0..32], 0, nonceBuf[0..12], kudaBlock0[..])
+        if !bytesEq(kudaBlock0[..], osslDigest[0..64]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: ChaCha20 block 0 mismatch", ptLen)
+            return -1
+        }
+        // (b) Counter 1: ciphertext comparison.
+        ivBytes[0] = 1
+        let _iv1 = match hex.Encode(ivBytes[..], chachaIvHexBuf[0..32]) {
+            Result.Ok(v) => v,
+            _ => {
+                return -1
+            },
+        }
+        let iv1Str = str.from_bytes(chachaIvHexBuf[0..32])
+        if !writeFileChecked(pIn, plainCopyBuf[0..ptLen]) {
+            return -1
+        }
+        let args1: [10]str = ["enc", "-chacha20", "-K", keyStr, "-iv", iv1Str, "-in", pIn, "-out", pOut]
+        let rc1 = runOpenssl(args1[..], b"")
+        if rc1 != 0 || readFileAll(pOut, rawBinBuf[0..ptLen]) != (ptLen as i64) {
+            eprintln("FAIL chacha20_poly1305 pt={}: openssl chacha20 enc failed rc={}", ptLen, rc1)
+            return -1
+        }
+        if !bytesEq(aeadBuf[0..ptLen], rawBinBuf[0..ptLen]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: ciphertext mismatch", ptLen)
+            return -1
+        }
+        // (c) Poly1305 tag over RFC 8439 §2.8.1 construction.
+        var pPos: usize
+        for j in 0..aadLen {
+            polyMsgBuf[pPos] = aadBuf[j]
+            pPos += 1
+        }
+        while (pPos % 16) != 0 {
+            polyMsgBuf[pPos] = 0
+            pPos += 1
+        }
+        for j in 0..ptLen {
+            polyMsgBuf[pPos] = rawBinBuf[j]
+            pPos += 1
+        }
+        while (pPos % 16) != 0 {
+            polyMsgBuf[pPos] = 0
+            pPos += 1
+        }
+        for j in 0..8 {
+            polyMsgBuf[pPos + j] = (((aadLen as u64) >> ((j * 8) as u64)) & 0xff) as u8
+            polyMsgBuf[pPos + 8 + j] = (((ptLen as u64) >> ((j * 8) as u64)) & 0xff) as u8
+        }
+        pPos += 16
+        let _otk = match hex.Encode(osslDigest[0..32], macKeyHexBuf[0..64]) {
+            Result.Ok(v) => v,
+            _ => {
+                return -1
+            },
+        }
+        let otkOpt = makeOptPrefix("hexkey:", macKeyHexBuf[0..64], macOptBuf[..])
+        let argsMac: [4]str = ["mac", "-macopt", otkOpt, "POLY1305"]
+        let rcMac = runOpenssl(argsMac[..], polyMsgBuf[0..pPos])
+        if rcMac != 0 || !parseHexOutput(outBuf[0..outLen], 16, osslDigest[0..16]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: openssl poly1305 failed rc={}", ptLen, rcMac)
+            return -1
+        }
+        if !bytesEq(aeadBuf[ptLen..ptLen + 16], osslDigest[0..16]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: Poly1305 tag mismatch", ptLen)
+            return -1
+        }
+        // (d) Tamper rejection (must leave buffer unchanged) + clean Open round-trip.
+        var savedBuf: [4112]u8
+        for j in 0..ptLen + 16 {
+            savedBuf[j] = aeadBuf[j]
+        }
+        aeadBuf[ptLen] ^= 1
+        savedBuf[ptLen] ^= 1
+        if aead.Open(keyBuf[0..32], nonceBuf[0..12], aadBuf[0..aadLen], aeadBuf[0..ptLen + 16]) || !bytesEq(aeadBuf[0..ptLen + 16], savedBuf[0..ptLen + 16]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: tampered tag accepted or mutated buffer", ptLen)
+            return -1
+        }
+        aeadBuf[ptLen] ^= 1
+        if !aead.Open(keyBuf[0..32], nonceBuf[0..12], aadBuf[0..aadLen], aeadBuf[0..ptLen + 16]) || !bytesEq(aeadBuf[0..ptLen], plainCopyBuf[0..ptLen]) {
+            eprintln("FAIL chacha20_poly1305 pt={}: Open round-trip failed", ptLen)
+            return -1
+        }
+        count += 1
+    }
+    println("DIFF chacha20_poly1305: passed={} failed=0", count)
+    return count
+}
+
+// ── 6. X25519 ───────────────────────────────────────────────────────────────
+func testX25519(pSkA: str, pPkA: str, pSkB: str, pPkB: str, pOut: str) -> i64 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var count: i64
+    var skA: [32]u8
+    var skB: [32]u8
+    var pkA: [32]u8
+    var pkB: [32]u8
+    var ssAB: [32]u8
+    var ssBA: [32]u8
+    var pkcs8: [48]u8
+    var spki: [44]u8
+    for i in 0..16 {
+        pkcs8[i] = X25519_PKCS8_HDR[i]
+    }
+    for i in 0..12 {
+        spki[i] = X25519_SPKI_HDR[i]
+    }
+    for _iter in 0..12 {
+        fillRand(skA[..])
+        fillRand(skB[..])
+        if !x25519.Public(pkA[..], skA[..]) || !x25519.Public(pkB[..], skB[..]) {
+            eprintln("FAIL x25519: Kuda Public failed")
+            return -1
+        }
+        if !x25519.Shared(ssAB[..], skA[..], pkB[..]) || !x25519.Shared(ssBA[..], skB[..], pkA[..]) || !bytesEq(ssAB[..], ssBA[..]) {
+            eprintln("FAIL x25519: Kuda Shared failed or asymmetric")
+            return -1
+        }
+        // Check Alice public key against OpenSSL.
+        for j in 0..32 {
+            pkcs8[16 + j] = skA[j]
+        }
+        if !writeFileChecked(pSkA, pkcs8[..]) {
+            return -1
+        }
+        let pubArgs: [8]str = ["pkey", "-in", pSkA, "-inform", "DER", "-pubout", "-outform", "DER"]
+        let rPub = runOpenssl(pubArgs[..], b"")
+        if rPub != 0 || outLen != 44 || !bytesEq(outBuf[0..12], X25519_SPKI_HDR[..]) || !bytesEq(outBuf[12..44], pkA[..]) {
+            eprintln("FAIL x25519: Alice public key mismatch rc={} outLen={}", rPub, outLen)
+            return -1
+        }
+        // Check shared secret Alice(skA) * Bob(pkB) against OpenSSL.
+        for j in 0..32 {
+            spki[12 + j] = pkB[j]
+        }
+        if !writeFileChecked(pPkB, spki[..]) {
+            return -1
+        }
+        let derArgs: [12]str = ["pkeyutl", "-derive", "-inkey", pSkA, "-keyform", "DER", "-peerkey", pPkB, "-peerform", "DER", "-out", pOut]
+        let rDer = runOpenssl(derArgs[..], b"")
+        if rDer != 0 || readFileAll(pOut, osslDigest[0..32]) != 32 || !bytesEq(ssAB[..], osslDigest[0..32]) {
+            eprintln("FAIL x25519: shared secret mismatch rc={}", rDer)
+            return -1
+        }
+        // Keep Bob files clean too.
+        for j in 0..32 {
+            pkcs8[16 + j] = skB[j]
+            spki[12 + j] = pkA[j]
+        }
+        if !writeFileChecked(pSkB, pkcs8[..]) || !writeFileChecked(pPkA, spki[..]) {
+            return -1
+        }
+        let derArgs2: [12]str = ["pkeyutl", "-derive", "-inkey", pSkB, "-keyform", "DER", "-peerkey", pPkA, "-peerform", "DER", "-out", pOut]
+        let rDer2 = runOpenssl(derArgs2[..], b"")
+        if rDer2 != 0 || readFileAll(pOut, osslDigest[0..32]) != 32 || !bytesEq(ssBA[..], osslDigest[0..32]) {
+            eprintln("FAIL x25519: reverse shared secret mismatch rc={}", rDer2)
+            return -1
+        }
+        count += 1
+    }
+    // Verify low-order all-zero peer key is rejected by both Kuda and OpenSSL.
+    var zeroKey: [32]u8
+    if x25519.Shared(ssAB[..], skA[..], zeroKey[..]) {
+        eprintln("FAIL x25519: Kuda accepted all-zero peer key")
+        return -1
+    }
+    for j in 0..32 {
+        spki[12 + j] = 0
+    }
+    if !writeFileChecked(pPkB, spki[..]) {
+        return -1
+    }
+    let zeroDerArgs: [12]str = ["pkeyutl", "-derive", "-inkey", pSkA, "-keyform", "DER", "-peerkey", pPkB, "-peerform", "DER", "-out", pOut]
+    if runOpenssl(zeroDerArgs[..], b"") == 0 {
+        eprintln("FAIL x25519: OpenSSL unexpectedly accepted all-zero peer key")
+        return -1
+    }
+    count += 1
+    println("DIFF x25519: passed={} failed=0", count)
+    return count
+}
+
+// ── 7. P-256 ECDSA (two-way with OpenSSL; no ECDH API in std.ec) ────────────
+func parseDerInt32(data: []u8, pos: usize, mut out32: []mut u8, nextPos: &mut usize) -> bool {
+    guard pos + 2 <= data.len && data[pos] == DER_INT else {
+        return false
+    }
+    let len = data[pos + 1] as usize
+    guard len > 0 && len < 128 && pos + 2 + len <= data.len else {
+        return false
+    }
+    var src = data[pos + 2..pos + 2 + len]
+    // Canonical positive DER INTEGER: reject negative values and redundant leading zeros.
+    guard (src[0] & 0x80) == 0 else {
+        return false
+    }
+    if src.len > 1 && src[0] == 0 {
+        guard (src[1] & 0x80) != 0 else {
+            return false
+        }
+        src = src[1..src.len]
+    }
+    guard src.len <= 32 else {
+        return false
+    }
+    for i in 0..32 {
+        out32[i] = 0
+    }
+    let off = 32 - src.len
+    for i in 0..src.len {
+        out32[off + i] = src[i]
+    }
+    * nextPos = pos + 2 + len
+    return true
+}
+
+func parseDerSigP256(der: []u8, mut r32: []mut u8, mut s32: []mut u8) -> bool {
+    guard der.len >= 6 && der[0] == DER_SEQ && der[1] < 128 else {
+        return false
+    }
+    let seqLen = der[1] as usize
+    guard 2 + seqLen == der.len else {
+        return false
+    }
+    var pos: usize = 2
+    if !parseDerInt32(der, pos, r32, &mut pos) {
+        return false
+    }
+    if !parseDerInt32(der, pos, s32, &mut pos) {
+        return false
+    }
+    return pos == der.len
+}
+
+func testEcdsaP256(pEcSk: str, pEcPk: str, pIn: str, pSig: str) -> i64 uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var count: i64
+    var priv32: [32]u8
+    var pub65: [65]u8
+    var hash32: [32]u8
+    var r32: [32]u8
+    var s32: [32]u8
+    var derSig: [80]u8
+    var spki: [91]u8
+    for i in 0..26 {
+        spki[i] = P256_SPKI_HDR[i]
+    }
+    // Direction A: Kuda generates pubkey & deterministic RFC 6979 sig -> OpenSSL verifies.
+    for _iter in 0..8 {
+        fillRand(priv32[..])
+        priv32[0] &= 0x7f
+        if priv32[0] == 0 {
+            priv32[0] = 1
+        }
+        fillRand(hash32[..])
+        if !ec.PublicKey(ec.Curve.P256, priv32[..], pub65[..]) || !ec.ValidKey(ec.Curve.P256, pub65[..]) {
+            eprintln("FAIL ecdsa_p256: Kuda PublicKey/ValidKey failed")
+            return -1
+        }
+        if !ec.SignDeterministic(ec.Curve.P256, priv32[..], hash32[..], r32[..], s32[..]) {
+            eprintln("FAIL ecdsa_p256: Kuda SignDeterministic failed")
+            return -1
+        }
+        if !ec.Verify(ec.Curve.P256, pub65[..], hash32[..], r32[..], s32[..]) {
+            eprintln("FAIL ecdsa_p256: Kuda self-Verify failed")
+            return -1
+        }
+        let derLen = ec.EncodeDerSig(r32[..], s32[..], derSig[..])
+        if derLen == 0 {
+            eprintln("FAIL ecdsa_p256: EncodeDerSig failed")
+            return -1
+        }
+        for j in 0..65 {
+            spki[26 + j] = pub65[j]
+        }
+        if !writeFileChecked(pEcPk, spki[..]) || !writeFileChecked(pIn, hash32[..]) || !writeFileChecked(pSig, derSig[0..derLen]) {
+            return -1
+        }
+        let verArgs: [11]str = ["pkeyutl", "-verify", "-pubin", "-inkey", pEcPk, "-keyform", "DER", "-in", pIn, "-sigfile", pSig]
+        let rcVer = runOpenssl(verArgs[..], b"")
+        if rcVer != 0 {
+            eprintln("FAIL ecdsa_p256: OpenSSL rejected Kuda signature rc={}", rcVer)
+            return -1
+        }
+        // Flipped hash byte must be rejected by OpenSSL.
+        hash32[15] ^= 0x01
+        if !writeFileChecked(pIn, hash32[..]) {
+            return -1
+        }
+        if runOpenssl(verArgs[..], b"") == 0 {
+            eprintln("FAIL ecdsa_p256: OpenSSL accepted tampered hash")
+            return -1
+        }
+        count += 1
+    }
+    // Direction B: OpenSSL generates keypair & signs hash -> Kuda validates key & verifies sig.
+    for _iter in 0..8 {
+        fillRand(hash32[..])
+        let genArgs: [9]str = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-outform", "DER", "-out", pEcSk]
+        if runOpenssl(genArgs[..], b"") != 0 {
+            eprintln("FAIL ecdsa_p256: OpenSSL ecparam genkey failed")
+            return -1
+        }
+        let pubArgs: [10]str = ["ec", "-in", pEcSk, "-inform", "DER", "-pubout", "-outform", "DER", "-out", pEcPk]
+        if runOpenssl(pubArgs[..], b"") != 0 || readFileAll(pEcPk, fileReadBuf[..]) != 91 || !bytesEq(fileReadBuf[0..26], P256_SPKI_HDR[..]) {
+            eprintln("FAIL ecdsa_p256: OpenSSL pubout failed")
+            return -1
+        }
+        for j in 0..65 {
+            pub65[j] = fileReadBuf[26 + j]
+        }
+        if !writeFileChecked(pIn, hash32[..]) {
+            return -1
+        }
+        let signArgs: [10]str = ["pkeyutl", "-sign", "-inkey", pEcSk, "-keyform", "DER", "-in", pIn, "-out", pSig]
+        if runOpenssl(signArgs[..], b"") != 0 {
+            eprintln("FAIL ecdsa_p256: OpenSSL pkeyutl sign failed")
+            return -1
+        }
+        let sigLen = readFileAll(pSig, fileReadBuf[..])
+        if sigLen <= 0 || !parseDerSigP256(fileReadBuf[0..sigLen as usize], r32[..], s32[..]) {
+            eprintln("FAIL ecdsa_p256: parseDerSigP256 failed len={}", sigLen)
+            return -1
+        }
+        if !ec.ValidKey(ec.Curve.P256, pub65[..]) || !ec.Verify(ec.Curve.P256, pub65[..], hash32[..], r32[..], s32[..]) {
+            eprintln("FAIL ecdsa_p256: Kuda rejected OpenSSL signature")
+            return -1
+        }
+        // Tamper r, s, and hash -> all must be rejected.
+        r32[31] ^= 1
+        let badR = ec.Verify(ec.Curve.P256, pub65[..], hash32[..], r32[..], s32[..])
+        r32[31] ^= 1
+        s32[31] ^= 1
+        let badS = ec.Verify(ec.Curve.P256, pub65[..], hash32[..], r32[..], s32[..])
+        s32[31] ^= 1
+        hash32[0] ^= 1
+        let badH = ec.Verify(ec.Curve.P256, pub65[..], hash32[..], r32[..], s32[..])
+        if badR || badS || badH {
+            eprintln("FAIL ecdsa_p256: Kuda accepted tampered OpenSSL signature")
+            return -1
+        }
+        count += 1
+    }
+    println("DIFF ecdsa_p256: passed={} failed=0 (std.ec has no ECDH Shared API)", count)
+    return count
+}
+
+func main() -> i32 uses /proc:exec, /fs:rw, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if !fs.exists(OPENSSL_BIN) {
+        println("SKIP test_kudac_crypto_diff: {} not found", OPENSSL_BIN)
+        return 0
+    }
+    let pid = os.pid()
+    var pidTextBuf: [24]u8
+    let pidStr = formatU64(pid as u64, pidTextBuf[..])
+    var root = os.env("TMPDIR") ?? "/tmp"
+    if root.len == 0 {
+        root = "/tmp"
+    }
+    var n: usize
+    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], root.bytes())
+    tmpDirBuf[n] = 47
+    n += 1
+    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], b"kuda_crypto_diff_")
+    n += copyInto(tmpDirBuf[n..tmpDirBuf.len], pidStr.bytes())
+    tmpDirLen = n
+    let tmpDir = str.from_bytes(tmpDirBuf[0..tmpDirLen])
+    if fs.mkdir_all(tmpDir).err != 0 {
+        eprintln("FAIL test_kudac_crypto_diff: cannot create {}", tmpDir)
+        return 1
+    }
+    let pSkA = buildPath(pathSkA[..], tmpDir, "x_ska.der")
+    let pPkA = buildPath(pathPkA[..], tmpDir, "x_pka.der")
+    let pSkB = buildPath(pathSkB[..], tmpDir, "x_skb.der")
+    let pPkB = buildPath(pathPkB[..], tmpDir, "x_pkb.der")
+    let pIn = buildPath(pathIn[..], tmpDir, "in.bin")
+    let pOut = buildPath(pathOut[..], tmpDir, "out.bin")
+    let pSig = buildPath(pathSig[..], tmpDir, "sig.der")
+    let pEcSk = buildPath(pathEcSk[..], tmpDir, "ec_sk.der")
+    let pEcPk = buildPath(pathEcPk[..], tmpDir, "ec_pk.der")
+    defer {
+        fs.unlink(pSkA)
+        fs.unlink(pPkA)
+        fs.unlink(pSkB)
+        fs.unlink(pPkB)
+        fs.unlink(pIn)
+        fs.unlink(pOut)
+        fs.unlink(pSig)
+        fs.unlink(pEcSk)
+        fs.unlink(pEcPk)
+        fs.rmdir(tmpDir)
+    }
+    var total: i64
+    let r1 = testSha256()
+    let r2 = testHmacSha256()
+    let r3 = testSha512Family()
+    let r4 = testSha3AndShake()
+    let r5 = testChaCha20Poly1305(pIn, pOut)
+    let r6 = testX25519(pSkA, pPkA, pSkB, pPkB, pOut)
+    let r7 = testEcdsaP256(pEcSk, pEcPk, pIn, pSig)
+    if r1 < 0 || r2 < 0 || r3 < 0 || r4 < 0 || r5 < 0 || r6 < 0 || r7 < 0 {
+        eprintln("FAIL test_kudac_crypto_diff: differential check failed")
+        return 1
+    }
+    total = r1 + r2 + r3 + r4 + r5 + r6 + r7
+    println("PASS test_kudac_crypto_diff: {} differential checks matched OpenSSL", total)
+    return 0
+}

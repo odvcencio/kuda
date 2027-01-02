@@ -81,11 +81,55 @@ All five suites pass under `kuda test --require-tests`. Two pre-existing `KD3002
 ### Release Integration
 All five `stdlib/*_vectors_test.kd` suites are executed by [`scripts/test_kudac_crypto_vectors.kd`](../scripts/test_kudac_crypto_vectors.kd) (`--require-tests`), which is registered in `scripts/run_suites.kd` and `scripts/package_selfhost_native.kd` as part of the 103-suite release gate (PR `#648`).
 
+## Official Project Wycheproof Suite
+
+[`scripts/test_kudac_wycheproof.kd`](../scripts/test_kudac_wycheproof.kd) parses and executes every vector (`valid`, `invalid`, `acceptable`) from six unmodified JSON test files vendored from [C2SP/wycheproof](https://github.com/C2SP/wycheproof/tree/cb2308fa39a7451e03405ef4796d62dc9924d82d/testvectors_v1) (Apache-2.0, commit `cb2308fa39a7451e03405ef4796d62dc9924d82d`, attribution in [`testdata/wycheproof/NOTICE`](../testdata/wycheproof/NOTICE)):
+
+| Vector File | Kuda API Exercised | `valid` | `invalid` | `acceptable` | Total | Failed |
+|---|---|---:|---:|---:|---:|---:|
+| `chacha20_poly1305_test.json` | `std.aead.{Seal, Open}` | 256 | 69 | 0 | 325 | 0 |
+| `x25519_test.json` | `std.x25519.Shared` | 264 | 0 | 254 | 518 | 0 |
+| `ecdsa_secp256r1_sha256_p1363_test.json` | `std.ec.{ValidKey, Verify}` | 173 | 89 | 0 | 262 | 0 |
+| `ecdh_secp256r1_test.json` | Strict RFC 5480 SPKI DER + `std.ec.{ValidKey, PublicKey}`¹ | 330 | 52 | 230 | 612 | 0 |
+| `hkdf_sha256_test.json` | `std.tls.{HkdfExtract, HkdfExpand}` | 83 | 3 | 0 | 86 | 0 |
+| `hmac_sha256_test.json` | `std.crypto.HmacSha256Into` | 66 | 108 | 0 | 174 | 0 |
+| **Total** | | **1,172** | **321** | **484** | **1,977** | **0** |
+
+¹ `std.ec` does not expose an arbitrary-point ECDH shared-secret API (Kuda key agreement uses `std.x25519` and `std.pqc`). For `ecdh_secp256r1_test.json`, the harness verifies strict RFC 5480 DER SPKI parsing and P-256 point/scalar validation (`ec.ValidKey` and `ec.PublicKey`) across all 612 vectors; it rejects all 52 `invalid` vectors and all 230 `acceptable` vectors (`InvalidAsn`, `CompressedPoint`, `UnnamedCurve`).
+
+For `x25519_test.json`, `acceptable` vectors flagged `LowOrderPublic` or `ZeroSharedSecret` (31 vectors) must be rejected with an all-zero output buffer per RFC 8446 §7.4.2; the remaining 223 `acceptable` vectors (`Twist`, `NonCanonicalPublic`) must succeed and match the RFC 7748 shared secret byte-for-byte.
+
+```sh
+kuda run scripts/test_kudac_wycheproof.kd
+```
+
+## OpenSSL Differential Oracle
+
+[`scripts/test_kudac_crypto_diff.kd`](../scripts/test_kudac_crypto_diff.kd) differentially tests Kuda's pure-Kuda primitives against `/usr/bin/openssl` (verified on OpenSSL 3.0.13) using deterministic pseudo-random inputs and block-boundary lengths (`0, 1, 15, 16, 55, 56, 64, 119, 128, 135, 136, 200, 1024, 4096`). If `/usr/bin/openssl` is absent, the script prints `SKIP` and exits `0`; otherwise it fails closed on any mismatch.
+
+| Primitive | OpenSSL Reference Command | Checks | Failed |
+|---|---|---:|---:|
+| `std.crypto.Sha256Into` | `openssl dgst -sha256 -r` | 20 | 0 |
+| `std.crypto.HmacSha256Into` | `openssl mac -digest SHA256 -macopt hexkey:… HMAC` | 21 | 0 |
+| `std.sha512.{Sha384Into, Sha512Into}` | `openssl dgst -{sha384,sha512} -r` | 28 | 0 |
+| `std.pqc.{Sha3256Oneshot, Sha3512Oneshot, Shake128Squeeze, Shake256Squeeze}` | `openssl dgst -{sha3-256,sha3-512,shake128,shake256} -r` | 56 | 0 |
+| `std.aead.{ChaCha20Block, Seal, Open}` | `openssl enc -chacha20` + `openssl mac POLY1305` (RFC 8439 §2.8.1) | 14 | 0 |
+| `std.x25519.{Public, Shared}` | `openssl pkey -pubout` + `openssl pkeyutl -derive` (+ low-order reject) | 13 | 0 |
+| `std.ec.{PublicKey, SignDeterministic, EncodeDerSig, ValidKey, Verify}` | Two-way `openssl ecparam`/`ec`/`pkeyutl -{sign,verify}` (+ tamper reject)² | 16 | 0 |
+| **Total** | | **168** | **0** |
+
+² `std.ec` does not expose an ECDH shared-secret API, so P-256 ECDH agreement is not differentially tested.
+
+```sh
+kuda run scripts/test_kudac_crypto_diff.kd
+```
+
 ## Out of Scope for Automated KATs
 
 The following are **not** established by automated known-answer tests:
 - Independent third-party human cryptographic review or formal proof of implementation equivalence to specifications.
 - Physical side-channel measurements (power analysis, electromagnetic emanation, fault injection).
 - Empirical timing-variance measurements (e.g., `dudect`) on target CPUs across compiler flags and microarchitectures.
-- Exhaustive ingestion of the complete Project Wycheproof JSON test corpus and published NIST ACVP `sigGen`/`sigVer` file sets (this suite embeds ML-DSA-65 ACVP `keyGen` `tcId=26` only).
+- Published NIST ACVP `sigGen`/`sigVer` file sets (this suite embeds ML-DSA-65 ACVP `keyGen` `tcId=26` only).
+- P-256 ECDH shared-secret agreement (not exposed by `std.ec`) and ASN.1 DER ECDSA Wycheproof signatures (this suite uses the raw `r||s` P1363 file matching `std.ec.Verify`).
 - Live WAN interoperability testing against external TLS 1.3 stacks (OpenSSL, BoringSSL, rustls, Go `crypto/tls`).
