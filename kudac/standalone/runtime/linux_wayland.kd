@@ -155,6 +155,8 @@ var wlPendingHeight: usize
 
 var wlPendingMandatory: bool
 
+var wlFlushPending: bool
+
 var wlVisible: bool
 
 var wlConfigured: bool
@@ -560,13 +562,13 @@ func wlDispatchEvent(impl: usize, target: usize, opcode: usize, msg: usize, args
             let h = (readWord(args + 8) as u32) as i32
             let statesPtr = readWord(args + 16)
             wlPendingMandatory = wlArrayHasMandatoryState(statesPtr)
-            if w > 0 && h > 0 {
-                if w <= 4096 && h <= 4096 {
-                    wlPendingWidth = w as usize
-                    wlPendingHeight = h as usize
-                } else if wlPendingMandatory {
+            if w < 0 || h < 0 || w > 4096 || h > 4096 {
+                if wlPendingMandatory {
                     wlCloseRequested = true
                 }
+            } else if w > 0 && h > 0 {
+                wlPendingWidth = w as usize
+                wlPendingHeight = h as usize
             }
         } else if opcode == 1 {
             // xdg_toplevel::close() — close after dispatch_pending returns.
@@ -742,6 +744,7 @@ func window_open(title: str, width: usize, height: usize, visible: bool) -> bool
     wlPendingWidth = 0
     wlPendingHeight = 0
     wlPendingMandatory = false
+    wlFlushPending = false
     wlVisible = visible
     wlConfigured = false
     wlClosed = false
@@ -858,6 +861,7 @@ func window_close() {
     }
     wlVisible = false
     wlConfigured = false
+    wlFlushPending = false
     wlClosed = true
 }
 
@@ -930,6 +934,11 @@ func window_poll(mut input: []mut i32) -> bool {
         }
     }
     let flushRc = wlFlush()
+    if flushRc < 0 {
+        wlFlushPending = true
+    } else {
+        wlFlushPending = false
+    }
     let fd = vkCall1(getFd, wlDisplay) as i32
     if fd < 0 {
         let _c = vkCall1(cancelRead, wlDisplay)
@@ -938,7 +947,7 @@ func window_poll(mut input: []mut i32) -> bool {
     }
     var pfd: [8]u8
     vkPutU32(pfd[..], 0, fd as u32)
-    let events = if flushRc < 0 {
+    let events = if wlFlushPending {
         WL_POLLIN | WL_POLLOUT
     } else {
         WL_POLLIN
@@ -958,11 +967,24 @@ func window_poll(mut input: []mut i32) -> bool {
         window_close()
         return false
     }
-    if flushRc < 0 && prc > 0 && (revents & WL_POLLOUT) != 0 && wlFlush() < 0 {
-        // Flush failed even though the socket reported writable: treat as fatal.
-        let _c = vkCall1(cancelRead, wlDisplay)
-        window_close()
-        return false
+    if wlFlushPending && prc > 0 && (revents & WL_POLLOUT) != 0 {
+        if wlFlush() >= 0 {
+            wlFlushPending = false
+        } else {
+            // Transient EAGAIN after partial flush is safe; only close on fatal poll errors.
+            vkPutU32(pfd[..], 0, fd as u32)
+            pfd[4] = WL_POLLOUT as u8
+            pfd[5] = 0u8
+            pfd[6] = 0u8
+            pfd[7] = 0u8
+            let _rp = sys(271, (&pfd[0]) as usize, 1, (&ts[0]) as usize, 0, 8, 0)
+            let rrev = (pfd[6] as u16) | ((pfd[7] as u16) << 8u16)
+            if (rrev & (WL_POLLERR | WL_POLLHUP | WL_POLLNVAL)) != 0 {
+                let _c = vkCall1(cancelRead, wlDisplay)
+                window_close()
+                return false
+            }
+        }
     }
     if prc > 0 && (revents & WL_POLLIN) != 0 {
         if (vkCall1(readEv, wlDisplay) as i32) < 0 {
@@ -980,15 +1002,18 @@ func window_poll(mut input: []mut i32) -> bool {
         window_close()
         return false
     }
-    if wlFlush() < 0 {
+    if wlFlush() >= 0 {
+        wlFlushPending = false
+    } else {
+        wlFlushPending = true
         vkPutU32(pfd[..], 0, fd as u32)
         pfd[4] = WL_POLLOUT as u8
         pfd[5] = 0u8
         pfd[6] = 0u8
         pfd[7] = 0u8
-        let fpr = sys(271, (&pfd[0]) as usize, 1, (&ts[0]) as usize, 0, 8, 0)
+        let _fpr = sys(271, (&pfd[0]) as usize, 1, (&ts[0]) as usize, 0, 8, 0)
         let frev = (pfd[6] as u16) | ((pfd[7] as u16) << 8u16)
-        if (frev & (WL_POLLERR | WL_POLLHUP | WL_POLLNVAL)) != 0 || (fpr > 0 && (frev & WL_POLLOUT) != 0 && wlFlush() < 0) {
+        if (frev & (WL_POLLERR | WL_POLLHUP | WL_POLLNVAL)) != 0 {
             window_close()
             return false
         }
