@@ -36,6 +36,18 @@ const (
     SEMA_USE_FORK: u32 = 131072
     SEMA_USE_NS: u32 = 262144
     SEMA_USE_FACTOTUM: u32 = 524288
+    SEMA_USE_STDOUT: u32 = 1048576
+    SEMA_USE_STDERR: u32 = 2097152
+    SEMA_USE_CLOCK: u32 = 4194304
+    SEMA_USE_ENV: u32 = 8388608
+    SEMA_USE_RAND: u32 = 16777216
+    SEMA_USE_STDIN: u32 = 33554432
+    SEMA_USE_AUDIO: u32 = 67108864
+    SEMA_USE_WINDOW: u32 = 134217728
+    SEMA_USE_GPU: u32 = 268435456
+    // Bits 0..19 predate the standalone authority checker's richer KD4201 diagnostics
+    // for non-@pure main (e.g. "main needs /rand (ro) in uses").
+    SEMA_USE_LEGACY: u32 = 1048575
     SEMA_MODE_CTL: u32 = 15
 )
 
@@ -212,6 +224,8 @@ var g_ssym_field_decl: u32 = 4294967295
 
 var g_ssym_enum_variant: u32 = 4294967295
 
+var g_ssym_lambda_expr: u32 = 4294967295
+
 // ── Initialization & helpers ────────────────────────────────────────────────
 func sema_init_syms(blob: []u8) -> void {
     if blob.len == 0 {
@@ -248,6 +262,7 @@ func sema_init_syms(blob: []u8) -> void {
     g_ssym_cap_mode = ast_find_sym(blob, "cap_mode")
     g_ssym_call_expr = ast_find_sym(blob, "call_expr")
     g_ssym_rfork = ast_find_sym(blob, "rfork_stmt")
+    g_ssym_lambda_expr = ast_find_sym(blob, "lambda_expr")
     fl_lambda = ast_find_sym(blob, "lambda_expr")
     fl_lambda_param = ast_find_sym(blob, "lambda_param")
     g_ssym_scoped_ident = ast_find_sym(blob, "scoped_identifier")
@@ -705,6 +720,22 @@ func NamespaceRfork(src: []u8) -> bool {
     return name == "RFNAMEG" || name == "true" || name == "false" || (next < src.len && src[next] == ASCII_DOT)
 }
 
+var fl_shadow_call: [GTSV3_MAX_NODES]u8
+
+func sema_builtin_receiver_shadowed(src: []u8, call_nd: u32, st: u32, en: u32) -> bool {
+    if fl_receiver[call_nd] != 0 || cost_target[call_nd] != AST_SYM_NONE || fl_value_call[call_nd] != 0 || fl_shadow_call[call_nd] != 0 {
+        return true
+    }
+    var re = st
+    while re < en && src[re] != 46u8 && src[re] > 32u8 {
+        re += 1
+    }
+    if re <= st {
+        return false
+    }
+    return sema_lookup(src, SEMA_NS_VALUE, st, re) != AST_SYM_NONE
+}
+
 // ── Extract direct user-fn/extern call edges from a function body ───────────
 func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -> void {
     let call_start: u32 = g_sema_call_count
@@ -716,6 +747,9 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
         let cur: u32 = sema_stk_nd[sp as usize]
         let cur_off: u32 = sema_stk_off[sp as usize]
         let ci0: usize = cur as usize
+        if (cst_sym[ci0] as u32) == g_ssym_lambda_expr {
+            continue
+        }
         if (cst_sym[ci0] as u32) == g_ssym_rfork && NamespaceRfork(src[(cur_off + cst_pad[ci0]) as usize..]) {
             sema_builtin_uses[sym_idx] |= SEMA_USE_NS
             sema_builtin_pos[sym_idx] = cur_off + cst_pad[ci0]
@@ -744,13 +778,23 @@ func sema_extract_calls(src: []u8, sym_idx: u32, cst_nd: u32, decl_start: u32) -
                         let id_en: u32 = id_st + cst_size[cci2]
                         if csym2 != g_sym_identifier {
                             let mode = sema_builtin_mode(src, id_st, id_en)
-                            if mode != 0 {
+                            if mode != 0 && !sema_builtin_receiver_shadowed(src, cur, id_st, id_en) {
                                 sema_builtin_uses[sym_idx] |= mode
                                 sema_builtin_pos[sym_idx] = id_st
                             }
                         } else {
                             let target: u32 = sema_lookup(src, SEMA_NS_VALUE, id_st, id_en)
-                            if target != AST_SYM_NONE && target != sym_idx {
+                            if target == AST_SYM_NONE {
+                                if fl_value_call[cur] == 0 && cost_target[cur] == AST_SYM_NONE {
+                                    if ast_src_eq(src, id_st, id_en, "print") || ast_src_eq(src, id_st, id_en, "println") {
+                                        sema_builtin_uses[sym_idx] |= SEMA_USE_STDOUT
+                                        sema_builtin_pos[sym_idx] = id_st
+                                    } else if ast_src_eq(src, id_st, id_en, "eprint") || ast_src_eq(src, id_st, id_en, "eprintln") {
+                                        sema_builtin_uses[sym_idx] |= SEMA_USE_STDERR
+                                        sema_builtin_pos[sym_idx] = id_st
+                                    }
+                                }
+                            } else if target != sym_idx {
                                 let tk: u32 = sema_sym_kind[target as usize]
                                 if tk == AST_DECL_FN || tk == AST_DECL_EXTERN {
                                     if g_sema_call_count == SEMA_MAX_CALLS {
@@ -899,6 +943,81 @@ func sema_builtin_mode(src: []u8, st: u32, en: u32) -> u32 {
         }
         return 0
     }
+    if sema_span_starts_with(src, start, en, "clock") {
+        let sep = asi_skip_ws_comments(src, start + 5)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "mono_ns") || ast_src_eq(src, method, en, "wall_ns") || ast_src_eq(src, method, en, "unix_sec") || ast_src_eq(src, method, en, "sleep_ms") {
+                return SEMA_USE_CLOCK
+            }
+        }
+        return 0
+    }
+    if sema_span_starts_with(src, start, en, "audio") {
+        let sep = asi_skip_ws_comments(src, start + 5)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "close") || ast_src_eq(src, method, en, "decode") || ast_src_eq(src, method, en, "decoder") || ast_src_eq(src, method, en, "open") || ast_src_eq(src, method, en, "queued") || ast_src_eq(src, method, en, "release") || ast_src_eq(src, method, en, "reset") || ast_src_eq(src, method, en, "write") {
+                return SEMA_USE_AUDIO
+            }
+        }
+        return 0
+    }
+    if sema_span_starts_with(src, start, en, "window") {
+        let sep = asi_skip_ws_comments(src, start + 6)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "graph_open") {
+                return SEMA_USE_WINDOW | SEMA_USE_GPU
+            }
+            if ast_src_eq(src, method, en, "accelerate") || ast_src_eq(src, method, en, "blit") || ast_src_eq(src, method, en, "caption") || ast_src_eq(src, method, en, "close") || ast_src_eq(src, method, en, "draw") || ast_src_eq(src, method, en, "drop") || ast_src_eq(src, method, en, "finish") || ast_src_eq(src, method, en, "flip") || ast_src_eq(src, method, en, "graph_close") || ast_src_eq(src, method, en, "graph_poll") || ast_src_eq(src, method, en, "graph_resize") || ast_src_eq(src, method, en, "launch") || ast_src_eq(src, method, en, "mesh") || ast_src_eq(src, method, en, "open") || ast_src_eq(src, method, en, "overlay") || ast_src_eq(src, method, en, "paste_text") || ast_src_eq(src, method, en, "picture") || ast_src_eq(src, method, en, "poll") || ast_src_eq(src, method, en, "present") || ast_src_eq(src, method, en, "readback") || ast_src_eq(src, method, en, "scene") || ast_src_eq(src, method, en, "tile") || ast_src_eq(src, method, en, "touches") || ast_src_eq(src, method, en, "wait") {
+                return SEMA_USE_WINDOW
+            }
+        }
+        return 0
+    }
+    if sema_span_starts_with(src, start, en, "gpu") {
+        let sep = asi_skip_ws_comments(src, start + 3)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "graph_window") || ast_src_eq(src, method, en, "present_spirv") || ast_src_eq(src, method, en, "present_capture_spirv") {
+                return SEMA_USE_GPU | SEMA_USE_WINDOW
+            }
+            if ast_src_eq(src, method, en, "dispatch") || ast_src_eq(src, method, en, "dispatch_params") || ast_src_eq(src, method, en, "dispatch_spirv") || ast_src_eq(src, method, en, "dispatch_spirv_params") || ast_src_eq(src, method, en, "graph") || ast_src_eq(src, method, en, "graph_close") || ast_src_eq(src, method, en, "graph_collect") || ast_src_eq(src, method, en, "graph_kfg4") || ast_src_eq(src, method, en, "graph_open") || ast_src_eq(src, method, en, "graph_poll") || ast_src_eq(src, method, en, "graph_resize") || ast_src_eq(src, method, en, "graph_submit") {
+                return SEMA_USE_GPU
+            }
+        }
+        return 0
+    }
+    if sema_span_starts_with(src, start, en, "io") {
+        let sep = asi_skip_ws_comments(src, start + 2)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "read_stdin") || ast_src_eq(src, method, en, "read_stdin_some") {
+                return SEMA_USE_STDIN
+            }
+            if ast_src_eq(src, method, en, "write_stdout") {
+                return SEMA_USE_STDOUT
+            }
+        }
+        return 0
+    }
+    if sema_span_starts_with(src, start, en, "os") {
+        let sep = asi_skip_ws_comments(src, start + 2)
+        if sep < en && src[sep] == 46u8 {
+            let method = asi_skip_ws_comments(src, sep + 1)
+            if ast_src_eq(src, method, en, "env") {
+                return SEMA_USE_ENV
+            }
+            if ast_src_eq(src, method, en, "random") {
+                return SEMA_USE_RAND
+            }
+            if ast_src_eq(src, method, en, "local_ipv4") {
+                return sema_network_use("udp_bind")
+            }
+        }
+        return 0
+    }
     if sema_span_starts_with(src, start, en, "proc") {
         let sep = asi_skip_ws_comments(src, start + 4)
         if sep >= en || src[sep] != 46 {
@@ -944,9 +1063,25 @@ func SetFixMain(on: bool) {
     g_sema_fix_main = on
 }
 
-// Every function is a capability boundary; pure helpers need no uses row.
+func sema_is_pure(src: []u8, i: u32) -> bool {
+    return sema_sym_kind[i] == AST_DECL_FN && fl_attr(src, sema_sym_decl[i], "pure") != AST_SYM_NONE
+}
+
+// Boundaries require explicit uses rows: main, exported functions, extern
+// declarations, functions with an explicit uses row, and @pure functions.
+// Private intra-package helpers without uses or @pure infer capabilities
+// transitively over the call graph.
 func sema_boundary(src: []u8, i: u32) -> bool {
-    return sema_sym_kind[i] == AST_DECL_EXTERN || sema_sym_kind[i] == AST_DECL_FN
+    if sema_sym_kind[i] == AST_DECL_EXTERN || sema_sym_cap_count[i] > 0 {
+        return true
+    }
+    if sema_is_pure(src, i) {
+        return true
+    }
+    if (sema_sym_flags[i] & AST_FLAG_PUB) != 0 {
+        return true
+    }
+    return ast_src_eq(src, sema_sym_name_st[i], sema_sym_name_en[i], "main")
 }
 
 func sema_mode_covers(have: u32, need: u32) -> bool {
@@ -987,6 +1122,56 @@ func sema_builtin_grants(src: []u8, caller: u32) -> u32 {
                 mask |= mode | SEMA_MODE_STAT
             }
         }
+        if root || ast_src_eq(src, a, b, "/clock") || ast_src_eq(src, a, b, "/clock/") {
+            if sema_mode_covers(mode, SEMA_MODE_RO) {
+                mask |= SEMA_USE_CLOCK
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/env") {
+            if sema_mode_covers(mode, SEMA_MODE_RO) {
+                mask |= SEMA_USE_ENV
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/rand") {
+            if sema_mode_covers(mode, SEMA_MODE_RO) {
+                mask |= SEMA_USE_RAND
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/audio") {
+            if sema_mode_covers(mode, SEMA_MODE_RW) {
+                mask |= SEMA_USE_AUDIO
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/window") {
+            if sema_mode_covers(mode, SEMA_MODE_RW) {
+                mask |= SEMA_USE_WINDOW
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/gpu") {
+            if sema_mode_covers(mode, SEMA_MODE_RW) {
+                mask |= SEMA_USE_GPU
+            }
+        }
+        if root || ast_src_eq(src, a, b, "/io") || ast_src_eq(src, a, b, "/io/") {
+            if sema_mode_covers(mode, SEMA_MODE_RO) {
+                mask |= SEMA_USE_STDIN
+            }
+            if sema_mode_covers(mode, SEMA_MODE_WO) {
+                mask |= SEMA_USE_STDOUT | SEMA_USE_STDERR
+            }
+        } else if ast_src_eq(src, a, b, "/io/stdin") {
+            if sema_mode_covers(mode, SEMA_MODE_RO) {
+                mask |= SEMA_USE_STDIN
+            }
+        } else if ast_src_eq(src, a, b, "/io/stdout") {
+            if sema_mode_covers(mode, SEMA_MODE_WO) {
+                mask |= SEMA_USE_STDOUT
+            }
+        } else if ast_src_eq(src, a, b, "/io/stderr") {
+            if sema_mode_covers(mode, SEMA_MODE_WO) {
+                mask |= SEMA_USE_STDERR
+            }
+        }
         if ast_src_eq(src, a, b, "/net") || ast_src_eq(src, a, b, "/net/") || ast_src_eq(src, a, b, "/") {
             mask |= sema_network_grant("", mode)
         } else if ast_src_eq(src, a, b, "/net/tcp") {
@@ -1003,9 +1188,18 @@ func sema_builtin_grants(src: []u8, caller: u32) -> u32 {
 // for mutually recursive functions. A declared row ends the traversal.
 func sema_check_row(src: []u8, caller: u32) -> u32 {
     let check = sema_boundary(src, caller)
-    let fix_main = g_sema_fix_main && ast_src_eq(src, sema_sym_name_st[caller], sema_sym_name_en[caller], "main")
-    let grants = sema_builtin_grants(src, caller)
+    let is_pure = sema_is_pure(src, caller)
+    let is_main = ast_src_eq(src, sema_sym_name_st[caller], sema_sym_name_en[caller], "main")
+    let fix_main = !is_pure && g_sema_fix_main && is_main
+    var grants = sema_builtin_grants(src, caller)
     var errors: u32
+    if is_pure {
+        grants = 0
+        if sema_sym_cap_count[caller] > 0 {
+            sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_sym_name_st[caller], sema_sym_decl[caller])
+            errors += 1
+        }
+    }
     var front: u32
     var back: u32 = 1
     sema_work[0] = caller
@@ -1014,7 +1208,14 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
         let fn_id = sema_work[front]
         front += 1
         let uses_mask = sema_builtin_uses[fn_id]
-        if check && !fix_main && (uses_mask & grants) != uses_mask {
+        // Leave extended capability bits to standalone/authority.kd on non-@pure main so
+        // callers keep resource-specific KD4201 messages ("main needs /rand (ro) in uses").
+        let checked_uses = if !is_pure && is_main {
+            uses_mask & SEMA_USE_LEGACY
+        } else {
+            uses_mask
+        }
+        if check && !fix_main && (checked_uses & grants) != checked_uses {
             sema_push_diag(SEMA_DIAG_CAP_VIOLATION, SEMA_SEV_ERROR, sema_builtin_pos[fn_id], sema_sym_decl[caller])
             errors += 1
         }
@@ -1030,6 +1231,21 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
             }
             if (uses_mask & SEMA_USE_FACTOTUM) != 0 {
                 sema_sym_uses_mask[caller] |= 2048u64
+            }
+            if (uses_mask & SEMA_USE_CLOCK) != 0 {
+                sema_sym_uses_mask[caller] |= 2u64
+            }
+            if (uses_mask & SEMA_USE_GPU) != 0 {
+                sema_sym_uses_mask[caller] |= 8u64
+            }
+            if (uses_mask & SEMA_USE_RAND) != 0 {
+                sema_sym_uses_mask[caller] |= 32u64
+            }
+            if (uses_mask & SEMA_USE_ENV) != 0 {
+                sema_sym_uses_mask[caller] |= 64u64
+            }
+            if (uses_mask & (SEMA_USE_STDOUT | SEMA_USE_STDERR | SEMA_USE_STDIN | SEMA_USE_AUDIO | SEMA_USE_WINDOW)) != 0 {
+                sema_sym_uses_mask[caller] |= 1024u64
             }
         }
         let start = sema_sym_call_start[fn_id]
@@ -1054,7 +1270,7 @@ func sema_check_row(src: []u8, caller: u32) -> u32 {
                             continue
                         }
                         let code = fl_cap_code(rpath)
-                        if !sema_caller_allows(src, caller, sema_cap_path_st[ri], sema_cap_path_en[ri], sema_cap_mode[ri]) {
+                        if is_pure || !sema_caller_allows(src, caller, sema_cap_path_st[ri], sema_cap_path_en[ri], sema_cap_mode[ri]) {
                             if fix_main && (code == 0 || code == SEMA_DIAG_CAP_VIOLATION) {
                                 continue
                             }
@@ -8020,6 +8236,7 @@ func sema_flow(blob: []u8, src: []u8) {
         fl_receiver[i] = 0
         fl_ref_field[i] = false
         fl_value_call[i] = 0
+        fl_shadow_call[i] = 0
     }
     fl_is_negative = 0
     mt_failing = 0
@@ -8786,6 +9003,9 @@ func fl_call(src: []u8, n: u32) -> FlowValue {
         let index = fl_find(src, base)
         if index != fl_count {
             cost_receiver[n] = fl_vars[index].value.shape
+        }
+        if index != fl_count && sema_builtin_mode(src, lw_start[name], lw_start[name] + cst_size[name]) != 0 {
+            fl_shadow_call[n] = 1
         }
         if index != fl_count && fl_vars[index].value.owner != 0 {
             for di in 0..g_ast_decl_count {

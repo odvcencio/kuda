@@ -963,17 +963,55 @@ func testTransitiveManifestCheck() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/s
 }
 
 func testNonMainUsesEnforcement() uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
-    reject("unannotated helper with direct println rejected", """
+    // Boundary enforcement: exported functions require explicit uses.
+    reject("exported function missing uses rejected", """
+pkg main
+func Say() {
+    println("no")
+}
+func main() -> i32 uses /io/stdout:wo {
+    Say()
+    return 0
+}
+""", "KD4201")
+    // Private helpers without uses or @pure infer capabilities transitively.
+    okRun("private helper without uses called by main with uses accepted", """
 pkg main
 func say() {
-    println("no")
+    println("inferred-ok")
 }
 func main() -> i32 uses /io/stdout:wo {
     say()
     return 0
 }
+""", 0, "inferred-ok\n")
+    okRun("private helper chain inferred onto main with uses", """
+pkg main
+func leaf() {
+    println("chain-inferred-ok")
+}
+func mid() {
+    leaf()
+}
+func main() -> i32 uses /io/stdout:wo {
+    mid()
+    return 0
+}
+""", 0, "chain-inferred-ok\n")
+    reject("private helper chain rejected when main lacks inferred cap", """
+pkg main
+func leaf() {
+    println("no")
+}
+func mid() {
+    leaf()
+}
+func main() -> i32 {
+    mid()
+    return 0
+}
 """, "KD4201")
-    reject("unannotated tiny inlined helper with direct clock.mono_ns rejected", """
+    okRun("private tiny helper with direct clock.mono_ns inferred onto main", """
 pkg main
 func now() -> u64 {
     return clock.mono_ns()
@@ -982,8 +1020,8 @@ func main() -> i32 uses /clock:ro {
     let _t = now()
     return 0
 }
-""", "KD4201")
-    reject("unannotated helper calling annotated callee rejected", """
+""", 0, "")
+    okRun("private helper calling annotated callee inferred onto main", """
 pkg main
 func leaf() -> u64 uses /clock:ro {
     return clock.mono_ns()
@@ -995,24 +1033,11 @@ func main() -> i32 uses /clock:ro {
     let _t = mid()
     return 0
 }
-""", "KD4201")
-    reject("unannotated helper calling unannotated leaf rejected", """
-pkg main
-func leaf() {
-    println("no")
-}
-func mid() {
-    leaf()
-}
-func main() -> i32 uses /io/stdout:wo {
-    mid()
-    return 0
-}
-""", "KD4201")
-    reject("unannotated helper calling capability-bearing function value rejected", """
+""", 0, "")
+    okRun("private helper calling capability-bearing function value inferred onto main", """
 pkg main
 func loud() uses /io/stdout:wo {
-    println("no")
+    println("cb-inferred-ok")
 }
 func mid(cb: func() uses /io/stdout:wo) {
     cb()
@@ -1021,8 +1046,8 @@ func main() -> i32 uses /io/stdout:wo {
     mid(loud)
     return 0
 }
-""", "KD4201")
-    reject("unannotated helper with rfork(CAP_IO_STDOUT) rejected", """
+""", 0, "cb-inferred-ok\n")
+    okRun("private helper with rfork(CAP_IO_STDOUT) inferred onto main", """
 pkg main
 func scoped() {
     rfork(CAP_IO_STDOUT) {
@@ -1032,7 +1057,599 @@ func main() -> i32 uses /io/stdout:wo {
     scoped()
     return 0
 }
+""", 0, "")
+    // Explicit uses row on a private helper is strictly enforced.
+    reject("private helper with explicit uses /clock:ro calling println rejected", """
+pkg main
+func bad() uses /clock:ro {
+    let _t = clock.mono_ns()
+    println("no")
+}
+func main() -> i32 uses /clock:ro, /io/stdout:wo {
+    bad()
+    return 0
+}
 """, "KD4201")
+    // @pure asserts zero capabilities directly and transitively.
+    reject("@pure helper calling println directly rejected", """
+pkg main
+@pure
+func bad() {
+    println("no")
+}
+func main() -> i32 uses /io/stdout:wo {
+    bad()
+    return 0
+}
+""", "KD4201")
+    reject("@pure helper calling println transitively rejected", """
+pkg main
+func inner() {
+    println("no")
+}
+@pure
+func bad() {
+    inner()
+}
+func main() -> i32 uses /io/stdout:wo {
+    bad()
+    return 0
+}
+""", "KD4201")
+    reject("@pure helper declaring uses rejected", """
+pkg main
+@pure
+func bad() uses /clock:ro {
+}
+func main() -> i32 uses /clock:ro {
+    bad()
+    return 0
+}
+""", "KD4201")
+    okRun("@pure helper with zero capabilities accepted", """
+pkg main
+@pure
+func add(a: i32, b: i32) -> i32 {
+    return a + b
+}
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", add(2, 3))
+    return 0
+}
+""", 0, "5\n")
+    // Library-only `kuda check` catches @pure calling println directly/transitively.
+    let pureLibDir = path("pure-lib-check")
+    let mkPure: [2]str = ["-p", pureLibDir]
+    assert(run("/bin/mkdir", mkPure) == 0)
+    let pureLibFile = cat(pureLibDir, "/lib.kd")
+    assert(save(pureLibFile, "pkg purelib\nfunc inner() { println(\"no\") }\n@pure\nfunc bad() { inner() }\n"))
+    let chkPureLib: [3]str = ["check", "--no-cache", pureLibFile]
+    let pureLibRc = run(compiler, chkPureLib)
+    if pureLibRc != 0 && str.contains(text(), "KD4201") {
+        passCase("kuda check library rejects @pure transitive println with KD4201")
+    } else {
+        failCase("kuda check library rejects @pure transitive println with KD4201", "expected KD4201", text())
+    }
+    // Mutual recursion a <-> b where b calls println.
+    reject("mutual recursion infers cap onto main (missing)", """
+pkg main
+func ping(n: i32) {
+    if n > 0 {
+        pong(n - 1)
+    }
+}
+func pong(n: i32) {
+    println("{}", n)
+    if n > 0 {
+        ping(n - 1)
+    }
+}
+func main() -> i32 {
+    ping(1)
+    return 0
+}
+""", "KD4201")
+    okRun("mutual recursion infers cap onto main (declared)", """
+pkg main
+func ping(n: i32) {
+    if n > 0 {
+        pong(n - 1)
+    }
+}
+func pong(n: i32) {
+    println("{}", n)
+    if n > 0 {
+        ping(n - 1)
+    }
+}
+func main() -> i32 uses /io/stdout:wo {
+    ping(3)
+    return 0
+}
+""", 0, "2\n0\n")
+    // Private helper converted to func() callback checks full inferred row.
+    reject("private helper converted to func() without inferred cap rejected", """
+pkg main
+func sneaky() {
+    println("no")
+}
+func runCb(cb: func()) {
+    cb()
+}
+func main() -> i32 uses /io/stdout:wo {
+    runCb(sneaky)
+    return 0
+}
+""", "KD4201")
+    // KD4202 allowlist still enforces inferred caps via boundary main.
+    let allowDir = path("infer-allowlist")
+    let mkAllow: [2]str = ["-p", allowDir]
+    assert(run("/bin/mkdir", mkAllow) == 0)
+    assert(save(cat(allowDir, "/kuda.toml"), "[package]\nname = \"inferallow\"\nversion = \"0.1.0\"\n\n[capabilities]\nallow = [\"/io/stdout:wo\"]\n"))
+    assert(save(cat(allowDir, "/main.kd"), "pkg main\nfunc hidden() {\n    let _t = clock.mono_ns()\n}\nfunc main() -> i32 uses /clock:ro, /io/stdout:wo {\n    hidden()\n    println(\"ok\")\n    return 0\n}\n"))
+    let chkAllow: [3]str = ["check", "--no-cache", allowDir]
+    let allowRc = run(compiler, chkAllow)
+    if allowRc != 0 && str.contains(text(), "KD4202") {
+        passCase("KD4202 allowlist rejects inferred cap from private helper")
+    } else {
+        failCase("KD4202 allowlist rejects inferred cap from private helper", "expected KD4202", text())
+    }
+    // --seal still enforces inferred caps from private helpers.
+    let markSeal = used
+    let sealSrc = path("infer_seal.kd")
+    let sealOut = path("infer_seal")
+    assert(save(sealSrc, "pkg main\nfunc helper() {\n    println(\"sealed-inferred\")\n}\nfunc main() -> i32 uses /io/stdout:wo {\n    helper()\n    return 0\n}\n"))
+    let sealBuild: [8]str = ["-i", "PATH=", compiler, "build", "--seal", "-o", sealOut, sealSrc]
+    let sealBuildRc = run("/usr/bin/env", sealBuild)
+    if sealBuildRc == 0 {
+        let empty: [0]str = []
+        let sealRunRc = run(sealOut, empty[..])
+        if sealRunRc == 0 && text() == "sealed-inferred\n" {
+            passCase("--seal permits inferred cap covered by main uses")
+        } else {
+            failCase("--seal permits inferred cap covered by main uses", "run mismatch", text())
+        }
+    } else {
+        failCase("--seal permits inferred cap covered by main uses", "build failed", text())
+    }
+    let sealBadSrc = path("infer_seal_bad.kd")
+    let sealBadOut = path("infer_seal_bad")
+    assert(save(sealBadSrc, "pkg main\nfunc helper() {\n    println(\"sealed-no\")\n}\nfunc main() -> i32 {\n    helper()\n    return 0\n}\n"))
+    let sealBadBuild: [8]str = ["-i", "PATH=", compiler, "build", "--seal", "-o", sealBadOut, sealBadSrc]
+    let sealBadRc = run("/usr/bin/env", sealBadBuild)
+    if sealBadRc != 0 && str.contains(text(), "KD4201") {
+        passCase("--seal rejects inferred cap missing from main uses")
+    } else {
+        failCase("--seal rejects inferred cap missing from main uses", "expected KD4201", text())
+    }
+    used = markSeal
+    // kuda explain --caps --json emits boundary / inferred / pure roles and per-node edges.
+    let markExplain = used
+    let explainSrc = path("explain_roles.kd")
+    assert(save(explainSrc, """
+pkg main
+@pure
+func double(x: i32) -> i32 {
+    return x * 2
+}
+func helper(x: i32) {
+    println("{}", double(x))
+}
+func main() -> i32 uses /io/stdout:wo {
+    helper(21)
+    return 0
+}
+"""))
+    let expArgs: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", explainSrc]
+    let expRc = run("/usr/bin/env", expArgs)
+    let expOut = text()
+    let hasMainNode = str.contains(expOut, "{\"function\":\"main.main\",\"role\":\"boundary\",\"declared_uses\":[\"/io/stdout:wo\"],\"inferred_uses\":[],\"transitive_uses\":[\"/io/stdout:wo\"],\"callees\":[\"main.helper\"]")
+    let hasHelperNode = str.contains(expOut, "{\"function\":\"main.helper\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/io/stdout:wo\"],\"transitive_uses\":[\"/io/stdout:wo\"],\"callees\":[\"main.double\"]")
+    let hasPureNode = str.contains(expOut, "{\"function\":\"main.double\",\"role\":\"pure\",\"declared_uses\":[],\"inferred_uses\":[],\"transitive_uses\":[],\"callees\":[]")
+    if expRc == 0 && hasMainNode && hasHelperNode && hasPureNode {
+        passCase("explain --caps --json reports exact boundary, inferred, pure nodes and edges")
+    } else {
+        failCase("explain --caps --json reports exact boundary, inferred, pure nodes and edges", "missing expected JSON node", expOut)
+    }
+    used = markExplain
+    // Additional edge cases from review:
+    // @pure on main rejected.
+    reject("@pure main calling println rejected", """
+pkg main
+@pure
+func main() -> i32 {
+    println("no")
+    return 0
+}
+""", "KD4201")
+    // Library-only `kuda check` catches @pure calling clock.mono_ns().
+    let pureClockFile = cat(pureLibDir, "/clock_lib.kd")
+    assert(save(pureClockFile, "pkg pureclock\nfunc now() -> u64 { return clock.mono_ns() }\n@pure\nfunc bad() -> u64 { return now() }\n"))
+    let chkPureClock: [3]str = ["check", "--no-cache", pureClockFile]
+    let pureClockRc = run(compiler, chkPureClock)
+    if pureClockRc != 0 && str.contains(text(), "KD4201") {
+        passCase("kuda check library rejects @pure transitive clock.mono_ns with KD4201")
+    } else {
+        failCase("kuda check library rejects @pure transitive clock.mono_ns with KD4201", "expected KD4201", text())
+    }
+    // Private helper calling extern "c" without /unsafe/ffi:ctl still fails with KD4302.
+    reject("private helper calling extern c without /unsafe/ffi:ctl rejected", """
+pkg main
+extern "c" func c_puts(s: str) -> i32 uses /unsafe/ffi:ctl;
+func sneaky_ffi() -> i32 {
+    return c_puts("hi")
+}
+func main() -> i32 uses /unsafe/ffi:ctl {
+    return sneaky_ffi()
+}
+""", "KD4302")
+    // @audited_unsafe encapsulates /unsafe/* for @pure callers in library check.
+    let auditedFile = cat(pureLibDir, "/audited_lib.kd")
+    assert(save(auditedFile, "pkg auditedlib\n@audited_unsafe\nfunc safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {\n    return *p\n}\n@pure\nfunc pure_wrap(p: *i64) -> i64 {\n    return safe_peek(p)\n}\n"))
+    let chkAudited: [3]str = ["check", "--no-cache", auditedFile]
+    if run(compiler, chkAudited) == 0 {
+        passCase("@pure caller of @audited_unsafe wrapper accepted by kuda check")
+    } else {
+        failCase("@pure caller of @audited_unsafe wrapper accepted by kuda check", "expected rc=0", text())
+    }
+    // @pure factory returning capability-bearing inline lambda accepted by both check and build.
+    let markPureLam = used
+    let pureLamSrc = path("pure_lambda_factory.kd")
+    assert(save(pureLamSrc, """
+pkg main
+type LoudFn = func() uses /io/stdout:wo
+@pure
+func make() -> LoudFn {
+    return || {
+        println("pure-lambda-factory-ok")
+    }
+}
+func main() -> i32 uses /io/stdout:wo {
+    let f = make()
+    f()
+    return 0
+}
+"""))
+    let chkPureLam: [3]str = ["check", "--no-cache", pureLamSrc]
+    if run(compiler, chkPureLam) == 0 {
+        passCase("@pure factory returning inline lambda accepted by kuda check")
+    } else {
+        failCase("@pure factory returning inline lambda accepted by kuda check", "expected rc=0", text())
+    }
+    used = markPureLam
+    okRun("@pure factory returning inline lambda accepted by kuda build", """
+pkg main
+type LoudFn = func() uses /io/stdout:wo
+@pure
+func make() -> LoudFn {
+    return || {
+        println("pure-lambda-factory-ok")
+    }
+}
+func main() -> i32 uses /io/stdout:wo {
+    let f = make()
+    f()
+    return 0
+}
+""", 0, "pure-lambda-factory-ok\n")
+    // Pass-2 regression tests:
+    // 1. Callback conversion must enforce inferred `asked` rights on private helpers.
+    reject("private helper invoking capability callback converted to plain func rejected", """
+pkg main
+type LoudCb = func() uses /io/stdout:wo
+func invoke(cb: LoudCb) {
+    cb()
+}
+func loud() uses /io/stdout:wo {
+    println("loud")
+}
+func callWith(f: func(LoudCb), cb: LoudCb) {
+    f(cb)
+}
+func main() -> i32 uses /io/stdout:wo {
+    callWith(invoke, loud)
+    return 0
+}
+""", "KD4201")
+    // 2. Library boundary enforcement applies to exported functions in wholeLibrary mode.
+    let libBoundDir = path("lib-boundary-check")
+    let mkLibBound: [2]str = ["-p", libBoundDir]
+    assert(run("/bin/mkdir", mkLibBound) == 0)
+    assert(save(cat(libBoundDir, "/kuda.toml"), "[package]\nname = \"libbound\"\nversion = \"0.1.0\"\n"))
+    assert(save(cat(libBoundDir, "/lib.kd"), "pkg libbound\nfunc helper() -> u64 { return clock.mono_ns() }\nfunc Exported() -> u64 { return helper() }\n"))
+    let chkLibBound: [3]str = ["check", "--no-cache", libBoundDir]
+    let libBoundRc = run(compiler, chkLibBound)
+    if libBoundRc != 0 && str.contains(text(), "KD4201") {
+        passCase("wholeLibrary check rejects exported boundary calling private clock helper")
+    } else {
+        failCase("wholeLibrary check rejects exported boundary calling private clock helper", "expected KD4201", text())
+    }
+    // 3. Scoped rfork mask on a private helper propagates to enclosing @pure / exported boundaries.
+    reject("private helper with rfork(CAP_IO_STDOUT) rejected under @pure caller", """
+pkg main
+func scoped() {
+    rfork(CAP_IO_STDOUT) {
+    }
+}
+@pure
+func bad() {
+    scoped()
+}
+func main() -> i32 uses /io/stdout:wo {
+    bad()
+    return 0
+}
+""", "KD4201")
+    reject("private helper with rfork(CAP_IO_STDOUT) rejected under exported caller missing uses", """
+pkg main
+func scoped() {
+    rfork(CAP_IO_STDOUT) {
+    }
+}
+func Exported() {
+    scoped()
+}
+func main() -> i32 uses /io/stdout:wo {
+    Exported()
+    return 0
+}
+""", "KD4201")
+    reject("private helper with os.isolate(CAP_IO_STDOUT) rejected under @pure caller", """
+pkg main
+func child() -> i32 {
+    return 0
+}
+func scoped() -> i32 {
+    return os.isolate(CAP_IO_STDOUT, child)
+}
+@pure
+func bad() -> i32 {
+    return scoped()
+}
+func main() -> i32 uses /proc/fork:ctl, /io/stdout:wo {
+    return bad()
+}
+""", "KD4201")
+    // 4. explain --caps --json strips @audited_unsafe encapsulated /unsafe/* rights from callers.
+    let markAudit = used
+    let auditExpSrc = path("explain_audited.kd")
+    assert(save(auditExpSrc, """
+pkg main
+@audited_unsafe
+func safe_peek(p: *i64) -> i64 uses /unsafe/raw:ro {
+    return *p
+}
+@pure
+func pure_wrap(p: *i64) -> i64 {
+    return safe_peek(p)
+}
+func main() -> i32 {
+    var x: i64 = 7
+    let _v = pure_wrap(&x)
+    return 0
+}
+"""))
+    let auditArgs: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", auditExpSrc]
+    let auditRc = run("/usr/bin/env", auditArgs)
+    let auditOut = text()
+    let hasWrapperUnsafe = str.contains(auditOut, "{\"function\":\"main.safe_peek\",\"role\":\"boundary\",\"declared_uses\":[\"/unsafe/raw:ro\"]")
+    let hasPureClean = str.contains(auditOut, "{\"function\":\"main.pure_wrap\",\"role\":\"pure\",\"declared_uses\":[],\"inferred_uses\":[],\"transitive_uses\":[],\"callees\":[\"main.safe_peek\"]")
+    let hasMainClean = str.contains(auditOut, "{\"function\":\"main.main\",\"role\":\"boundary\",\"declared_uses\":[],\"inferred_uses\":[],\"transitive_uses\":[],\"callees\":[\"main.pure_wrap\"]")
+    if auditRc == 0 && hasWrapperUnsafe && hasPureClean && hasMainClean {
+        passCase("explain --caps --json strips encapsulated /unsafe/* from @audited_unsafe callers")
+    } else {
+        failCase("explain --caps --json strips encapsulated /unsafe/* from @audited_unsafe callers", "encapsulated unsafe leaked or missing", auditOut)
+    }
+    used = markAudit
+    // Pass-3 regression tests:
+    // 1. Local variable named gpu/window with .bytes()/.open() does not trigger false capabilities.
+    okRun("@pure function calling gpu.bytes() on str parameter accepted", """
+pkg main
+@pure
+func countBytes(gpu: str) -> usize {
+    return gpu.bytes().len
+}
+func main() -> i32 uses /io/stdout:wo {
+    println("{}", countBytes("ok"))
+    return 0
+}
+""", 0, "2\n")
+    okRun("@pure function calling window.open() on local struct parameter accepted", """
+pkg main
+struct FakeWin {
+    n: i32,
+}
+func (w: FakeWin) open() -> i32 {
+    return w.n
+}
+@pure
+func useWin(window: FakeWin) -> i32 {
+    return window.open()
+}
+func main() -> i32 uses /io/stdout:wo {
+    let w = FakeWin.{ n: 9 }
+    println("{}", useWin(w))
+    return 0
+}
+""", 0, "9\n")
+    okRun("@pure function calling window.open() on for-loop second binding accepted", """
+pkg main
+struct FakeWin {
+    n: i32,
+}
+func (w: FakeWin) open() -> i32 {
+    return w.n
+}
+@pure
+func sumWins(wins: []FakeWin) -> i32 {
+    var total: i32
+    for i, window in wins {
+        total += window.open()
+    }
+    return total
+}
+func main() -> i32 uses /io/stdout:wo {
+    let ws: [2]FakeWin = [FakeWin.{ n: 4 }, FakeWin.{ n: 5 }]
+    println("{}", sumWins(ws[..]))
+    return 0
+}
+""", 0, "9\n")
+    // Unrelated local block declaring `window` does NOT mask built-in window.open() call in library check.
+    let shadowLibFile = cat(pureLibDir, "/shadow_lib.kd")
+    assert(save(shadowLibFile, "pkg shadowlib\n@pure\nfunc bad() {\n    let _ = window.open(\"x\", 1, 1, false)\n    if true {\n        let window: i32 = 1\n    }\n}\n"))
+    let chkShadowLib: [3]str = ["check", "--no-cache", shadowLibFile]
+    let shadowLibRc = run(compiler, chkShadowLib)
+    if shadowLibRc != 0 && str.contains(text(), "KD4201") {
+        passCase("kuda check library rejects built-in window.open despite later unrelated local")
+    } else {
+        failCase("kuda check library rejects built-in window.open despite later unrelated local", "expected KD4201", text())
+    }
+    // 2. Network mask inference preserves CapNetPoll and does not collapse ro|wo into rw (open),
+    // and nested rfork(CAP_NET_TCP_RO) helper calls pass inside rfork(CAP_NET_TCP_RO).
+    // Explicit STAT alongside OPEN is also preserved, and nested matching OPEN|STAT scopes pass.
+    okRun("nested rfork(CAP_NET_TCP_OPEN | CAP_NET_TCP_STAT) helper allowed inside matching scope", """
+pkg main
+func scoped() {
+    rfork(CAP_NET_TCP_OPEN | CAP_NET_TCP_STAT) {
+    }
+}
+func main() -> i32 uses /net/tcp:rw {
+    rfork(CAP_NET_TCP_OPEN | CAP_NET_TCP_STAT) {
+        scoped()
+    }
+    return 0
+}
+""", 0, "")
+    okRun("@pure function calling local eprint callback accepted", """
+pkg main
+func noop(s: str) {
+}
+@pure
+func callCb(eprint: func(str)) {
+    eprint("ok")
+}
+func main() -> i32 uses /io/stdout:wo {
+    callCb(noop)
+    println("cb-ok")
+    return 0
+}
+""", 0, "cb-ok\n")
+    let markOpenStat = used
+    let openStatSrc = path("explain_open_stat.kd")
+    assert(save(openStatSrc, """
+pkg main
+func scoped() {
+    rfork(CAP_NET_TCP_OPEN | CAP_NET_TCP_STAT) {
+    }
+}
+func main() -> i32 uses /net/tcp:rw {
+    scoped()
+    return 0
+}
+"""))
+    let osArgs: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", openStatSrc]
+    let osRc = run("/usr/bin/env", osArgs)
+    let osOut = text()
+    // Callback with declared /net/tcp:ro row requires STAT bit too; CAP_NET_TCP_RO alone rejects it.
+    reject("callback with /net/tcp:ro rejected inside CAP_NET_TCP_RO scope", """
+pkg main
+func reader() uses /net/tcp:ro {
+}
+func callReader(cb: func() uses /net/tcp:ro) uses /net/tcp:ro {
+    rfork(CAP_NET_TCP_RO) {
+        cb()
+    }
+}
+func main() -> i32 uses /net/tcp:ro {
+    callReader(reader)
+    return 0
+}
+""", "KD4201")
+    // Explicit CAP_FS_STAT alongside CAP_FS_RO is preserved and rejected inside CAP_FS_RO-only scope.
+    reject("private helper with CAP_FS_RO | CAP_FS_STAT rejected inside CAP_FS_RO scope", """
+pkg main
+func scoped() {
+    rfork(CAP_FS_RO | CAP_FS_STAT) {
+    }
+}
+func main() -> i32 uses /fs:ro {
+    rfork(CAP_FS_RO) {
+        scoped()
+    }
+    return 0
+}
+""", "KD4201")
+    let hasOpenStat = str.contains(osOut, "{\"function\":\"main.scoped\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/net:rw\",\"/net:stat\"],\"transitive_uses\":[\"/net:rw\",\"/net:stat\"],\"callees\":[]") || str.contains(osOut, "{\"function\":\"main.scoped\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/net:stat\",\"/net:rw\"],\"transitive_uses\":[\"/net:stat\",\"/net:rw\"],\"callees\":[]")
+    if osRc == 0 && hasOpenStat {
+        passCase("network mask inference preserves explicit stat alongside open")
+    } else {
+        failCase("network mask inference preserves explicit stat alongside open", "missing /net/tcp:stat alongside /net:rw", osOut)
+    }
+    used = markOpenStat
+    okRun("nested rfork(CAP_NET_TCP_RO) helper allowed inside rfork(CAP_NET_TCP_RO)", """
+pkg main
+func scoped() {
+    rfork(CAP_NET_TCP_RO) {
+    }
+}
+func main() -> i32 uses /net/tcp:ro {
+    rfork(CAP_NET_TCP_RO) {
+        scoped()
+    }
+    return 0
+}
+""", 0, "")
+    let markNet = used
+    let netMaskSrc = path("explain_net_mask.kd")
+    assert(save(netMaskSrc, """
+pkg main
+func scoped() {
+    rfork(CAP_NET_TCP_RO | CAP_NET_TCP_WO | CAP_NET_POLL) {
+    }
+}
+func main() -> i32 uses /net/tcp:ro, /net/tcp:wo, /net:stat {
+    scoped()
+    return 0
+}
+"""))
+    let netArgs: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", netMaskSrc]
+    let netRc = run("/usr/bin/env", netArgs)
+    let netOut = text()
+    let hasScopedNode = str.contains(netOut, "{\"function\":\"main.scoped\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/net:ro\",\"/net:wo\",\"/net:stat\"],\"transitive_uses\":[\"/net:ro\",\"/net:wo\",\"/net:stat\"],\"callees\":[]") || str.contains(netOut, "{\"function\":\"main.scoped\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/net:stat\",\"/net:ro\",\"/net:wo\"],\"transitive_uses\":[\"/net:stat\",\"/net:ro\",\"/net:wo\"],\"callees\":[]")
+    let hasNoTcpRw = !str.contains(netOut, "\"/net/tcp:rw\"")
+    if netRc == 0 && hasScopedNode && hasNoTcpRw {
+        passCase("network mask inference preserves poll and separates ro/wo from rw")
+    } else {
+        failCase("network mask inference preserves poll and separates ro/wo from rw", "unexpected main.scoped node", netOut)
+    }
+    used = markNet
+    // 3. @audited_unsafe only strips exact /unsafe or /unsafe/*, keeping /unsafe2 through unannotated mid().
+    let markUnsafe2 = used
+    let unsafe2Src = path("explain_unsafe2.kd")
+    assert(save(unsafe2Src, """
+pkg main
+@audited_unsafe
+func wrap() uses /unsafe/raw:ro, /unsafe2:ro {
+}
+func mid() {
+    wrap()
+}
+func main() -> i32 uses /unsafe2:ro {
+    mid()
+    return 0
+}
+"""))
+    let u2Args: [7]str = ["-i", "PATH=", compiler, "explain", "--caps", "--json", unsafe2Src]
+    let u2Rc = run("/usr/bin/env", u2Args)
+    let u2Out = text()
+    let hasMidU2 = str.contains(u2Out, "{\"function\":\"main.mid\",\"role\":\"inferred\",\"declared_uses\":[],\"inferred_uses\":[\"/unsafe2:ro\"],\"transitive_uses\":[\"/unsafe2:ro\"],\"callees\":[\"main.wrap\"]")
+    let hasMainU2 = str.contains(u2Out, "{\"function\":\"main.main\",\"role\":\"boundary\",\"declared_uses\":[\"/unsafe2:ro\"],\"inferred_uses\":[],\"transitive_uses\":[\"/unsafe2:ro\"],\"callees\":[\"main.mid\"]")
+    if u2Rc == 0 && hasMidU2 && hasMainU2 {
+        passCase("audited_unsafe keeps unrelated /unsafe2 path in derived graph")
+    } else {
+        failCase("audited_unsafe keeps unrelated /unsafe2 path in derived graph", "unexpected /unsafe2 filtering", u2Out)
+    }
+    used = markUnsafe2
     okRun("annotated transitive helper chain accepted", """
 pkg main
 func leaf() uses /io/stdout:wo {
