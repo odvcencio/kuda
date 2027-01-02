@@ -1,0 +1,1195 @@
+// std.image — baseline DCT JPEG (SOF0) encoder and decoder.
+// Standard ITU-T T.81 Annex K quantization & Huffman tables, YCbCr 4:4:4 & 4:2:0.
+// Ported from alecharmon/smear libs/jpeg (MIT License), zero-alloc caller-owned buffers.
+pkg std.image
+
+import std.math as sm
+
+const JpegPi: f64 = 3.14159265358979323846
+
+const JpegZigzag: [64]u8 = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+// ITU-T T.81 Annex K.1 / K.2 base quantization tables (natural row order).
+const JpegLumaQuant: [64]u8 = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99]
+
+const JpegChromaQuant: [64]u8 = [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99]
+
+// ITU-T T.81 Annex K.3.3 standard Huffman tables.
+const JpegDcLumaCounts: [16]u8 = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+
+const JpegDcChromaCounts: [16]u8 = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+
+const JpegDcSymbols: [12]u8 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+const JpegAcLumaCounts: [16]u8 = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+
+const JpegAcLumaSymbols: [162]u8 = [0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa]
+
+const JpegAcChromaCounts: [16]u8 = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+
+const JpegAcChromaSymbols: [162]u8 = [0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa]
+
+@derive(Eq, Debug)
+enum JpegSubsampling {
+    S444,
+    S420,
+}
+
+@derive(Eq, Debug)
+struct JpegDecodeResult {
+    width: u32,
+    height: u32,
+    components: u8,
+    bytes_written: usize,
+}
+
+func jpegScaleQuant(base: []u8, quality: u8, dst: []mut u16) {
+    let q = quality as u64
+    let scale = if q < 50 {
+        5000 / q
+    } else {
+        200 - q * 2
+    }
+    var i: usize
+    while i < 64 {
+        var v = ((base[i] as u64) * scale + 50) / 100
+        if v < 1 {
+            v = 1
+        }
+        if v > 255 {
+            v = 255
+        }
+        dst[i] = v as u16
+        i += 1
+    }
+}
+
+func jpegClampU8(v: f64) -> u8 {
+    let r = v + 0.5
+    if r <= 0.0 {
+        return 0
+    }
+    if r >= 255.0 {
+        return 255
+    }
+    return r as u8
+}
+
+func jpegClampI32ToU8(v: i32) -> u8 {
+    if v <= 0 {
+        return 0
+    }
+    if v >= 255 {
+        return 255
+    }
+    return v as u8
+}
+
+func jpegRgbToY(r: u8, g: u8, b: u8) -> f64 {
+    return 0.299 * (r as f64) + 0.587 * (g as f64) + 0.114 * (b as f64) - 128.0
+}
+
+func jpegRgbToCb(r: u8, g: u8, b: u8) -> f64 {
+    return -0.168736 * (r as f64) - 0.331264 * (g as f64) + 0.5 * (b as f64)
+}
+
+func jpegRgbToCr(r: u8, g: u8, b: u8) -> f64 {
+    return 0.5 * (r as f64) - 0.418688 * (g as f64) - 0.081312 * (b as f64)
+}
+
+// Separable 2D 8x8 forward DCT (input shifted by -128).
+func jpegFdct8x8(input: []f64, output: []mut f64, cosTab: []f64) {
+    var tmp: [64]f64
+    let invSqrt2 = 0.70710678118654752440
+    // Rows
+    var y: usize
+    while y < 8 {
+        var u: usize
+        while u < 8 {
+            var sum: f64
+            var x: usize
+            while x < 8 {
+                sum += input[y * 8 + x] * cosTab[x * 8 + u]
+                x += 1
+            }
+            let cu = if u == 0 {
+                invSqrt2
+            } else {
+                1.0
+            }
+            tmp[y * 8 + u] = 0.5 * cu * sum
+            u += 1
+        }
+        y += 1
+    }
+    // Columns
+    var u2: usize
+    while u2 < 8 {
+        var v: usize
+        while v < 8 {
+            var sum: f64
+            var y2: usize
+            while y2 < 8 {
+                sum += tmp[y2 * 8 + u2] * cosTab[y2 * 8 + v]
+                y2 += 1
+            }
+            let cv = if v == 0 {
+                invSqrt2
+            } else {
+                1.0
+            }
+            output[v * 8 + u2] = 0.5 * cv * sum
+            v += 1
+        }
+        u2 += 1
+    }
+}
+
+// Separable 2D 8x8 inverse DCT (adds +128 and clamps to 0..255).
+func jpegIdct8x8(coeffs: []f64, outBytes: []mut u8, cosTab: []f64) {
+    var tmp: [64]f64
+    let invSqrt2 = 0.70710678118654752440
+    // Columns
+    var u: usize
+    while u < 8 {
+        var y: usize
+        while y < 8 {
+            var sum: f64
+            var v: usize
+            while v < 8 {
+                let cv = if v == 0 {
+                    invSqrt2
+                } else {
+                    1.0
+                }
+                sum += cv * coeffs[v * 8 + u] * cosTab[y * 8 + v]
+                v += 1
+            }
+            tmp[y * 8 + u] = 0.5 * sum
+            y += 1
+        }
+        u += 1
+    }
+    // Rows
+    var y2: usize
+    while y2 < 8 {
+        var x: usize
+        while x < 8 {
+            var sum: f64
+            var u2: usize
+            while u2 < 8 {
+                let cu = if u2 == 0 {
+                    invSqrt2
+                } else {
+                    1.0
+                }
+                sum += cu * tmp[y2 * 8 + u2] * cosTab[x * 8 + u2]
+                u2 += 1
+            }
+            outBytes[y2 * 8 + x] = jpegClampU8(0.5 * sum + 128.0)
+            x += 1
+        }
+        y2 += 1
+    }
+}
+
+func jpegBuildCosTable(cosTab: []mut f64) {
+    var x: usize
+    while x < 8 {
+        var u: usize
+        while u < 8 {
+            cosTab[x * 8 + u] = sm.CosF64(((2 * x + 1) as f64) * (u as f64) * JpegPi / 16.0)
+            u += 1
+        }
+        x += 1
+    }
+}
+
+struct JpegHuffEnc {
+    codes: [256]u16,
+    lens: [256]u8,
+}
+
+func jpegBuildHuffEnc(counts: []u8, symbols: []u8, enc: &mut JpegHuffEnc) {
+    var i: usize
+    while i < 256 {
+        enc.codes[i] = 0
+        enc.lens[i] = 0
+        i += 1
+    }
+    var code: u16
+    var symPos: usize
+    var bits: usize = 1
+    while bits <= 16 {
+        let cnt = counts[bits - 1] as usize
+        var j: usize
+        while j < cnt {
+            let sym = symbols[symPos] as usize
+            enc.codes[sym] = code
+            enc.lens[sym] = bits as u8
+            code += 1
+            symPos += 1
+            j += 1
+        }
+        code <<= 1
+        bits += 1
+    }
+}
+
+struct JpegBitWriter {
+    out: []mut u8,
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+func jpegPutRaw(w: &mut JpegBitWriter, b: u8) -> void ! ImageErr {
+    if w.pos >= w.out.len {
+        fail ImageErr.Short
+    }
+    w.out[w.pos] = b
+    w.pos += 1
+}
+
+func jpegPutU16BE(w: &mut JpegBitWriter, v: u16) -> void ! ImageErr {
+    jpegPutRaw(w, ((v >> 8) & 0xff) as u8)?
+    jpegPutRaw(w, (v & 0xff) as u8)?
+}
+
+func jpegPutStuffedByte(w: &mut JpegBitWriter, b: u8) -> void ! ImageErr {
+    jpegPutRaw(w, b)?
+    if b == 0xff {
+        jpegPutRaw(w, 0x00)?
+    }
+}
+
+func jpegPutBits(w: &mut JpegBitWriter, code: u32, nbits: u32) -> void ! ImageErr {
+    if nbits == 0 {
+        return
+    }
+    let mask: u64 = (1u64 << (nbits as u64)) - 1
+    w.acc = (w.acc << (nbits as u64)) | ((code as u64) & mask)
+    w.bits += nbits
+    while w.bits >= 8 {
+        w.bits -= 8
+        let b = ((w.acc >> (w.bits as u64)) & 0xff) as u8
+        jpegPutStuffedByte(w, b)?
+    }
+}
+
+func jpegFlushBits(w: &mut JpegBitWriter) -> void ! ImageErr {
+    if w.bits > 0 {
+        let pad = 8 - w.bits
+        let b = (((w.acc << (pad as u64)) | ((1u64 << (pad as u64)) - 1)) & 0xff) as u8
+        jpegPutStuffedByte(w, b)?
+        w.acc = 0
+        w.bits = 0
+    }
+}
+
+func jpegCategory(v: i32) -> (u32, u32) {
+    var absV = v
+    var mag = v
+    if v < 0 {
+        absV = -v
+        mag = v - 1
+    }
+    var cat: u32
+    var t = absV
+    while t > 0 {
+        cat += 1
+        t >>= 1
+    }
+    if cat == 0 {
+        return (0, 0)
+    }
+    let mask: u32 = (1u32 << cat) - 1
+    return (cat, (mag as u32) & mask)
+}
+
+func jpegRoundToI32(v: f64) -> i32 {
+    if v >= 0.0 {
+        return (v + 0.5) as i32
+    }
+    return (v - 0.5) as i32
+}
+
+func jpegEncodeBlock(w: &mut JpegBitWriter, samples: []f64, quant: []u16, cosTab: []f64, dcEnc: &JpegHuffEnc, acEnc: &JpegHuffEnc, prevDc: &mut i32) -> void ! ImageErr {
+    var dct: [64]f64
+    jpegFdct8x8(samples, dct[..], cosTab)
+    var zz: [64]i32
+    var k: usize
+    while k < 64 {
+        let nat = JpegZigzag[k] as usize
+        zz[k] = jpegRoundToI32(dct[nat] / (quant[nat] as f64))
+        k += 1
+    }
+    // DC differential
+    let dcDiff = zz[0] - (*prevDc)
+    * prevDc = zz[0]
+    let (dcCatLen, dcCatBits) = jpegCategory(dcDiff)
+    let dcSym = dcCatLen as usize
+    jpegPutBits(w, dcEnc.codes[dcSym] as u32, dcEnc.lens[dcSym] as u32)?
+    if dcCatLen > 0 {
+        jpegPutBits(w, dcCatBits, dcCatLen)?
+    }
+    // AC run-length
+    var zeroRun: u32
+    var i: usize = 1
+    while i < 64 {
+        let coef = zz[i]
+        if coef == 0 {
+            zeroRun += 1
+        } else {
+            while zeroRun >= 16 {
+                jpegPutBits(w, acEnc.codes[0xf0] as u32, acEnc.lens[0xf0] as u32)?
+                zeroRun -= 16
+            }
+            let (acCatLen, acCatBits) = jpegCategory(coef)
+            let sym = ((zeroRun << 4) | acCatLen) as usize
+            jpegPutBits(w, acEnc.codes[sym] as u32, acEnc.lens[sym] as u32)?
+            jpegPutBits(w, acCatBits, acCatLen)?
+            zeroRun = 0
+        }
+        i += 1
+    }
+    if zeroRun > 0 {
+        jpegPutBits(w, acEnc.codes[0x00] as u32, acEnc.lens[0x00] as u32)?
+    }
+}
+
+func jpegWriteDht(w: &mut JpegBitWriter, info: u8, counts: []u8, symbols: []u8) -> void ! ImageErr {
+    jpegPutRaw(w, 0xff)?
+    jpegPutRaw(w, 0xc4)?
+    jpegPutU16BE(w, (2 + 1 + 16 + symbols.len) as u16)?
+    jpegPutRaw(w, info)?
+    var i: usize
+    while i < 16 {
+        jpegPutRaw(w, counts[i])?
+        i += 1
+    }
+    i = 0
+    while i < symbols.len {
+        jpegPutRaw(w, symbols[i])?
+        i += 1
+    }
+}
+
+// Encode RGBA8 pixels into a baseline DCT JPEG (SOF0) in caller-owned out buffer.
+func EncodeJpeg(rgba: []u8, width: u32, height: u32, quality: u8, subsampling: JpegSubsampling, out: []mut u8) -> usize ! ImageErr {
+    if quality < 1 || quality > 100 {
+        fail ImageErr.BadQuality
+    }
+    let pixels = CheckDimensions(width, height)?
+    let need = (pixels as usize) * 4
+    if rgba.len < need {
+        fail ImageErr.Truncated
+    }
+    var qLuma: [64]u16
+    var qChroma: [64]u16
+    jpegScaleQuant(JpegLumaQuant[..], quality, qLuma[..])
+    jpegScaleQuant(JpegChromaQuant[..], quality, qChroma[..])
+    var cosTab: [64]f64
+    jpegBuildCosTable(cosTab[..])
+    var dcLuma: JpegHuffEnc
+    var dcChroma: JpegHuffEnc
+    var acLuma: JpegHuffEnc
+    var acChroma: JpegHuffEnc
+    jpegBuildHuffEnc(JpegDcLumaCounts[..], JpegDcSymbols[..], &mut dcLuma)
+    jpegBuildHuffEnc(JpegDcChromaCounts[..], JpegDcSymbols[..], &mut dcChroma)
+    jpegBuildHuffEnc(JpegAcLumaCounts[..], JpegAcLumaSymbols[..], &mut acLuma)
+    jpegBuildHuffEnc(JpegAcChromaCounts[..], JpegAcChromaSymbols[..], &mut acChroma)
+    var w = JpegBitWriter.{ out: out, pos: 0, acc: 0, bits: 0 }
+    // SOI
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xd8)?
+    // APP0 JFIF 1.01
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xe0)?
+    jpegPutU16BE(&mut w, 16)?
+    jpegPutRaw(&mut w, 0x4a)?
+    jpegPutRaw(&mut w, 0x46)?
+    jpegPutRaw(&mut w, 0x49)?
+    jpegPutRaw(&mut w, 0x46)?
+    jpegPutRaw(&mut w, 0x00)?
+    jpegPutRaw(&mut w, 1)?
+    jpegPutRaw(&mut w, 1)?
+    jpegPutRaw(&mut w, 0)?
+    jpegPutU16BE(&mut w, 1)?
+    jpegPutU16BE(&mut w, 1)?
+    jpegPutRaw(&mut w, 0)?
+    jpegPutRaw(&mut w, 0)?
+    // DQT 0 (luma) and 1 (chroma) in zigzag order
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xdb)?
+    jpegPutU16BE(&mut w, 67)?
+    jpegPutRaw(&mut w, 0)?
+    var k: usize
+    while k < 64 {
+        jpegPutRaw(&mut w, qLuma[JpegZigzag[k] as usize] as u8)?
+        k += 1
+    }
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xdb)?
+    jpegPutU16BE(&mut w, 67)?
+    jpegPutRaw(&mut w, 1)?
+    k = 0
+    while k < 64 {
+        jpegPutRaw(&mut w, qChroma[JpegZigzag[k] as usize] as u8)?
+        k += 1
+    }
+    // SOF0
+    let is420 = subsampling == JpegSubsampling.S420
+    let sfX: u32 = if is420 {
+        2
+    } else {
+        1
+    }
+    let sfY: u32 = if is420 {
+        2
+    } else {
+        1
+    }
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xc0)?
+    jpegPutU16BE(&mut w, 17)?
+    jpegPutRaw(&mut w, 8)?
+    jpegPutU16BE(&mut w, height as u16)?
+    jpegPutU16BE(&mut w, width as u16)?
+    jpegPutRaw(&mut w, 3)?
+    jpegPutRaw(&mut w, 1)?
+    jpegPutRaw(&mut w, ((sfX << 4) | sfY) as u8)?
+    jpegPutRaw(&mut w, 0)?
+    jpegPutRaw(&mut w, 2)?
+    jpegPutRaw(&mut w, 0x11)?
+    jpegPutRaw(&mut w, 1)?
+    jpegPutRaw(&mut w, 3)?
+    jpegPutRaw(&mut w, 0x11)?
+    jpegPutRaw(&mut w, 1)?
+    // DHT
+    jpegWriteDht(&mut w, 0x00, JpegDcLumaCounts[..], JpegDcSymbols[..])?
+    jpegWriteDht(&mut w, 0x10, JpegAcLumaCounts[..], JpegAcLumaSymbols[..])?
+    jpegWriteDht(&mut w, 0x01, JpegDcChromaCounts[..], JpegDcSymbols[..])?
+    jpegWriteDht(&mut w, 0x11, JpegAcChromaCounts[..], JpegAcChromaSymbols[..])?
+    // SOS
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xda)?
+    jpegPutU16BE(&mut w, 12)?
+    jpegPutRaw(&mut w, 3)?
+    jpegPutRaw(&mut w, 1)?
+    jpegPutRaw(&mut w, 0x00)?
+    jpegPutRaw(&mut w, 2)?
+    jpegPutRaw(&mut w, 0x11)?
+    jpegPutRaw(&mut w, 3)?
+    jpegPutRaw(&mut w, 0x11)?
+    jpegPutRaw(&mut w, 0)?
+    jpegPutRaw(&mut w, 63)?
+    jpegPutRaw(&mut w, 0)?
+    // Encode MCUs
+    let mcuW = 8 * sfX
+    let mcuH = 8 * sfY
+    let mcusX = (width + mcuW - 1) / mcuW
+    let mcusY = (height + mcuH - 1) / mcuH
+    var prevDcY: i32
+    var prevDcCb: i32
+    var prevDcCr: i32
+    var blockY: [64]f64
+    var blockCb: [64]f64
+    var blockCr: [64]f64
+    var my: u32
+    while my < mcusY {
+        var mx: u32
+        while mx < mcusX {
+            // Luma blocks
+            var by: u32
+            while by < sfY {
+                var bx: u32
+                while bx < sfX {
+                    var py: u32
+                    while py < 8 {
+                        var sy = my * mcuH + by * 8 + py
+                        if sy >= height {
+                            sy = height - 1
+                        }
+                        var px: u32
+                        while px < 8 {
+                            var sx = mx * mcuW + bx * 8 + px
+                            if sx >= width {
+                                sx = width - 1
+                            }
+                            let off = (((sy as usize) * (width as usize)) + (sx as usize)) * 4
+                            blockY[(py * 8 + px) as usize] = jpegRgbToY(rgba[off], rgba[off + 1], rgba[off + 2])
+                            px += 1
+                        }
+                        py += 1
+                    }
+                    jpegEncodeBlock(&mut w, blockY[..], qLuma[..], cosTab[..], &dcLuma, &acLuma, &mut prevDcY)?
+                    bx += 1
+                }
+                by += 1
+            }
+            // Chroma blocks
+            var cy: u32
+            while cy < 8 {
+                var cx: u32
+                while cx < 8 {
+                    if is420 {
+                        var sumCb: f64
+                        var sumCr: f64
+                        var dy: u32
+                        while dy < 2 {
+                            var sy = my * 16 + cy * 2 + dy
+                            if sy >= height {
+                                sy = height - 1
+                            }
+                            var dx: u32
+                            while dx < 2 {
+                                var sx = mx * 16 + cx * 2 + dx
+                                if sx >= width {
+                                    sx = width - 1
+                                }
+                                let off = (((sy as usize) * (width as usize)) + (sx as usize)) * 4
+                                sumCb += jpegRgbToCb(rgba[off], rgba[off + 1], rgba[off + 2])
+                                sumCr += jpegRgbToCr(rgba[off], rgba[off + 1], rgba[off + 2])
+                                dx += 1
+                            }
+                            dy += 1
+                        }
+                        let idx = (cy * 8 + cx) as usize
+                        blockCb[idx] = sumCb * 0.25
+                        blockCr[idx] = sumCr * 0.25
+                    } else {
+                        var sy = my * 8 + cy
+                        if sy >= height {
+                            sy = height - 1
+                        }
+                        var sx = mx * 8 + cx
+                        if sx >= width {
+                            sx = width - 1
+                        }
+                        let off = (((sy as usize) * (width as usize)) + (sx as usize)) * 4
+                        let idx = (cy * 8 + cx) as usize
+                        blockCb[idx] = jpegRgbToCb(rgba[off], rgba[off + 1], rgba[off + 2])
+                        blockCr[idx] = jpegRgbToCr(rgba[off], rgba[off + 1], rgba[off + 2])
+                    }
+                    cx += 1
+                }
+                cy += 1
+            }
+            jpegEncodeBlock(&mut w, blockCb[..], qChroma[..], cosTab[..], &dcChroma, &acChroma, &mut prevDcCb)?
+            jpegEncodeBlock(&mut w, blockCr[..], qChroma[..], cosTab[..], &dcChroma, &acChroma, &mut prevDcCr)?
+            mx += 1
+        }
+        my += 1
+    }
+    jpegFlushBits(&mut w)?
+    // EOI
+    jpegPutRaw(&mut w, 0xff)?
+    jpegPutRaw(&mut w, 0xd9)?
+    return w.pos
+}
+
+struct JpegHuffDec {
+    valid: bool,
+    counts: [16]u8,
+    symbols: [256]u8,
+    total: usize,
+    min_code: [17]u32,
+    max_code: [17]i32,
+    val_ptr: [17]usize,
+}
+
+func jpegBuildHuffDec(counts: []u8, symbols: []u8, symCount: usize, dec: &mut JpegHuffDec) -> void ! ImageErr {
+    var total: usize
+    var i: usize
+    while i < 16 {
+        dec.counts[i] = counts[i]
+        total += counts[i] as usize
+        i += 1
+    }
+    if total > 256 || total > symCount {
+        fail ImageErr.BadHeader
+    }
+    i = 0
+    while i < total {
+        dec.symbols[i] = symbols[i]
+        i += 1
+    }
+    dec.total = total
+    var code: u32
+    var idx: usize
+    var bits: usize = 1
+    while bits <= 16 {
+        let cnt = counts[bits - 1] as usize
+        if cnt == 0 {
+            dec.min_code[bits] = 0
+            dec.max_code[bits] = -1
+            dec.val_ptr[bits] = idx
+        } else {
+            dec.val_ptr[bits] = idx
+            dec.min_code[bits] = code
+            dec.max_code[bits] = (code as i32) + (cnt as i32) - 1
+            code += cnt as u32
+            idx += cnt
+        }
+        if code >= (1u32 << (bits as u32)) {
+            fail ImageErr.BadHeader
+        }
+        code <<= 1
+        bits += 1
+    }
+    dec.valid = true
+}
+
+struct JpegBitReader {
+    data: []u8,
+    pos: usize,
+    acc: u64,
+    bits: u32,
+    eof: bool,
+}
+
+func jpegRefill(r: &mut JpegBitReader) -> void ! ImageErr {
+    while r.bits < 24 {
+        if r.pos >= r.data.len {
+            break
+        }
+        let b = r.data[r.pos]
+        if b == 0xff {
+            if r.pos + 1 >= r.data.len {
+                r.eof = true
+                break
+            }
+            let next = r.data[r.pos + 1]
+            if next == 0x00 {
+                r.pos += 2
+                r.acc = (r.acc << 8) | 0xff
+                r.bits += 8
+            } else if next == 0xff {
+                r.pos += 1
+            } else {
+                // Reached a marker (RST or EOI).
+                r.eof = true
+                break
+            }
+        } else {
+            r.pos += 1
+            r.acc = (r.acc << 8) | (b as u64)
+            r.bits += 8
+        }
+    }
+}
+
+func jpegReadBit(r: &mut JpegBitReader) -> u32 ! ImageErr {
+    if r.bits == 0 {
+        jpegRefill(r)?
+        if r.bits == 0 {
+            fail ImageErr.Truncated
+        }
+    }
+    r.bits -= 1
+    return ((r.acc >> (r.bits as u64)) & 1) as u32
+}
+
+func jpegReadBits(r: &mut JpegBitReader, n: u32) -> u32 ! ImageErr {
+    if n == 0 {
+        return 0
+    }
+    if r.bits < n {
+        jpegRefill(r)?
+        if r.bits < n {
+            fail ImageErr.Truncated
+        }
+    }
+    r.bits -= n
+    let mask: u64 = (1u64 << (n as u64)) - 1
+    return ((r.acc >> (r.bits as u64)) & mask) as u32
+}
+
+func jpegExtend(val: u32, nbits: u32) -> i32 {
+    if nbits == 0 {
+        return 0
+    }
+    let half: u32 = 1u32 << (nbits - 1)
+    if val < half {
+        return (val as i32) - ((1u32 << nbits) as i32) + 1
+    }
+    return val as i32
+}
+
+func jpegDecodeHuff(r: &mut JpegBitReader, dec: &JpegHuffDec) -> u8 ! ImageErr {
+    if !dec.valid {
+        fail ImageErr.BadData
+    }
+    var code: u32
+    var bits: usize = 1
+    while bits <= 16 {
+        code = (code << 1) | jpegReadBit(r)?
+        if (code as i32) <= dec.max_code[bits] {
+            let off = dec.val_ptr[bits] + ((code - dec.min_code[bits]) as usize)
+            if off >= dec.total {
+                fail ImageErr.BadData
+            }
+            return dec.symbols[off]
+        }
+        bits += 1
+    }
+    fail ImageErr.BadData
+}
+
+func jpegSkipToNextRestart(r: &mut JpegBitReader, expected: u8) -> void ! ImageErr {
+    // Require exact alignment before marker: no unread full entropy bytes may remain.
+    if r.bits >= 8 {
+        fail ImageErr.BadData
+    }
+    r.acc = 0
+    r.bits = 0
+    r.eof = false
+    while r.pos < r.data.len && r.data[r.pos] == 0xff {
+        if r.pos + 1 >= r.data.len {
+            fail ImageErr.Truncated
+        }
+        let next = r.data[r.pos + 1]
+        if next == 0xff {
+            r.pos += 1
+            continue
+        }
+        if next == (0xd0 + expected) {
+            r.pos += 2
+            return
+        }
+        fail ImageErr.BadData
+    }
+    fail ImageErr.Truncated
+}
+
+func jpegDecodeBlock(r: &mut JpegBitReader, dcDec: &JpegHuffDec, acDec: &JpegHuffDec, quant: []u16, cosTab: []f64, prevDc: &mut i32, outBytes: []mut u8) -> void ! ImageErr {
+    var coeffs: [64]f64
+    let dcLen = jpegDecodeHuff(r, dcDec)? as u32
+    if dcLen > 11 {
+        fail ImageErr.BadData
+    }
+    let dcBits = jpegReadBits(r, dcLen)?
+    let dcVal = (*prevDc) + jpegExtend(dcBits, dcLen)
+    * prevDc = dcVal
+    coeffs[0] = (dcVal as f64) * (quant[0] as f64)
+    var k: usize = 1
+    while k < 64 {
+        let sym = jpegDecodeHuff(r, acDec)?
+        if sym == 0x00 {
+            break
+        }
+        let run = ((sym >> 4) & 0x0f) as usize
+        let size = (sym & 0x0f) as u32
+        if size > 10 || (size == 0 && sym != 0xf0) {
+            fail ImageErr.BadData
+        }
+        k += run
+        if k >= 64 {
+            fail ImageErr.BadData
+        }
+        if size > 0 {
+            let acBits = jpegReadBits(r, size)?
+            let acVal = jpegExtend(acBits, size)
+            let nat = JpegZigzag[k] as usize
+            coeffs[nat] = (acVal as f64) * (quant[nat] as f64)
+        }
+        k += 1
+    }
+    jpegIdct8x8(coeffs[..], outBytes, cosTab)
+}
+
+struct JpegComp {
+    id: u8,
+    h: u32,
+    v: u32,
+    qt: usize,
+    dc_tbl: usize,
+    ac_tbl: usize,
+}
+
+// Decode a baseline DCT JPEG (SOF0) into RGBA8 pixels inside caller-owned out_rgba.
+func DecodeJpeg(data: []u8, out_rgba: []mut u8) -> JpegDecodeResult ! ImageErr {
+    if !probeIsJpeg(data) {
+        fail ImageErr.BadMagic
+    }
+    var quants: [4][64]u16
+    var hasQuant: [4]bool
+    var dcTables: [4]JpegHuffDec
+    var acTables: [4]JpegHuffDec
+    var hasAnyDht = false
+    var width: u32
+    var height: u32
+    var numComps: usize
+    var comps: [4]JpegComp
+    var hasSof = false
+    var hasAdobe = false
+    var adobeTransform: u8
+    var hasJfif = false
+    var restartInterval: u32
+    var pos: usize = 2
+    var scanStart: usize
+    var foundSos = false
+    while pos < data.len {
+        if data[pos] != 0xff {
+            fail ImageErr.BadHeader
+        }
+        while pos < data.len && data[pos] == 0xff {
+            pos += 1
+        }
+        if pos >= data.len {
+            fail ImageErr.Truncated
+        }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8) {
+            continue
+        }
+        if marker == 0xd9 {
+            break
+        }
+        if data.len - pos < 2 {
+            fail ImageErr.Truncated
+        }
+        let segLen = readU16BE(data, pos) as usize
+        if segLen < 2 || segLen > data.len - pos {
+            fail ImageErr.Truncated
+        }
+        let bodyStart = pos + 2
+        let bodyEnd = pos + segLen
+        if marker == 0xdb {
+            // DQT
+            var qp = bodyStart
+            while qp < bodyEnd {
+                let pqTq = data[qp]
+                qp += 1
+                let pq = pqTq >> 4
+                let tq = (pqTq & 0x0f) as usize
+                if pq > 1 || tq > 3 {
+                    fail ImageErr.BadHeader
+                }
+                let qBytes: usize = if pq == 0 {
+                    64
+                } else {
+                    128
+                }
+                if qBytes > bodyEnd - qp {
+                    fail ImageErr.Truncated
+                }
+                var qi: usize
+                while qi < 64 {
+                    let nat = JpegZigzag[qi] as usize
+                    let val: u16 = if pq == 0 {
+                        data[qp + qi] as u16
+                    } else {
+                        readU16BE(data, qp + qi * 2)
+                    }
+                    if val == 0 {
+                        fail ImageErr.BadHeader
+                    }
+                    quants[tq][nat] = val
+                    qi += 1
+                }
+                hasQuant[tq] = true
+                qp += qBytes
+            }
+        } else if marker == 0xc4 {
+            // DHT
+            hasAnyDht = true
+            var hp = bodyStart
+            while hp < bodyEnd {
+                if bodyEnd - hp < 17 {
+                    fail ImageErr.Truncated
+                }
+                let tcTh = data[hp]
+                hp += 1
+                let tc = tcTh >> 4
+                let th = (tcTh & 0x0f) as usize
+                if tc > 1 || th > 3 {
+                    fail ImageErr.BadHeader
+                }
+                var cntSum: usize
+                var ci: usize
+                while ci < 16 {
+                    cntSum += data[hp + ci] as usize
+                    ci += 1
+                }
+                if cntSum > bodyEnd - hp - 16 {
+                    fail ImageErr.Truncated
+                }
+                if tc == 0 {
+                    jpegBuildHuffDec(data[hp..(hp + 16)], data[(hp + 16)..(hp + 16 + cntSum)], cntSum, &mut dcTables[th])?
+                } else {
+                    jpegBuildHuffDec(data[hp..(hp + 16)], data[(hp + 16)..(hp + 16 + cntSum)], cntSum, &mut acTables[th])?
+                }
+                hp += 16 + cntSum
+            }
+        } else if marker == 0xdd {
+            // DRI
+            if segLen != 4 {
+                fail ImageErr.BadHeader
+            }
+            restartInterval = readU16BE(data, bodyStart) as u32
+        } else if marker == 0xe0 {
+            if bodyEnd - bodyStart >= 5 && data[bodyStart] == 0x4a && data[bodyStart + 1] == 0x46 && data[bodyStart + 2] == 0x49 && data[bodyStart + 3] == 0x46 && data[bodyStart + 4] == 0x00 {
+                hasJfif = true
+            }
+        } else if marker == 0xee {
+            if bodyEnd - bodyStart >= 12 && data[bodyStart] == 0x41 && data[bodyStart + 1] == 0x64 && data[bodyStart + 2] == 0x6f && data[bodyStart + 3] == 0x62 && data[bodyStart + 4] == 0x65 {
+                hasAdobe = true
+                adobeTransform = data[bodyStart + 11]
+            }
+        } else if marker == 0xc0 {
+            // SOF0 baseline DCT
+            if hasSof {
+                fail ImageErr.BadHeader
+            }
+            if segLen < 8 {
+                fail ImageErr.BadHeader
+            }
+            let precision = data[bodyStart]
+            if precision != 8 {
+                fail ImageErr.Unsupported
+            }
+            height = readU16BE(data, bodyStart + 1) as u32
+            width = readU16BE(data, bodyStart + 3) as u32
+            let _px = CheckDimensions(width, height)?
+            numComps = data[bodyStart + 5] as usize
+            if numComps != 1 && numComps != 3 {
+                fail ImageErr.Unsupported
+            }
+            if bodyEnd - bodyStart < 6 + numComps * 3 {
+                fail ImageErr.BadHeader
+            }
+            var ci: usize
+            while ci < numComps {
+                let id = data[bodyStart + 6 + ci * 3]
+                let hv = data[bodyStart + 7 + ci * 3]
+                let h = (hv >> 4) as u32
+                let v = (hv & 0x0f) as u32
+                let qt = data[bodyStart + 8 + ci * 3] as usize
+                if h < 1 || h > 2 || v < 1 || v > 2 || qt > 3 {
+                    fail ImageErr.Unsupported
+                }
+                comps[ci] = JpegComp.{ id: id, h: h, v: v, qt: qt, dc_tbl: 0, ac_tbl: 0 }
+                ci += 1
+            }
+            hasSof = true
+        } else if (marker >= 0xc1 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xcf) || marker == 0xf7 {
+            fail ImageErr.Unsupported
+        } else if marker == 0xda {
+            // SOS
+            if !hasSof {
+                fail ImageErr.BadHeader
+            }
+            if bodyEnd - bodyStart < 1 {
+                fail ImageErr.BadHeader
+            }
+            let ns = data[bodyStart] as usize
+            if ns != numComps || bodyEnd - bodyStart != 4 + ns * 2 {
+                fail ImageErr.Unsupported
+            }
+            var prevCompIdx: i32 = -1
+            var si: usize
+            while si < ns {
+                let cid = data[bodyStart + 1 + si * 2]
+                let tdTa = data[bodyStart + 2 + si * 2]
+                let td = (tdTa >> 4) as usize
+                let ta = (tdTa & 0x0f) as usize
+                if td > 3 || ta > 3 {
+                    fail ImageErr.BadHeader
+                }
+                var found = false
+                var ci: usize
+                while ci < numComps {
+                    if comps[ci].id == cid {
+                        if (ci as i32) <= prevCompIdx {
+                            fail ImageErr.BadHeader
+                        }
+                        prevCompIdx = ci as i32
+                        comps[ci].dc_tbl = td
+                        comps[ci].ac_tbl = ta
+                        found = true
+                        break
+                    }
+                    ci += 1
+                }
+                if !found {
+                    fail ImageErr.BadHeader
+                }
+                si += 1
+            }
+            // Baseline DCT (SOF0) requires Ss=0, Se=63, Ah=0, Al=0 (ITU-T T.81 Annex B.2.3).
+            let ss = data[bodyStart + 1 + ns * 2]
+            let se = data[bodyStart + 2 + ns * 2]
+            let ahAl = data[bodyStart + 3 + ns * 2]
+            if ss != 0 || se != 63 || ahAl != 0 {
+                fail ImageErr.Unsupported
+            }
+            scanStart = bodyEnd
+            foundSos = true
+            break
+        }
+        pos = bodyEnd
+    }
+    if !hasSof || !foundSos {
+        fail ImageErr.BadHeader
+    }
+    let pixels = (width as u64) * (height as u64)
+    let outNeed = (pixels as usize) * 4
+    if out_rgba.len < outNeed {
+        fail ImageErr.Short
+    }
+    // Load standard Annex K.3.3 Huffman tables if file omitted DHT (MJPEG).
+    if !hasAnyDht {
+        jpegBuildHuffDec(JpegDcLumaCounts[..], JpegDcSymbols[..], 12, &mut dcTables[0])?
+        jpegBuildHuffDec(JpegDcChromaCounts[..], JpegDcSymbols[..], 12, &mut dcTables[1])?
+        jpegBuildHuffDec(JpegAcLumaCounts[..], JpegAcLumaSymbols[..], 162, &mut acTables[0])?
+        jpegBuildHuffDec(JpegAcChromaCounts[..], JpegAcChromaSymbols[..], 162, &mut acTables[1])?
+    }
+    var maxH: u32 = 1
+    var maxV: u32 = 1
+    var ci: usize
+    while ci < numComps {
+        if !hasQuant[comps[ci].qt] {
+            fail ImageErr.BadHeader
+        }
+        if comps[ci].h > maxH {
+            maxH = comps[ci].h
+        }
+        if comps[ci].v > maxV {
+            maxV = comps[ci].v
+        }
+        ci += 1
+    }
+    if numComps == 1 {
+        maxH = 1
+        maxV = 1
+        comps[0].h = 1
+        comps[0].v = 1
+    }
+    let isRgb = numComps == 3 && !hasJfif && ((hasAdobe && adobeTransform == 0) || (comps[0].id == 0x52 && comps[1].id == 0x47 && comps[2].id == 0x42))
+    let mcuW = 8 * maxH
+    let mcuH = 8 * maxV
+    let mcusX = (width + mcuW - 1) / mcuW
+    let mcusY = (height + mcuH - 1) / mcuH
+    var cosTab: [64]f64
+    jpegBuildCosTable(cosTab[..])
+    var br = JpegBitReader.{ data: data, pos: scanStart, acc: 0, bits: 0, eof: false }
+    var prevDc: [4]i32
+    var mcuCount: u32
+    var rstIdx: u8
+    var blkSamples: [64]u8
+    // Max sampling factor is 2x2, so 16x16 per component buffer suffices.
+    var compBuf: [4][256]u8
+    var my: u32
+    while my < mcusY {
+        var mx: u32
+        while mx < mcusX {
+            if restartInterval > 0 && mcuCount > 0 && (mcuCount % restartInterval) == 0 {
+                jpegSkipToNextRestart(&mut br, rstIdx)?
+                rstIdx = (rstIdx + 1) & 7
+                prevDc[0] = 0
+                prevDc[1] = 0
+                prevDc[2] = 0
+                prevDc[3] = 0
+            }
+            var c: usize
+            while c < numComps {
+                let ch = comps[c].h
+                let cv = comps[c].v
+                let cw = ch * 8
+                var by: u32
+                while by < cv {
+                    var bx: u32
+                    while bx < ch {
+                        jpegDecodeBlock(&mut br, &dcTables[comps[c].dc_tbl], &acTables[comps[c].ac_tbl], quants[comps[c].qt][..], cosTab[..], &mut prevDc[c], blkSamples[..])?
+                        var py: u32
+                        while py < 8 {
+                            var px: u32
+                            while px < 8 {
+                                let dstIdx = ((by * 8 + py) * cw + (bx * 8 + px)) as usize
+                                compBuf[c][dstIdx] = blkSamples[(py * 8 + px) as usize]
+                                px += 1
+                            }
+                            py += 1
+                        }
+                        bx += 1
+                    }
+                    by += 1
+                }
+                c += 1
+            }
+            // Write MCU pixels to RGBA8 output with chroma upsampling.
+            var py: u32
+            while py < mcuH {
+                let gy = my * mcuH + py
+                if gy >= height {
+                    break
+                }
+                var px: u32
+                while px < mcuW {
+                    let gx = mx * mcuW + px
+                    if gx >= width {
+                        break
+                    }
+                    let outOff = (((gy as usize) * (width as usize)) + (gx as usize)) * 4
+                    if numComps == 1 {
+                        let lv = compBuf[0][(py * mcuW + px) as usize]
+                        out_rgba[outOff] = lv
+                        out_rgba[outOff + 1] = lv
+                        out_rgba[outOff + 2] = lv
+                        out_rgba[outOff + 3] = 255
+                    } else {
+                        let c0x = (px * comps[0].h) / maxH
+                        let c0y = (py * comps[0].v) / maxV
+                        let c1x = (px * comps[1].h) / maxH
+                        let c1y = (py * comps[1].v) / maxV
+                        let c2x = (px * comps[2].h) / maxH
+                        let c2y = (py * comps[2].v) / maxV
+                        let v0 = compBuf[0][(c0y * comps[0].h * 8 + c0x) as usize]
+                        let v1 = compBuf[1][(c1y * comps[1].h * 8 + c1x) as usize]
+                        let v2 = compBuf[2][(c2y * comps[2].h * 8 + c2x) as usize]
+                        if isRgb {
+                            out_rgba[outOff] = v0
+                            out_rgba[outOff + 1] = v1
+                            out_rgba[outOff + 2] = v2
+                        } else {
+                            let yv = v0 as f64
+                            let cb = (v1 as f64) - 128.0
+                            let cr = (v2 as f64) - 128.0
+                            out_rgba[outOff] = jpegClampU8(yv + 1.402 * cr)
+                            out_rgba[outOff + 1] = jpegClampU8(yv - 0.344136 * cb - 0.714136 * cr)
+                            out_rgba[outOff + 2] = jpegClampU8(yv + 1.772 * cb)
+                        }
+                        out_rgba[outOff + 3] = 255
+                    }
+                    px += 1
+                }
+                py += 1
+            }
+            mcuCount += 1
+            mx += 1
+        }
+        my += 1
+    }
+    // Require EOI (0xFF 0xD9) immediately after final scan entropy pad bits (ITU-T T.81 §F.1.2.3).
+    if br.bits >= 8 {
+        fail ImageErr.BadData
+    }
+    while br.pos < data.len && data[br.pos] == 0xff {
+        if br.pos + 1 >= data.len {
+            fail ImageErr.Truncated
+        }
+        let next = data[br.pos + 1]
+        if next == 0xff {
+            br.pos += 1
+            continue
+        }
+        if next == 0xd9 {
+            return JpegDecodeResult.{ width: width, height: height, components: numComps as u8, bytes_written: outNeed }
+        }
+        fail ImageErr.BadData
+    }
+    fail ImageErr.Truncated
+}

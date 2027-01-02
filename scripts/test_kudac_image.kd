@@ -1,0 +1,425 @@
+#!/usr/bin/env -S kuda run
+
+// Differential oracle & integration test suite for std.image.
+// Run with the compiled standalone compiler:
+//   dist/kuda run scripts/test_kudac_image.kd [path-to-kuda]
+//
+// Verifies:
+//   1. Kuda-encoded GIF (still + animated), JPEG (q=90, 4:4:4 & 4:2:0), and
+//      WebP VP8L lossless probed & decoded by /usr/bin/ffprobe + /usr/bin/ffmpeg.
+//      - WebP lossless: 0 pixel diff (bit-exact)
+//      - JPEG q=90: PSNR >= 32 dB
+//      - GIF: valid frame count & dimensions
+//   2. /usr/bin/ffmpeg-encoded baseline JPEG (4:4:4 & 4:2:0), GIF, and
+//      WebP lossless decoded cleanly by std.image!
+import (
+    std.image as img
+    std.math as sm
+)
+
+const (
+    TestW: u32 = 64
+    TestH: u32 = 64
+    TestPixels: usize = 4096
+    TestRgbaLen: usize = 16384
+)
+
+var pool: [16384]u8
+
+var poolUsed: usize
+
+var outBuf: [65536]u8
+
+var outLen: usize
+
+func cat(a: str, b: str) -> str {
+    let start = poolUsed
+    assert(a.len + b.len <= pool.len - start)
+    for i, c in a {
+        pool[start + i] = c
+    }
+    for i, c in b {
+        pool[start + a.len + i] = c
+    }
+    poolUsed = start + a.len + b.len
+    return pool[start..poolUsed].as_str()
+}
+
+func runCmd(bin: str, args: []str) -> i32 uses /proc:exec {
+    outLen = 0
+    let r = proc.run(bin, args, b"", outBuf[..], &mut outLen, 60000)
+    if r.err != 0 {
+        return -r.err
+    }
+    return r.val
+}
+
+func outText() -> str {
+    return outBuf[0..outLen].as_str()
+}
+
+func contains(hay: str, needle: str) -> bool {
+    var i: usize
+    while i + needle.len <= hay.len {
+        if hay[i..(i + needle.len)] == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+func makeSmoothRgba(buf: []mut u8, w: u32, h: u32, phase: u32) {
+    let dx = w - 1
+    let dy = h - 1
+    var y: u32
+    while y < h {
+        var x: u32
+        while x < w {
+            let off = (((y as usize) * (w as usize)) + (x as usize)) * 4
+            let r = (x * 200) / dx + (phase % 50)
+            let g = (y * 200) / dy + ((phase / 2) % 50)
+            let b = ((x + y) * 180) / (dx + dy) + 30
+            buf[off] = (if r > 255 {
+                255
+            } else {
+                r
+            }
+            ) as u8
+            buf[off + 1] = (if g > 255 {
+                255
+            } else {
+                g
+            }
+            ) as u8
+            buf[off + 2] = (if b > 255 {
+                255
+            } else {
+                b
+            }
+            ) as u8
+            buf[off + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+}
+
+func computePsnrRgb(a: []u8, b: []u8, pixels: usize) -> f64 {
+    var mse: f64
+    var i: usize
+    while i < pixels {
+        let off = i * 4
+        var c: usize
+        while c < 3 {
+            let d = (a[off + c] as f64) - (b[off + c] as f64)
+            mse += d * d
+            c += 1
+        }
+        i += 1
+    }
+    mse /= ((pixels * 3) as f64)
+    if mse == 0.0 {
+        return 99.0
+    }
+    return 10.0 * sm.Log10F64((255.0 * 255.0) / mse)
+}
+
+func maxPixelDiffRgba(a: []u8, b: []u8, bytes: usize) -> u32 {
+    var mx: u32
+    var i: usize
+    while i < bytes {
+        let av = a[i] as i32
+        let bv = b[i] as i32
+        let diff = (if av > bv {
+            av - bv
+        } else {
+            bv - av
+        }
+        ) as u32
+        if diff > mx {
+            mx = diff
+        }
+        i += 1
+    }
+    return mx
+}
+
+func writeFileChecked(path: str, data: []u8) uses /fs:rw {
+    let r = fs.write_file(path, data)
+    assert(r.err == 0)
+}
+
+func readFileChecked(path: str, dst: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path)
+    assert(fd.err == 0)
+    var total: usize
+    while total < dst.len {
+        let rd = fs.pread(fd.val, total as u64, dst[total..dst.len])
+        assert(rd.err == 0)
+        if rd.val == 0 {
+            break
+        }
+        total += rd.val
+    }
+    fs.close(fd.val)
+    return total
+}
+
+func main() -> i32 uses /io/stdout:wo, /fs:rw, /proc:exec {
+    var src: [16384]u8
+    makeSmoothRgba(src[..], TestW, TestH, 12)
+    // Put an 8-row solid band at top (even height for clean 4:2:0 chroma & VP8L RLE).
+    var row: usize
+    while row < 8 {
+        var col: usize
+        while col < 64 {
+            let off = (row * 64 + col) * 4
+            src[off] = 20
+            src[off + 1] = 180
+            src[off + 2] = 90
+            src[off + 3] = 255
+            col += 1
+        }
+        row += 1
+    }
+    var enc: [131072]u8
+    var dec: [16384]u8
+    var rawBack: [16384]u8
+    var scratch: [163840]u32
+    // Always run pure-Kuda roundtrips first (no external binary required).
+    var srcAlpha: [16384]u8
+    var ai: usize
+    while ai < TestRgbaLen {
+        srcAlpha[ai] = src[ai]
+        ai += 1
+    }
+    srcAlpha[3] = 128
+    srcAlpha[7] = 0
+    srcAlpha[11] = 200
+    let waLen = match img.EncodeWebpLossless(srcAlpha[..], TestW, TestH, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(waLen > 20)
+    let waDec = match img.DecodeWebp(enc[0..waLen], dec[..], scratch[..]) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeWebp alpha failed")
+            return 1
+        },
+    }
+    assert(waDec.width == TestW && waDec.height == TestH && waDec.has_alpha)
+    let waDiff = maxPixelDiffRgba(srcAlpha[..], dec[..], TestRgbaLen)
+    println("kuda webp alpha roundtrip max_pixel_diff={}", waDiff)
+    assert(waDiff == 0)
+    let j444Len = match img.EncodeJpeg(src[..], TestW, TestH, 90, img.JpegSubsampling.S444, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(j444Len > 100)
+    let _kjd444 = match img.DecodeJpeg(enc[0..j444Len], dec[..]) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeJpeg 444 failed")
+            return 1
+        },
+    }
+    let psnrKuda444 = computePsnrRgb(src[..], dec[..], TestPixels)
+    assert(psnrKuda444 >= 32.0)
+    let j420Len = match img.EncodeJpeg(src[..], TestW, TestH, 90, img.JpegSubsampling.S420, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(j420Len > 100)
+    let _kjd420 = match img.DecodeJpeg(enc[0..j420Len], dec[..]) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeJpeg 420 failed")
+            return 1
+        },
+    }
+    let psnrKuda420 = computePsnrRgb(src[..], dec[..], TestPixels)
+    assert(psnrKuda420 >= 32.0)
+    var gifOut: [49152]u8
+    let gifLen = match img.EncodeGif(src[..], TestW, TestH, true, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(gifLen > 50)
+    let gdRes = match img.DecodeGif(enc[0..gifLen], gifOut[0..TestRgbaLen], 1) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeGif still failed")
+            return 1
+        },
+    }
+    assert(gdRes.width == TestW && gdRes.height == TestH && gdRes.frame_count == 1)
+    var animSrc: [49152]u8
+    makeSmoothRgba(animSrc[0..16384], TestW, TestH, 0)
+    makeSmoothRgba(animSrc[16384..32768], TestW, TestH, 25)
+    makeSmoothRgba(animSrc[32768..49152], TestW, TestH, 50)
+    let animLen = match img.EncodeGifAnim(animSrc[..], 3, TestW, TestH, 10, 0, true, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(animLen > 100)
+    let gaRes = match img.DecodeGif(enc[0..animLen], gifOut[..], 3) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeGif anim failed")
+            return 1
+        },
+    }
+    assert(gaRes.width == TestW && gaRes.height == TestH && gaRes.frame_count == 3 && gaRes.delay_cs == 10)
+    // Skip external oracle checks only when ffmpeg/ffprobe are unavailable.
+    if !fs.exists("/usr/bin/ffmpeg") || !fs.exists("/usr/bin/ffprobe") {
+        println("SKIP ffmpeg/ffprobe differential oracle: binaries absent")
+        println("test_kudac_image: PURE-KUDA PASSED")
+        return 0
+    }
+    var pidBuf: [24]u8
+    let pidStr = format(pidBuf[..], "{}", os.pid()) ?? "0"
+    let dir = cat("/tmp/kuda-std-image-oracle-", pidStr)
+    let _mk = runCmd("/bin/mkdir", ["-p", dir])
+    let srcPath = cat(dir, "/src.rgba")
+    writeFileChecked(srcPath, src[..])
+    // 1. Kuda-encoded WebP lossless -> ffprobe + ffmpeg decode (expect 0 pixel diff)
+    let webpLen = match img.EncodeWebpLossless(src[..], TestW, TestH, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(webpLen > 20)
+    let kWebp = cat(dir, "/kuda.webp")
+    let kWebpRaw = cat(dir, "/kuda_webp.rgba")
+    writeFileChecked(kWebp, enc[0..webpLen])
+    var rc = runCmd("/usr/bin/ffprobe", ["-v", "error", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0", kWebp])
+    assert(rc == 0)
+    println("ffprobe kuda.webp: {}", outText())
+    assert(contains(outText(), "webp,64,64"))
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-i", kWebp, "-f", "rawvideo", "-pix_fmt", "rgba", kWebpRaw])
+    assert(rc == 0)
+    let rawWebpLen = readFileChecked(kWebpRaw, rawBack[..])
+    assert(rawWebpLen == TestRgbaLen)
+    let webpMaxDiff = maxPixelDiffRgba(src[..], rawBack[..], TestRgbaLen)
+    println("ffmpeg decode kuda.webp max_pixel_diff={}", webpMaxDiff)
+    assert(webpMaxDiff == 0)
+    // 2. Kuda-encoded JPEG (q=90, 4:4:4 & 4:2:0) -> ffprobe + ffmpeg decode (PSNR >= 32 dB)
+    let j444OutLen = match img.EncodeJpeg(src[..], TestW, TestH, 90, img.JpegSubsampling.S444, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    let kJ444 = cat(dir, "/kuda_444.jpg")
+    let kJ444Raw = cat(dir, "/kuda_444.rgba")
+    writeFileChecked(kJ444, enc[0..j444OutLen])
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-i", kJ444, "-f", "rawvideo", "-pix_fmt", "rgba", kJ444Raw])
+    assert(rc == 0)
+    assert(readFileChecked(kJ444Raw, rawBack[..]) == TestRgbaLen)
+    let psnrFfmpeg444 = computePsnrRgb(src[..], rawBack[..], TestPixels)
+    println("kuda jpeg 4:4:4 q=90 bytes={} ffmpeg_psnr={} kuda_psnr={}", j444OutLen, psnrFfmpeg444, psnrKuda444)
+    assert(psnrFfmpeg444 >= 32.0)
+    let j420OutLen = match img.EncodeJpeg(src[..], TestW, TestH, 90, img.JpegSubsampling.S420, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    let kJ420 = cat(dir, "/kuda_420.jpg")
+    let kJ420Raw = cat(dir, "/kuda_420.rgba")
+    writeFileChecked(kJ420, enc[0..j420OutLen])
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-i", kJ420, "-f", "rawvideo", "-pix_fmt", "rgba", kJ420Raw])
+    assert(rc == 0)
+    assert(readFileChecked(kJ420Raw, rawBack[..]) == TestRgbaLen)
+    let psnrFfmpeg420 = computePsnrRgb(src[..], rawBack[..], TestPixels)
+    println("kuda jpeg 4:2:0 q=90 bytes={} ffmpeg_psnr={} kuda_psnr={}", j420OutLen, psnrFfmpeg420, psnrKuda420)
+    assert(psnrFfmpeg420 >= 32.0)
+    // 3. Kuda-encoded GIF (still + animated) -> ffprobe
+    let gifOutLen = match img.EncodeGif(src[..], TestW, TestH, true, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    let kGif = cat(dir, "/kuda.gif")
+    writeFileChecked(kGif, enc[0..gifOutLen])
+    rc = runCmd("/usr/bin/ffprobe", ["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames", "-of", "csv=p=0", kGif])
+    assert(rc == 0)
+    println("ffprobe kuda.gif: {}", outText())
+    assert(contains(outText(), "gif,64,64,1"))
+    let animOutLen = match img.EncodeGifAnim(animSrc[..], 3, TestW, TestH, 10, 0, true, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    let kAnimGif = cat(dir, "/kuda_anim.gif")
+    writeFileChecked(kAnimGif, enc[0..animOutLen])
+    rc = runCmd("/usr/bin/ffprobe", ["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames", "-of", "csv=p=0", kAnimGif])
+    assert(rc == 0)
+    println("ffprobe kuda_anim.gif: {}", outText())
+    assert(contains(outText(), "gif,64,64,3"))
+    // 4. ffmpeg-encoded baseline JPEG (4:4:4 & 4:2:0), GIF, and WebP lossless -> std.image decode
+    let fJ444 = cat(dir, "/ff_444.jpg")
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", srcPath, "-c:v", "mjpeg", "-pix_fmt", "yuvj444p", "-q:v", "2", fJ444])
+    assert(rc == 0)
+    let fj444Len = readFileChecked(fJ444, enc[..])
+    let fj444Res = match img.DecodeJpeg(enc[0..fj444Len], dec[..]) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeJpeg ffmpeg 4:4:4 failed")
+            return 1
+        },
+    }
+    assert(fj444Res.width == TestW && fj444Res.height == TestH)
+    let fj444Psnr = computePsnrRgb(src[..], dec[..], TestPixels)
+    println("kuda decode ffmpeg 4:4:4 psnr={}", fj444Psnr)
+    assert(fj444Psnr >= 32.0)
+    let fJ420 = cat(dir, "/ff_420.jpg")
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", srcPath, "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "2", fJ420])
+    assert(rc == 0)
+    let fj420Len = readFileChecked(fJ420, enc[..])
+    let fj420Res = match img.DecodeJpeg(enc[0..fj420Len], dec[..]) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeJpeg ffmpeg 4:2:0 failed")
+            return 1
+        },
+    }
+    assert(fj420Res.width == TestW && fj420Res.height == TestH)
+    let fj420Psnr = computePsnrRgb(src[..], dec[..], TestPixels)
+    println("kuda decode ffmpeg 4:2:0 psnr={}", fj420Psnr)
+    assert(fj420Psnr >= 32.0)
+    let fGif = cat(dir, "/ff.gif")
+    rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", srcPath, "-c:v", "gif", fGif])
+    assert(rc == 0)
+    let fgifLen = readFileChecked(fGif, enc[..])
+    let fgifRes = match img.DecodeGif(enc[0..fgifLen], dec[..], 1) {
+        Result.Ok(r) => r,
+        _ => {
+            println("DecodeGif ffmpeg gif failed")
+            return 1
+        },
+    }
+    assert(fgifRes.width == TestW && fgifRes.height == TestH && fgifRes.frame_count == 1)
+    let fgifPsnr = computePsnrRgb(src[..], dec[..], TestPixels)
+    println("kuda decode ffmpeg gif psnr={}", fgifPsnr)
+    assert(fgifPsnr >= 18.0)
+    // Check explicitly whether host ffmpeg ships the libwebp encoder (exact encoder-name column).
+    let hasWebpEnc = runCmd("/usr/bin/ffmpeg", ["-hide_banner", "-encoders"]) == 0 && contains(outText(), " libwebp  ")
+    if hasWebpEnc {
+        let fWebp = cat(dir, "/ff.webp")
+        rc = runCmd("/usr/bin/ffmpeg", ["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", srcPath, "-c:v", "libwebp", "-lossless", "1", fWebp])
+        assert(rc == 0)
+        let fwebpLen = readFileChecked(fWebp, enc[..])
+        let fwebpRes = match img.DecodeWebp(enc[0..fwebpLen], dec[..], scratch[..]) {
+            Result.Ok(r) => r,
+            _ => {
+                println("DecodeWebp ffmpeg libwebp lossless failed")
+                return 1
+            },
+        }
+        assert(fwebpRes.width == TestW && fwebpRes.height == TestH)
+        let fwebpDiff = maxPixelDiffRgba(src[..], dec[..], TestRgbaLen)
+        println("kuda decode ffmpeg libwebp lossless max_pixel_diff={}", fwebpDiff)
+        assert(fwebpDiff == 0)
+    } else {
+        println("note: libwebp encoder unavailable in host ffmpeg")
+    }
+    let _rm = runCmd("/bin/rm", ["-rf", dir])
+    println("test_kudac_image: ALL PASSED")
+    return 0
+}

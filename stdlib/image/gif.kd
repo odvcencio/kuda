@@ -1,0 +1,1406 @@
+// std.image — GIF89a LZW encoder/decoder, median-cut quantizer, Floyd-Steinberg
+// dithering, and animated GIF writer.
+// Ported from alecharmon/smear libs/gif (MIT License), zero-alloc caller-owned buffers.
+pkg std.image
+
+const (
+    GifLzwEmpty: u32 = 0xffffffff
+    GifLzwSlots: usize = 8192
+    GifMaxCode: usize = 4096
+    GifHistBins: usize = 16
+    GifHistSize: usize = 4096
+    GifMaxDitherWidth: usize = 4096
+)
+
+@derive(Eq, Debug)
+struct GifDecodeResult {
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    bytes_written: usize,
+    delay_cs: u16,
+}
+
+struct GifWriter {
+    out: []mut u8,
+    pos: usize,
+}
+
+func gifPutByte(w: &mut GifWriter, b: u8) -> void ! ImageErr {
+    if w.pos >= w.out.len {
+        fail ImageErr.Short
+    }
+    w.out[w.pos] = b
+    w.pos += 1
+}
+
+func gifPutU16LE(w: &mut GifWriter, v: u16) -> void ! ImageErr {
+    if w.out.len - w.pos < 2 {
+        fail ImageErr.Short
+    }
+    w.out[w.pos] = (v & 0xff) as u8
+    w.out[w.pos + 1] = ((v >> 8) & 0xff) as u8
+    w.pos += 2
+}
+
+struct GifLzwEncoder {
+    w: &mut GifWriter,
+    acc: u64,
+    bits: u32,
+    sub: [255]u8,
+    sub_len: usize,
+}
+
+func gifLzwFlushSub(e: &mut GifLzwEncoder) -> void ! ImageErr {
+    if e.sub_len == 0 {
+        return
+    }
+    gifPutByte(e.w, e.sub_len as u8)?
+    if e.w.out.len - e.w.pos < e.sub_len {
+        fail ImageErr.Short
+    }
+    var i: usize
+    while i < e.sub_len {
+        e.w.out[e.w.pos + i] = e.sub[i]
+        i += 1
+    }
+    e.w.pos += e.sub_len
+    e.sub_len = 0
+}
+
+func gifLzwPutByte(e: &mut GifLzwEncoder, b: u8) -> void ! ImageErr {
+    e.sub[e.sub_len] = b
+    e.sub_len += 1
+    if e.sub_len == 255 {
+        gifLzwFlushSub(e)?
+    }
+}
+
+func gifLzwEmit(e: &mut GifLzwEncoder, code: u32, width: u32) -> void ! ImageErr {
+    e.acc |= ((code as u64) << (e.bits as u64))
+    e.bits += width
+    while e.bits >= 8 {
+        gifLzwPutByte(e, (e.acc & 0xff) as u8)?
+        e.acc >>= 8
+        e.bits -= 8
+    }
+}
+
+func gifLzwFinish(e: &mut GifLzwEncoder) -> void ! ImageErr {
+    if e.bits > 0 {
+        gifLzwPutByte(e, (e.acc & 0xff) as u8)?
+        e.acc = 0
+        e.bits = 0
+    }
+    gifLzwFlushSub(e)?
+    gifPutByte(e.w, 0)?
+}
+
+func gifLzwFind(table: []u32, code: u32, sym: u32) -> u32 {
+    let key: u32 = (code << 8) | sym
+    // Knuth multiplicative hash into 8192 slots.
+    var slot: usize = (((key * 2654435761u32) >> 19) & 8191u32) as usize
+    var probes: usize
+    while probes < GifLzwSlots {
+        let v = table[slot]
+        if v == GifLzwEmpty {
+            return (4096 + slot) as u32
+        }
+        if (v >> 12) == key {
+            return v & 4095u32
+        }
+        slot = (slot + 1) & 8191
+        probes += 1
+    }
+    return 4096u32
+}
+
+func gifLzwClearTable(table: []mut u32) {
+    var i: usize
+    while i < GifLzwSlots {
+        table[i] = GifLzwEmpty
+        i += 1
+    }
+}
+
+func gifCompressIndices(w: &mut GifWriter, indices: []u8, minCodeSize: u32) -> void ! ImageErr {
+    var mcs = minCodeSize
+    if mcs < 2 {
+        mcs = 2
+    }
+    if mcs > 8 {
+        mcs = 8
+    }
+    gifPutByte(w, mcs as u8)?
+    if indices.len == 0 {
+        gifPutByte(w, 0)?
+        return
+    }
+    var table: [8192]u32
+    gifLzwClearTable(table[..])
+    let clearCode: u32 = 1u32 << mcs
+    let eoiCode: u32 = clearCode + 1
+    let firstCode: u32 = clearCode + 2
+    var nextCode: u32 = firstCode
+    var codeWidth: u32 = mcs + 1
+    var enc = GifLzwEncoder.{ w: w, acc: 0, bits: 0, sub_len: 0 }
+    gifLzwEmit(&mut enc, clearCode, codeWidth)?
+    var cur: u32 = indices[0] as u32
+    var i: usize = 1
+    while i < indices.len {
+        let sym: u32 = indices[i] as u32
+        let found = gifLzwFind(table[..], cur, sym)
+        if found < 4096 {
+            cur = found
+        } else {
+            gifLzwEmit(&mut enc, cur, codeWidth)?
+            if nextCode < 4096 {
+                let slot = (found - 4096) as usize
+                table[slot] = (((cur << 8) | sym) << 12) | nextCode
+                if nextCode == (1u32 << codeWidth) && codeWidth < 12 {
+                    codeWidth += 1
+                }
+                nextCode += 1
+            } else {
+                gifLzwEmit(&mut enc, clearCode, codeWidth)?
+                gifLzwClearTable(table[..])
+                nextCode = firstCode
+                codeWidth = mcs + 1
+            }
+            cur = sym
+        }
+        i += 1
+    }
+    gifLzwEmit(&mut enc, cur, codeWidth)?
+    if nextCode < 4096 && nextCode == (1u32 << codeWidth) && codeWidth < 12 {
+        codeWidth += 1
+    }
+    gifLzwEmit(&mut enc, eoiCode, codeWidth)?
+    gifLzwFinish(&mut enc)?
+}
+
+func gifClampI32ToU8(v: i32) -> u8 {
+    if v <= 0 {
+        return 0
+    }
+    if v >= 255 {
+        return 255
+    }
+    return v as u8
+}
+
+func gifPaletteDistSq(r: i32, g: i32, b: i32, pr: u8, pg: u8, pb: u8) -> i32 {
+    let dr = r - (pr as i32)
+    let dg = g - (pg as i32)
+    let db = b - (pb as i32)
+    // Luminance-weighted squared distance (matches perceptual ordering in smear).
+    let dy = (dr * 77 + dg * 150 + db * 29) >> 4
+    return dr * dr + dg * dg + db * db + ((dy * dy) >> 6)
+}
+
+func gifFindNearest(palette: []u8, count: usize, r: i32, g: i32, b: i32) -> u8 {
+    var bestIdx: usize
+    var bestDist: i32 = 0x7fffffff
+    var k: usize
+    while k < count {
+        let base = k * 3
+        let d = gifPaletteDistSq(r, g, b, palette[base], palette[base + 1], palette[base + 2])
+        if d < bestDist {
+            bestDist = d
+            bestIdx = k
+            if d == 0 {
+                break
+            }
+        }
+        k += 1
+    }
+    return bestIdx as u8
+}
+
+struct GifBox {
+    r0: usize,
+    r1: usize,
+    g0: usize,
+    g1: usize,
+    b0: usize,
+    b1: usize,
+    count: u64,
+}
+
+func gifBoxCount(hist: []u32, bx: GifBox) -> u64 {
+    var total: u64
+    var r = bx.r0
+    while r <= bx.r1 {
+        var g = bx.g0
+        while g <= bx.g1 {
+            var b = bx.b0
+            while b <= bx.b1 {
+                total += hist[(r << 8) | (g << 4) | b] as u64
+                b += 1
+            }
+            g += 1
+        }
+        r += 1
+    }
+    return total
+}
+
+func gifBoxShrink(hist: []u32, bx: &mut GifBox) {
+    var r0: usize = 15
+    var r1: usize
+    var g0: usize = 15
+    var g1: usize
+    var b0: usize = 15
+    var b1: usize
+    var total: u64
+    var r = bx.r0
+    while r <= bx.r1 {
+        var g = bx.g0
+        while g <= bx.g1 {
+            var b = bx.b0
+            while b <= bx.b1 {
+                let c = hist[(r << 8) | (g << 4) | b] as u64
+                if c > 0 {
+                    total += c
+                    if r < r0 {
+                        r0 = r
+                    }
+                    if r > r1 {
+                        r1 = r
+                    }
+                    if g < g0 {
+                        g0 = g
+                    }
+                    if g > g1 {
+                        g1 = g
+                    }
+                    if b < b0 {
+                        b0 = b
+                    }
+                    if b > b1 {
+                        b1 = b
+                    }
+                }
+                b += 1
+            }
+            g += 1
+        }
+        r += 1
+    }
+    if total == 0 {
+        bx.count = 0
+        return
+    }
+    bx.r0 = r0
+    bx.r1 = r1
+    bx.g0 = g0
+    bx.g1 = g1
+    bx.b0 = b0
+    bx.b1 = b1
+    bx.count = total
+}
+
+func gifBoxAxisRange(bx: GifBox, axis: usize) -> usize {
+    if axis == 0 {
+        return bx.r1 - bx.r0
+    }
+    if axis == 1 {
+        return bx.g1 - bx.g0
+    }
+    return bx.b1 - bx.b0
+}
+
+func gifBoxAxisSum(hist: []u32, bx: GifBox, axis: usize, plane: usize) -> u64 {
+    var s: u64
+    if axis == 0 {
+        var g = bx.g0
+        while g <= bx.g1 {
+            var b = bx.b0
+            while b <= bx.b1 {
+                s += hist[(plane << 8) | (g << 4) | b] as u64
+                b += 1
+            }
+            g += 1
+        }
+        return s
+    }
+    if axis == 1 {
+        var r = bx.r0
+        while r <= bx.r1 {
+            var b = bx.b0
+            while b <= bx.b1 {
+                s += hist[(r << 8) | (plane << 4) | b] as u64
+                b += 1
+            }
+            r += 1
+        }
+        return s
+    }
+    var r = bx.r0
+    while r <= bx.r1 {
+        var g = bx.g0
+        while g <= bx.g1 {
+            s += hist[(r << 8) | (g << 4) | plane] as u64
+            g += 1
+        }
+        r += 1
+    }
+    return s
+}
+
+func gifBoxMean(hist: []u32, bx: GifBox, out: []mut u8, at: usize) {
+    var sr: u64
+    var sg: u64
+    var sb: u64
+    var total: u64
+    var r = bx.r0
+    while r <= bx.r1 {
+        var g = bx.g0
+        while g <= bx.g1 {
+            var b = bx.b0
+            while b <= bx.b1 {
+                let c = hist[(r << 8) | (g << 4) | b] as u64
+                if c > 0 {
+                    total += c
+                    sr += c * ((r * 16 + 8) as u64)
+                    sg += c * ((g * 16 + 8) as u64)
+                    sb += c * ((b * 16 + 8) as u64)
+                }
+                b += 1
+            }
+            g += 1
+        }
+        r += 1
+    }
+    if total == 0 {
+        out[at] = 0
+        out[at + 1] = 0
+        out[at + 2] = 0
+        return
+    }
+    out[at] = (sr / total) as u8
+    out[at + 1] = (sg / total) as u8
+    out[at + 2] = (sb / total) as u8
+}
+
+// Build up to maxColors RGB entries from RGBA8 frames (ignoring alpha < 128).
+// Returns (paletteCount, hasTransparency).
+func gifBuildPalette(framesRgba: []u8, maxColors: usize, palette: []mut u8) -> (usize, bool) {
+    var hasTrans = false
+    // Try exact palette first (up to maxColors unique opaque colors).
+    var seenKeys: [256]u32
+    var slots: [1024]u32
+    var s: usize
+    while s < 1024 {
+        slots[s] = GifLzwEmpty
+        s += 1
+    }
+    var uniqueCount: usize
+    var exactOk = true
+    var p: usize
+    while p + 4 <= framesRgba.len {
+        if framesRgba[p + 3] < 128 {
+            hasTrans = true
+        } else if exactOk {
+            let key: u32 = ((framesRgba[p] as u32) << 16) | ((framesRgba[p + 1] as u32) << 8) | (framesRgba[p + 2] as u32)
+            var slot: usize = (((key * 2654435761u32) >> 22) & 1023u32) as usize
+            var found = false
+            var probes: usize
+            while probes < 1024 {
+                let v = slots[slot]
+                if v == GifLzwEmpty {
+                    break
+                }
+                if v == key {
+                    found = true
+                    break
+                }
+                slot = (slot + 1) & 1023
+                probes += 1
+            }
+            if !found {
+                if uniqueCount >= maxColors {
+                    exactOk = false
+                } else {
+                    slots[slot] = key
+                    seenKeys[uniqueCount] = key
+                    uniqueCount += 1
+                }
+            }
+        }
+        p += 4
+    }
+    let limit: usize = if hasTrans && maxColors > 255 {
+        255
+    } else {
+        maxColors
+    }
+    if exactOk && uniqueCount > 0 && uniqueCount <= limit {
+        var i: usize
+        while i < uniqueCount {
+            let k = seenKeys[i]
+            palette[i * 3] = ((k >> 16) & 255) as u8
+            palette[i * 3 + 1] = ((k >> 8) & 255) as u8
+            palette[i * 3 + 2] = (k & 255) as u8
+            i += 1
+        }
+        return (uniqueCount, hasTrans)
+    }
+    // Median-cut over 16x16x16 RGB histogram (16 KB) + 2 Lloyd refinement passes.
+    var hist: [4096]u32
+    p = 0
+    while p + 4 <= framesRgba.len {
+        if framesRgba[p + 3] >= 128 {
+            let r = (framesRgba[p] >> 4) as usize
+            let g = (framesRgba[p + 1] >> 4) as usize
+            let b = (framesRgba[p + 2] >> 4) as usize
+            hist[(r << 8) | (g << 4) | b] += 1
+        }
+        p += 4
+    }
+    var boxes: [256]GifBox
+    var boxCount: usize = 1
+    boxes[0] = GifBox.{ r0: 0, r1: 15, g0: 0, g1: 15, b0: 0, b1: 15, count: 0 }
+    gifBoxShrink(hist[..], &mut boxes[0])
+    if boxes[0].count == 0 {
+        palette[0] = 0
+        palette[1] = 0
+        palette[2] = 0
+        return (1, hasTrans)
+    }
+    while boxCount < limit {
+        var bestIdx: usize
+        var bestScore: u64
+        var bestAxis: usize
+        var i: usize
+        while i < boxCount {
+            let rr = gifBoxAxisRange(boxes[i], 0)
+            let gr = gifBoxAxisRange(boxes[i], 1)
+            let br = gifBoxAxisRange(boxes[i], 2)
+            var axis: usize
+            var span = rr
+            if gr > span {
+                axis = 1
+                span = gr
+            }
+            if br > span {
+                axis = 2
+                span = br
+            }
+            if span > 0 {
+                let score = (span as u64) * boxes[i].count
+                if score > bestScore {
+                    bestScore = score
+                    bestIdx = i
+                    bestAxis = axis
+                }
+            }
+            i += 1
+        }
+        if bestScore == 0 {
+            break
+        }
+        var cur = boxes[bestIdx]
+        let lo = if bestAxis == 0 {
+            cur.r0
+        } else if bestAxis == 1 {
+            cur.g0
+        } else {
+            cur.b0
+        }
+        let hi = if bestAxis == 0 {
+            cur.r1
+        } else if bestAxis == 1 {
+            cur.g1
+        } else {
+            cur.b1
+        }
+        let half = cur.count / 2
+        var accum: u64
+        var cut = lo
+        while cut < hi {
+            accum += gifBoxAxisSum(hist[..], cur, bestAxis, cut)
+            if accum >= half {
+                break
+            }
+            cut += 1
+        }
+        if cut >= hi {
+            cut = hi - 1
+        }
+        var left = cur
+        var right = cur
+        if bestAxis == 0 {
+            left.r1 = cut
+            right.r0 = cut + 1
+        } else if bestAxis == 1 {
+            left.g1 = cut
+            right.g0 = cut + 1
+        } else {
+            left.b1 = cut
+            right.b0 = cut + 1
+        }
+        gifBoxShrink(hist[..], &mut left)
+        gifBoxShrink(hist[..], &mut right)
+        if left.count == 0 || right.count == 0 {
+            break
+        }
+        boxes[bestIdx] = left
+        boxes[boxCount] = right
+        boxCount += 1
+    }
+    var i: usize
+    while i < boxCount {
+        gifBoxMean(hist[..], boxes[i], palette, i * 3)
+        i += 1
+    }
+    // 2 rounds of k-means refinement over exact pixel colors.
+    var iter: usize
+    while iter < 2 {
+        var sumR: [256]u64
+        var sumG: [256]u64
+        var sumB: [256]u64
+        var cnt: [256]u64
+        p = 0
+        while p + 4 <= framesRgba.len {
+            if framesRgba[p + 3] >= 128 {
+                let r = framesRgba[p] as i32
+                let g = framesRgba[p + 1] as i32
+                let b = framesRgba[p + 2] as i32
+                let idx = gifFindNearest(palette, boxCount, r, g, b) as usize
+                sumR[idx] += r as u64
+                sumG[idx] += g as u64
+                sumB[idx] += b as u64
+                cnt[idx] += 1
+            }
+            p += 4
+        }
+        var k: usize
+        while k < boxCount {
+            if cnt[k] > 0 {
+                palette[k * 3] = (sumR[k] / cnt[k]) as u8
+                palette[k * 3 + 1] = (sumG[k] / cnt[k]) as u8
+                palette[k * 3 + 2] = (sumB[k] / cnt[k]) as u8
+            }
+            k += 1
+        }
+        iter += 1
+    }
+    return (boxCount, hasTrans)
+}
+
+func gifIndexBits(colorCount: usize) -> u32 {
+    var bits: u32 = 1
+    while (1usize << (bits as usize)) < colorCount && bits < 8 {
+        bits += 1
+    }
+    return bits
+}
+
+func gifWritePalette(w: &mut GifWriter, palette: []u8, colorCount: usize, bits: u32) -> void ! ImageErr {
+    let tableSize: usize = 1 << (bits as usize)
+    var i: usize
+    while i < tableSize {
+        if i < colorCount {
+            gifPutByte(w, palette[i * 3])?
+            gifPutByte(w, palette[i * 3 + 1])?
+            gifPutByte(w, palette[i * 3 + 2])?
+        } else {
+            gifPutByte(w, 0)?
+            gifPutByte(w, 0)?
+            gifPutByte(w, 0)?
+        }
+        i += 1
+    }
+}
+
+func gifMapAndCompressFrame(w: &mut GifWriter, rgba: []u8, width: u32, height: u32, palette: []u8, colorCount: usize, hasTrans: bool, transIdx: u8, dither: bool, minCodeSize: u32) -> void ! ImageErr {
+    let uw = width as usize
+    let uh = height as usize
+    let pixels = uw * uh
+    // Build indexed pixels in a reusable local row or chunked LZW feed.
+    // For zero-alloc streaming directly into LZW, use a streaming encoder.
+    var mcs = minCodeSize
+    if mcs < 2 {
+        mcs = 2
+    }
+    if mcs > 8 {
+        mcs = 8
+    }
+    gifPutByte(w, mcs as u8)?
+    var table: [8192]u32
+    gifLzwClearTable(table[..])
+    let clearCode: u32 = 1u32 << mcs
+    let eoiCode: u32 = clearCode + 1
+    let firstCode: u32 = clearCode + 2
+    var nextCode: u32 = firstCode
+    var codeWidth: u32 = mcs + 1
+    var enc = GifLzwEncoder.{ w: w, acc: 0, bits: 0, sub_len: 0 }
+    gifLzwEmit(&mut enc, clearCode, codeWidth)?
+    // Floyd-Steinberg error rows in 16ths (supports up to 4096px wide zero-alloc).
+    if dither && uw > GifMaxDitherWidth {
+        fail ImageErr.BoundsExceeded
+    }
+    let doDither = dither
+    var errCur: [12288]i16
+    var errNxt: [12288]i16
+    var curCode: u32 = GifLzwEmpty
+    var y: usize
+    while y < uh {
+        if doDither {
+            var ci: usize
+            let rowSpan = uw * 3
+            while ci < rowSpan {
+                errNxt[ci] = 0
+                ci += 1
+            }
+        }
+        var x: usize
+        while x < uw {
+            let pxOff = (y * uw + x) * 4
+            let a = rgba[pxOff + 3]
+            var idx: u8 = transIdx
+            if !hasTrans || a >= 128 {
+                var r = rgba[pxOff] as i32
+                var g = rgba[pxOff + 1] as i32
+                var b = rgba[pxOff + 2] as i32
+                if doDither {
+                    let eBase = x * 3
+                    r = gifClampI32ToU8(r + (((errCur[eBase] as i32) + 8) >> 4)) as i32
+                    g = gifClampI32ToU8(g + (((errCur[eBase + 1] as i32) + 8) >> 4)) as i32
+                    b = gifClampI32ToU8(b + (((errCur[eBase + 2] as i32) + 8) >> 4)) as i32
+                }
+                idx = gifFindNearest(palette, colorCount, r, g, b)
+                if doDither {
+                    let pb = (idx as usize) * 3
+                    let er = r - (palette[pb] as i32)
+                    let eg = g - (palette[pb + 1] as i32)
+                    let eb = b - (palette[pb + 2] as i32)
+                    // Floyd-Steinberg weights: right=7/16, bl=3/16, b=5/16, br=1/16.
+                    if x + 1 < uw {
+                        let rb = (x + 1) * 3
+                        errCur[rb] = (errCur[rb] as i32 + er * 7) as i16
+                        errCur[rb + 1] = (errCur[rb + 1] as i32 + eg * 7) as i16
+                        errCur[rb + 2] = (errCur[rb + 2] as i32 + eb * 7) as i16
+                    }
+                    if y + 1 < uh {
+                        if x > 0 {
+                            let bl = (x - 1) * 3
+                            errNxt[bl] = (errNxt[bl] as i32 + er * 3) as i16
+                            errNxt[bl + 1] = (errNxt[bl + 1] as i32 + eg * 3) as i16
+                            errNxt[bl + 2] = (errNxt[bl + 2] as i32 + eb * 3) as i16
+                        }
+                        let bm = x * 3
+                        errNxt[bm] = (errNxt[bm] as i32 + er * 5) as i16
+                        errNxt[bm + 1] = (errNxt[bm + 1] as i32 + eg * 5) as i16
+                        errNxt[bm + 2] = (errNxt[bm + 2] as i32 + eb * 5) as i16
+                        if x + 1 < uw {
+                            let br = (x + 1) * 3
+                            errNxt[br] = (errNxt[br] as i32 + er) as i16
+                            errNxt[br + 1] = (errNxt[br + 1] as i32 + eg) as i16
+                            errNxt[br + 2] = (errNxt[br + 2] as i32 + eb) as i16
+                        }
+                    }
+                }
+            }
+            let sym = idx as u32
+            if curCode == GifLzwEmpty {
+                curCode = sym
+            } else {
+                let found = gifLzwFind(table[..], curCode, sym)
+                if found < 4096 {
+                    curCode = found
+                } else {
+                    gifLzwEmit(&mut enc, curCode, codeWidth)?
+                    if nextCode < 4096 {
+                        let slot = (found - 4096) as usize
+                        table[slot] = (((curCode << 8) | sym) << 12) | nextCode
+                        if nextCode == (1u32 << codeWidth) && codeWidth < 12 {
+                            codeWidth += 1
+                        }
+                        nextCode += 1
+                    } else {
+                        gifLzwEmit(&mut enc, clearCode, codeWidth)?
+                        gifLzwClearTable(table[..])
+                        nextCode = firstCode
+                        codeWidth = mcs + 1
+                    }
+                    curCode = sym
+                }
+            }
+            x += 1
+        }
+        if doDither {
+            var ci2: usize
+            let rowSpan2 = uw * 3
+            while ci2 < rowSpan2 {
+                errCur[ci2] = errNxt[ci2]
+                ci2 += 1
+            }
+        }
+        y += 1
+    }
+    if pixels > 0 && curCode != GifLzwEmpty {
+        gifLzwEmit(&mut enc, curCode, codeWidth)?
+    }
+    if nextCode < 4096 && nextCode == (1u32 << codeWidth) && codeWidth < 12 {
+        codeWidth += 1
+    }
+    gifLzwEmit(&mut enc, eoiCode, codeWidth)?
+    gifLzwFinish(&mut enc)?
+}
+
+func gifWriteHeader(w: &mut GifWriter, width: u32, height: u32, palette: []u8, colorCount: usize, bits: u32, bgIdx: u8) -> void ! ImageErr {
+    // Signature "GIF89a"
+    gifPutByte(w, 0x47)?
+    gifPutByte(w, 0x49)?
+    gifPutByte(w, 0x46)?
+    gifPutByte(w, 0x38)?
+    gifPutByte(w, 0x39)?
+    gifPutByte(w, 0x61)?
+    // Logical screen descriptor
+    gifPutU16LE(w, width as u16)?
+    gifPutU16LE(w, height as u16)?
+    let packed: u8 = 0x80 | (((bits - 1) & 0x07) as u8) << 4 | (((bits - 1) & 0x07) as u8)
+    gifPutByte(w, packed)?
+    gifPutByte(w, bgIdx)?
+    gifPutByte(w, 0)?
+    gifWritePalette(w, palette, colorCount, bits)?
+}
+
+func gifWriteGce(w: &mut GifWriter, delayCs: u16, hasTrans: bool, transIdx: u8, disposal: u8) -> void ! ImageErr {
+    gifPutByte(w, 0x21)?
+    gifPutByte(w, 0xf9)?
+    gifPutByte(w, 4)?
+    let flags: u8 = ((disposal & 0x07) << 2) | (if hasTrans {
+        1u8
+    } else {
+        0u8
+    }
+    )
+    gifPutByte(w, flags)?
+    gifPutU16LE(w, delayCs)?
+    gifPutByte(w, transIdx)?
+    gifPutByte(w, 0)?
+}
+
+func gifWriteNetscapeLoop(w: &mut GifWriter, loops: u16) -> void ! ImageErr {
+    gifPutByte(w, 0x21)?
+    gifPutByte(w, 0xff)?
+    gifPutByte(w, 11)?
+    let sig = b"NETSCAPE2.0"
+    var i: usize
+    while i < 11 {
+        gifPutByte(w, sig[i])?
+        i += 1
+    }
+    gifPutByte(w, 3)?
+    gifPutByte(w, 1)?
+    gifPutU16LE(w, loops)?
+    gifPutByte(w, 0)?
+}
+
+// Encode a single RGBA8 image as GIF89a into caller-owned out buffer.
+func EncodeGif(rgba: []u8, width: u32, height: u32, dither: bool, out: []mut u8) -> usize ! ImageErr {
+    let pixels = CheckDimensions(width, height)?
+    if width > 65535 || height > 65535 {
+        fail ImageErr.BoundsExceeded
+    }
+    let need = (pixels as usize) * 4
+    if rgba.len < need {
+        fail ImageErr.Truncated
+    }
+    var palette: [768]u8
+    let (colorCount, hasTrans) = gifBuildPalette(rgba[0..need], 256, palette[..])
+    let transIdx: u8 = if hasTrans {
+        colorCount as u8
+    } else {
+        0
+    }
+    let totalEntries: usize = if hasTrans {
+        colorCount + 1
+    } else {
+        colorCount
+    }
+    var bits = gifIndexBits(totalEntries)
+    if bits < 2 {
+        bits = 2
+    }
+    var w = GifWriter.{ out: out, pos: 0 }
+    gifWriteHeader(&mut w, width, height, palette[..], colorCount, bits, transIdx)?
+    if hasTrans {
+        gifWriteGce(&mut w, 0, true, transIdx, 2)?
+    }
+    // Image descriptor
+    gifPutByte(&mut w, 0x2c)?
+    gifPutU16LE(&mut w, 0)?
+    gifPutU16LE(&mut w, 0)?
+    gifPutU16LE(&mut w, width as u16)?
+    gifPutU16LE(&mut w, height as u16)?
+    gifPutByte(&mut w, 0)?
+    gifMapAndCompressFrame(&mut w, rgba[0..need], width, height, palette[..], colorCount, hasTrans, transIdx, dither, bits)?
+    gifPutByte(&mut w, 0x3b)?
+    return w.pos
+}
+
+// Encode frame_count concatenated RGBA8 frames as an animated GIF89a.
+// loops == 0 loops forever (NETSCAPE2.0 convention).
+func EncodeGifAnim(frames_rgba: []u8, frame_count: u32, width: u32, height: u32, delay_cs: u16, loops: u16, dither: bool, out: []mut u8) -> usize ! ImageErr {
+    if frame_count == 0 {
+        fail ImageErr.InvalidArg
+    }
+    let pixels = CheckDimensions(width, height)?
+    if width > 65535 || height > 65535 {
+        fail ImageErr.BoundsExceeded
+    }
+    let frameBytes = (pixels as usize) * 4
+    let totalBytes = (frame_count as u64) * (frameBytes as u64)
+    if totalBytes > (frames_rgba.len as u64) {
+        fail ImageErr.Truncated
+    }
+    var palette: [768]u8
+    let (colorCount, hasTrans) = gifBuildPalette(frames_rgba[0..(totalBytes as usize)], 256, palette[..])
+    let transIdx: u8 = if hasTrans {
+        colorCount as u8
+    } else {
+        0
+    }
+    let totalEntries: usize = if hasTrans {
+        colorCount + 1
+    } else {
+        colorCount
+    }
+    var bits = gifIndexBits(totalEntries)
+    if bits < 2 {
+        bits = 2
+    }
+    var w = GifWriter.{ out: out, pos: 0 }
+    gifWriteHeader(&mut w, width, height, palette[..], colorCount, bits, transIdx)?
+    gifWriteNetscapeLoop(&mut w, loops)?
+    var fi: u32
+    while fi < frame_count {
+        let start = (fi as usize) * frameBytes
+        let frame = frames_rgba[start..(start + frameBytes)]
+        let disposal: u8 = if hasTrans {
+            2
+        } else {
+            1
+        }
+        gifWriteGce(&mut w, delay_cs, hasTrans, transIdx, disposal)?
+        gifPutByte(&mut w, 0x2c)?
+        gifPutU16LE(&mut w, 0)?
+        gifPutU16LE(&mut w, 0)?
+        gifPutU16LE(&mut w, width as u16)?
+        gifPutU16LE(&mut w, height as u16)?
+        gifPutByte(&mut w, 0)?
+        gifMapAndCompressFrame(&mut w, frame, width, height, palette[..], colorCount, hasTrans, transIdx, dither, bits)?
+        fi += 1
+    }
+    gifPutByte(&mut w, 0x3b)?
+    return w.pos
+}
+
+struct GifBitReader {
+    data: []u8,
+    pos: usize,
+    sub_rem: usize,
+    done: bool,
+    acc: u64,
+    bits: u32,
+}
+
+func gifReadSubByte(r: &mut GifBitReader) -> u8 ! ImageErr {
+    if r.sub_rem == 0 {
+        if r.done || r.pos >= r.data.len {
+            fail ImageErr.Truncated
+        }
+        let n = r.data[r.pos] as usize
+        r.pos += 1
+        if n == 0 {
+            r.done = true
+            return 0
+        }
+        if n > r.data.len - r.pos {
+            fail ImageErr.Truncated
+        }
+        r.sub_rem = n
+    }
+    let b = r.data[r.pos]
+    r.pos += 1
+    r.sub_rem -= 1
+    return b
+}
+
+func gifReadCode(r: &mut GifBitReader, width: u32) -> u32 ! ImageErr {
+    while r.bits < width {
+        if r.done {
+            fail ImageErr.Truncated
+        }
+        let b = gifReadSubByte(r)?
+        if r.done {
+            fail ImageErr.Truncated
+        }
+        r.acc |= ((b as u64) << (r.bits as u64))
+        r.bits += 8
+    }
+    let mask: u64 = (1u64 << (width as u64)) - 1
+    let code = (r.acc & mask) as u32
+    r.acc = r.acc >> (width as u64)
+    r.bits -= width
+    return code
+}
+
+func gifSkipRemainingSubBlocks(r: &mut GifBitReader) -> usize ! ImageErr {
+    var pos = r.pos + r.sub_rem
+    if r.done {
+        return pos
+    }
+    return probeGifSkipSubBlocks(r.data, pos)
+}
+
+func gifInterlaceY(rowIdx: u32, height: u32) -> u32 {
+    // 4-pass GIF interlace: (0,8), (4,8), (2,4), (1,2)
+    let p0 = (height + 7) / 8
+    if rowIdx < p0 {
+        return rowIdx * 8
+    }
+    let r1 = rowIdx - p0
+    let p1: u32 = if height > 4 {
+        (height - 4 + 7) / 8
+    } else {
+        0
+    }
+    if r1 < p1 {
+        return 4 + r1 * 8
+    }
+    let r2 = r1 - p1
+    let p2: u32 = if height > 2 {
+        (height - 2 + 3) / 4
+    } else {
+        0
+    }
+    if r2 < p2 {
+        return 2 + r2 * 4
+    }
+    let r3 = r2 - p2
+    return 1 + r3 * 2
+}
+
+func gifPutDecodedPixel(canvas: []mut u8, cw: u32, ch: u32, dx: u32, dy: u32, interlaced: bool, ix: u32, iy: u32, iw: u32, ih: u32, colorIdx: u8, hasTrans: bool, transIdx: u8, pal: []u8, palEntries: usize) -> void ! ImageErr {
+    let cIdx = colorIdx as usize
+    if cIdx >= palEntries {
+        fail ImageErr.BadData
+    }
+    if hasTrans && colorIdx == transIdx {
+        return
+    }
+    let realY = if interlaced {
+        gifInterlaceY(iy, ih)
+    } else {
+        iy
+    }
+    if realY >= ih || ix >= iw {
+        return
+    }
+    let gx = dx + ix
+    let gy = dy + realY
+    if gx >= cw || gy >= ch {
+        return
+    }
+    let outOff = (((gy as usize) * (cw as usize)) + (gx as usize)) * 4
+    let pOff = cIdx * 3
+    canvas[outOff] = pal[pOff]
+    canvas[outOff + 1] = pal[pOff + 1]
+    canvas[outOff + 2] = pal[pOff + 2]
+    canvas[outOff + 3] = 255
+}
+
+// Decode a GIF87a/89a stream into sequential RGBA8 frames inside out_rgba.
+// Decodes up to min(max_frames, out_rgba.len / (w*h*4)) frames (0 means fill out_rgba).
+func DecodeGif(data: []u8, out_rgba: []mut u8, max_frames: u32) -> GifDecodeResult ! ImageErr {
+    if !probeIsGif(data) {
+        fail ImageErr.BadMagic
+    }
+    if data.len < 13 {
+        fail ImageErr.Truncated
+    }
+    let cw = readU16LE(data, 6) as u32
+    let ch = readU16LE(data, 8) as u32
+    let pixels = CheckDimensions(cw, ch)?
+    let frameBytes = (pixels as usize) * 4
+    if out_rgba.len < frameBytes {
+        fail ImageErr.Short
+    }
+    let maxCap = (out_rgba.len / frameBytes) as u32
+    let limitFrames = if max_frames == 0 || max_frames > maxCap {
+        maxCap
+    } else {
+        max_frames
+    }
+    let lsdPacked = data[10]
+    let bgColorIdx = data[11]
+    var gct: [768]u8
+    var gctEntries: usize
+    var pos: usize = 13
+    if (lsdPacked & 0x80) != 0 {
+        gctEntries = 1 << (((lsdPacked & 0x07) + 1) as usize)
+        let gctBytes = gctEntries * 3
+        if gctBytes > data.len - pos {
+            fail ImageErr.Truncated
+        }
+        var gi: usize
+        while gi < gctBytes {
+            gct[gi] = data[pos + gi]
+            gi += 1
+        }
+        pos += gctBytes
+    }
+    // Initialize first frame canvas to transparent black.
+    var z: usize
+    while z < frameBytes {
+        out_rgba[z] = 0
+        z += 1
+    }
+    var gceHasTrans = false
+    var gceTransIdx: u8
+    var gceDelayCs: u16
+    var gceDisposal: u8
+    var firstDelayCs: u16
+    var frameCount: u32
+    var prevDisposal: u8
+    var prevHasTrans = false
+    var prevTransIdx: u8
+    var prevStableFrame: i32 = -1
+    var initBgR: u8
+    var initBgG: u8
+    var initBgB: u8
+    var initBgA: u8
+    var lastClearValid = false
+    var lastClearX: u32
+    var lastClearY: u32
+    var lastClearW: u32
+    var lastClearH: u32
+    var lastClearR: u8
+    var lastClearG: u8
+    var lastClearB: u8
+    var lastClearA: u8
+    var prevX: u32
+    var prevY: u32
+    var prevW: u32
+    var prevH: u32
+    while pos < data.len && frameCount < limitFrames {
+        let tag = data[pos]
+        pos += 1
+        if tag == 0x3b {
+            break
+        }
+        if tag == 0x21 {
+            if pos >= data.len {
+                fail ImageErr.Truncated
+            }
+            let extLabel = data[pos]
+            pos += 1
+            if extLabel == 0xf9 {
+                if pos >= data.len {
+                    fail ImageErr.Truncated
+                }
+                let blen = data[pos] as usize
+                if blen == 4 && pos + 5 <= data.len {
+                    let flags = data[pos + 1]
+                    gceDisposal = (flags >> 2) & 0x07
+                    gceHasTrans = (flags & 0x01) != 0
+                    gceDelayCs = readU16LE(data, pos + 2)
+                    gceTransIdx = data[pos + 4]
+                }
+            }
+            pos = probeGifSkipSubBlocks(data, pos)?
+            continue
+        }
+        if tag != 0x2c {
+            fail ImageErr.BadHeader
+        }
+        if data.len - pos < 9 {
+            fail ImageErr.Truncated
+        }
+        let imgX = readU16LE(data, pos) as u32
+        let imgY = readU16LE(data, pos + 2) as u32
+        let imgW = readU16LE(data, pos + 4) as u32
+        let imgH = readU16LE(data, pos + 6) as u32
+        let imgPacked = data[pos + 8]
+        pos += 9
+        if imgW == 0 || imgH == 0 {
+            fail ImageErr.BadHeader
+        }
+        if (imgX as u64) + (imgW as u64) > (cw as u64) || (imgY as u64) + (imgH as u64) > (ch as u64) {
+            fail ImageErr.BoundsExceeded
+        }
+        let interlaced = (imgPacked & 0x40) != 0
+        var lct: [768]u8
+        var hasLct = false
+        var lctEntries: usize
+        if (imgPacked & 0x80) != 0 {
+            hasLct = true
+            lctEntries = 1 << (((imgPacked & 0x07) + 1) as usize)
+            let lctBytes = lctEntries * 3
+            if lctBytes > data.len - pos {
+                fail ImageErr.Truncated
+            }
+            var li: usize
+            while li < lctBytes {
+                lct[li] = data[pos + li]
+                li += 1
+            }
+            pos += lctBytes
+        }
+        if !hasLct && gctEntries == 0 {
+            fail ImageErr.BadHeader
+        }
+        let activePal = if hasLct {
+            lct[..]
+        } else {
+            gct[..]
+        }
+        let activeEntries = if hasLct {
+            lctEntries
+        } else {
+            gctEntries
+        }
+        let frameStart = (frameCount as usize) * frameBytes
+        if frameCount == 0 {
+            // Initialize frame 0 canvas from logical-screen background color when present
+            // and not overridden by frame 0's transparent color index.
+            let initTrans = gctEntries == 0 || (bgColorIdx as usize) >= gctEntries || (gceHasTrans && bgColorIdx == gceTransIdx)
+            if !initTrans {
+                initBgR = gct[(bgColorIdx as usize) * 3]
+                initBgG = gct[(bgColorIdx as usize) * 3 + 1]
+                initBgB = gct[(bgColorIdx as usize) * 3 + 2]
+                initBgA = 255
+                var bi: usize
+                while bi < frameBytes {
+                    out_rgba[bi] = initBgR
+                    out_rgba[bi + 1] = initBgG
+                    out_rgba[bi + 2] = initBgB
+                    out_rgba[bi + 3] = 255
+                    bi += 4
+                }
+            }
+        } else {
+            let prevStart = frameStart - frameBytes
+            var ci: usize
+            while ci < frameBytes {
+                out_rgba[frameStart + ci] = out_rgba[prevStart + ci]
+                ci += 1
+            }
+            // Disposal method 2: restore previous frame region to logical-screen background
+            // (transparent if bgColorIdx equals the frame's transparent index or no GCT).
+            if prevDisposal == 2 {
+                let clearTrans = gctEntries == 0 || (bgColorIdx as usize) >= gctEntries || (prevHasTrans && bgColorIdx == prevTransIdx)
+                let bgR: u8 = if clearTrans {
+                    0
+                } else {
+                    gct[(bgColorIdx as usize) * 3]
+                }
+                let bgG: u8 = if clearTrans {
+                    0
+                } else {
+                    gct[(bgColorIdx as usize) * 3 + 1]
+                }
+                let bgB: u8 = if clearTrans {
+                    0
+                } else {
+                    gct[(bgColorIdx as usize) * 3 + 2]
+                }
+                let bgA: u8 = if clearTrans {
+                    0
+                } else {
+                    255
+                }
+                lastClearValid = true
+                lastClearX = prevX
+                lastClearY = prevY
+                lastClearW = prevW
+                lastClearH = prevH
+                lastClearR = bgR
+                lastClearG = bgG
+                lastClearB = bgB
+                lastClearA = bgA
+                var ry: u32
+                while ry < prevH {
+                    var rx: u32
+                    while rx < prevW {
+                        let gx = prevX + rx
+                        let gy = prevY + ry
+                        if gx < cw && gy < ch {
+                            let off = frameStart + (((gy as usize) * (cw as usize)) + (gx as usize)) * 4
+                            out_rgba[off] = bgR
+                            out_rgba[off + 1] = bgG
+                            out_rgba[off + 2] = bgB
+                            out_rgba[off + 3] = bgA
+                        }
+                        rx += 1
+                    }
+                    ry += 1
+                }
+            } else if prevDisposal == 3 {
+                // Disposal method 3: restore previous frame region to the disposed canvas
+                // state prior to that frame (honoring a preceding disposal-2 background clear).
+                var ry: u32
+                while ry < prevH {
+                    var rx: u32
+                    while rx < prevW {
+                        let gx = prevX + rx
+                        let gy = prevY + ry
+                        if gx < cw && gy < ch {
+                            let pxOff = (((gy as usize) * (cw as usize)) + (gx as usize)) * 4
+                            let off = frameStart + pxOff
+                            let inLastClear = lastClearValid && gx >= lastClearX && gx < lastClearX + lastClearW && gy >= lastClearY && gy < lastClearY + lastClearH
+                            if inLastClear {
+                                out_rgba[off] = lastClearR
+                                out_rgba[off + 1] = lastClearG
+                                out_rgba[off + 2] = lastClearB
+                                out_rgba[off + 3] = lastClearA
+                            } else if prevStableFrame >= 0 {
+                                let srcOff = (prevStableFrame as usize) * frameBytes + pxOff
+                                out_rgba[off] = out_rgba[srcOff]
+                                out_rgba[off + 1] = out_rgba[srcOff + 1]
+                                out_rgba[off + 2] = out_rgba[srcOff + 2]
+                                out_rgba[off + 3] = out_rgba[srcOff + 3]
+                            } else {
+                                out_rgba[off] = initBgR
+                                out_rgba[off + 1] = initBgG
+                                out_rgba[off + 2] = initBgB
+                                out_rgba[off + 3] = initBgA
+                            }
+                        }
+                        rx += 1
+                    }
+                    ry += 1
+                }
+            } else {
+                lastClearValid = false
+            }
+        }
+        let canvas = out_rgba[frameStart..(frameStart + frameBytes)]
+        if pos >= data.len {
+            fail ImageErr.Truncated
+        }
+        let minCodeSize = data[pos] as u32
+        pos += 1
+        if minCodeSize < 2 || minCodeSize > 8 {
+            fail ImageErr.BadData
+        }
+        let clearCode: u32 = 1u32 << minCodeSize
+        let eoiCode: u32 = clearCode + 1
+        let firstCode: u32 = clearCode + 2
+        var prefix: [4096]u16
+        var suffix: [4096]u8
+        var strStack: [4096]u8
+        var nextCode: u32 = firstCode
+        var codeWidth: u32 = minCodeSize + 1
+        var oldCode: u32 = GifLzwEmpty
+        var firstChar: u8
+        var br = GifBitReader.{ data: data, pos: pos, sub_rem: 0, done: false, acc: 0, bits: 0 }
+        let totalPx: u64 = (imgW as u64) * (imgH as u64)
+        var outPx: u64
+        var eoiSeen = false
+        while !eoiSeen {
+            let code = gifReadCode(&mut br, codeWidth)?
+            if code == clearCode {
+                nextCode = firstCode
+                codeWidth = minCodeSize + 1
+                oldCode = GifLzwEmpty
+                continue
+            }
+            if code == eoiCode {
+                eoiSeen = true
+                break
+            }
+            var cur = code
+            var sp: usize
+            if oldCode == GifLzwEmpty {
+                if code >= clearCode {
+                    fail ImageErr.BadData
+                }
+                firstChar = code as u8
+                if outPx >= totalPx {
+                    fail ImageErr.BadData
+                }
+                let px = (outPx % (imgW as u64)) as u32
+                let py = (outPx / (imgW as u64)) as u32
+                gifPutDecodedPixel(canvas, cw, ch, imgX, imgY, interlaced, px, py, imgW, imgH, firstChar, gceHasTrans, gceTransIdx, activePal, activeEntries)?
+                outPx += 1
+                oldCode = code
+                continue
+            }
+            if code == nextCode {
+                if sp >= GifMaxCode {
+                    fail ImageErr.BadData
+                }
+                strStack[sp] = firstChar
+                sp += 1
+                cur = oldCode
+            } else if code > nextCode {
+                fail ImageErr.BadData
+            }
+            while cur >= clearCode {
+                if cur >= 4096 || sp >= GifMaxCode {
+                    fail ImageErr.BadData
+                }
+                strStack[sp] = suffix[cur as usize]
+                sp += 1
+                cur = prefix[cur as usize] as u32
+            }
+            if cur >= clearCode || sp >= GifMaxCode {
+                fail ImageErr.BadData
+            }
+            firstChar = cur as u8
+            strStack[sp] = firstChar
+            sp += 1
+            while sp > 0 {
+                sp -= 1
+                if outPx >= totalPx {
+                    fail ImageErr.BadData
+                }
+                let px = (outPx % (imgW as u64)) as u32
+                let py = (outPx / (imgW as u64)) as u32
+                gifPutDecodedPixel(canvas, cw, ch, imgX, imgY, interlaced, px, py, imgW, imgH, strStack[sp], gceHasTrans, gceTransIdx, activePal, activeEntries)?
+                outPx += 1
+            }
+            if nextCode < 4096 {
+                prefix[nextCode as usize] = oldCode as u16
+                suffix[nextCode as usize] = firstChar
+                nextCode += 1
+                if nextCode == (1u32 << codeWidth) && codeWidth < 12 {
+                    codeWidth += 1
+                }
+            }
+            oldCode = code
+        }
+        if outPx != totalPx {
+            fail ImageErr.BadData
+        }
+        pos = gifSkipRemainingSubBlocks(&mut br)?
+        if frameCount == 0 {
+            firstDelayCs = gceDelayCs
+        }
+        if gceDisposal != 3 {
+            prevStableFrame = frameCount as i32
+        }
+        frameCount += 1
+        prevDisposal = gceDisposal
+        prevHasTrans = gceHasTrans
+        prevTransIdx = gceTransIdx
+        prevX = imgX
+        prevY = imgY
+        prevW = imgW
+        prevH = imgH
+        gceHasTrans = false
+        gceTransIdx = 0
+        gceDelayCs = 0
+        gceDisposal = 0
+    }
+    if frameCount == 0 {
+        fail ImageErr.BadData
+    }
+    return GifDecodeResult.{ width: cw, height: ch, frame_count: frameCount, bytes_written: (frameCount as usize) * frameBytes, delay_cs: firstDelayCs }
+}

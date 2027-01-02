@@ -1,0 +1,373 @@
+pkg std.image
+
+import std.math as sm
+
+func testMakeGradientRgba(buf: []mut u8, w: u32, h: u32, phase: u32) {
+    var y: u32
+    while y < h {
+        var x: u32
+        while x < w {
+            let off = (((y as usize) * (w as usize)) + (x as usize)) * 4
+            let dx: u32 = if w > 1 {
+                w - 1
+            } else {
+                1
+            }
+            let dy: u32 = if h > 1 {
+                h - 1
+            } else {
+                1
+            }
+            buf[off] = ((x * 200) / dx + (phase % 50)) as u8
+            buf[off + 1] = ((y * 200) / dy) as u8
+            buf[off + 2] = (((x + y) * 180) / (dx + dy) + 30) as u8
+            buf[off + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+}
+
+func testComputePsnr(a: []u8, b: []u8, pixels: usize) -> f64 {
+    var mse: f64
+    var i: usize
+    while i < pixels {
+        let off = i * 4
+        var c: usize
+        while c < 3 {
+            let d = (a[off + c] as f64) - (b[off + c] as f64)
+            mse += d * d
+            c += 1
+        }
+        i += 1
+    }
+    mse /= ((pixels * 3) as f64)
+    if mse == 0.0 {
+        return 99.0
+    }
+    return 10.0 * sm.Log10F64((255.0 * 255.0) / mse)
+}
+
+test "probe detects png, jpeg, gif, webp headers and bounds" {
+    // Minimal valid PNG header (33 bytes)
+    let png: [33]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x08, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert(match Probe(png[..]) {
+        Result.Ok(pi) => pi.format == ImageFormat.Png && pi.width == 16 && pi.height == 12 && pi.has_alpha && pi.is_lossless && pi.bit_depth == 8,
+        _ => false,
+    })
+    // Minimal valid VP8 lossy keyframe WebP header (RFC 6386)
+    let vp8: [30]u8 = [0x52, 0x49, 0x46, 0x46, 0x16, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x20, 0x00, 0x18, 0x00]
+    assert(match Probe(vp8[..]) {
+        Result.Ok(wi) => wi.format == ImageFormat.Webp && wi.width == 32 && wi.height == 24 && !wi.is_lossless,
+        _ => false,
+    })
+    // Minimal VP8X extended WebP header (alpha + animation)
+    let vp8x: [30]u8 = [0x52, 0x49, 0x46, 0x46, 0x16, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x07, 0x00, 0x00]
+    assert(match ProbeWebp(vp8x[..]) {
+        Result.Ok(wxi) => wxi.width == 16 && wxi.height == 8 && wxi.has_alpha && wxi.is_animated,
+        _ => false,
+    })
+    // Bad magic and oversized dimensions rejected
+    let bad: [4]u8 = [0x01, 0x02, 0x03, 0x04]
+    assert(match Probe(bad[..]) {
+        ImageErr.BadMagic => true,
+        _ => false,
+    })
+    assert(match CheckDimensions(20000, 10) {
+        ImageErr.BoundsExceeded => true,
+        _ => false,
+    })
+    assert(match CheckDimensions(16384, 16384) {
+        ImageErr.BoundsExceeded => true,
+        _ => false,
+    })
+}
+
+test "scale bilinear, catmull-rom, lanczos3 preserve constants and resize" {
+    var src: [256]u8
+    var dst: [64]u8
+    var scratch: [256]f64
+    var i: usize
+    while i < 256 {
+        src[i] = 173
+        i += 1
+    }
+    let filters: [3]ScaleFilter = [ScaleFilter.Bilinear, ScaleFilter.CatmullRom, ScaleFilter.Lanczos3]
+    var fi: usize
+    while fi < 3 {
+        let n = match ScaleRgba8(src[..], 8, 8, dst[..], 4, 4, scratch[..], filters[fi]) {
+            Result.Ok(v) => v,
+            _ => 0,
+        }
+        assert(n == 64)
+        var j: usize
+        while j < 64 {
+            assert(dst[j] >= 172 && dst[j] <= 174)
+            j += 1
+        }
+        fi += 1
+    }
+    // Single-plane resize + identity copy
+    var pSrc: [64]u8
+    var pDst: [64]u8
+    i = 0
+    while i < 64 {
+        pSrc[i] = (i * 3) as u8
+        i += 1
+    }
+    let pn = match ScalePlane(pSrc[..], 8, 8, pDst[..], 8, 8, scratch[..], ScaleFilter.Lanczos3) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(pn == 64)
+    i = 0
+    while i < 64 {
+        assert(pDst[i] == pSrc[i])
+        i += 1
+    }
+}
+
+test "gif encode/decode roundtrip (still exact, dither, and animated)" {
+    var rgba: [1024]u8
+    var y: u32
+    while y < 16 {
+        var x: u32
+        while x < 16 {
+            let off = ((y * 16 + x) * 4) as usize
+            if ((x + y) & 1) == 0 {
+                rgba[off] = 220
+                rgba[off + 1] = 40
+                rgba[off + 2] = 60
+            } else {
+                rgba[off] = 30
+                rgba[off + 1] = 180
+                rgba[off + 2] = 210
+            }
+            rgba[off + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    var enc: [8192]u8
+    let encLen = match EncodeGif(rgba[..], 16, 16, false, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(encLen > 20)
+    assert(match Probe(enc[0..encLen]) {
+        Result.Ok(info) => info.format == ImageFormat.Gif && info.width == 16 && info.height == 16 && !info.is_animated,
+        _ => false,
+    })
+    var dec: [1024]u8
+    assert(match DecodeGif(enc[0..encLen], dec[..], 1) {
+        Result.Ok(res) => res.width == 16 && res.height == 16 && res.frame_count == 1,
+        _ => false,
+    })
+    var i: usize
+    while i < 1024 {
+        assert(dec[i] == rgba[i])
+        i += 1
+    }
+    // Animated GIF (3 frames)
+    var frames: [3072]u8
+    testMakeGradientRgba(frames[0..1024], 16, 16, 0)
+    testMakeGradientRgba(frames[1024..2048], 16, 16, 30)
+    testMakeGradientRgba(frames[2048..3072], 16, 16, 60)
+    var animEnc: [16384]u8
+    let animLen = match EncodeGifAnim(frames[..], 3, 16, 16, 8, 0, true, animEnc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(animLen > 0)
+    assert(match Probe(animEnc[0..animLen]) {
+        Result.Ok(aInfo) => aInfo.format == ImageFormat.Gif && aInfo.is_animated,
+        _ => false,
+    })
+    var animDec: [3072]u8
+    assert(match DecodeGif(animEnc[0..animLen], animDec[..], 3) {
+        Result.Ok(aRes) => aRes.frame_count == 3 && aRes.delay_cs == 8,
+        _ => false,
+    })
+}
+
+test "jpeg baseline 4:4:4 and 4:2:0 encode/decode roundtrip" {
+    var rgba: [4096]u8
+    testMakeGradientRgba(rgba[..], 32, 32, 10)
+    var enc444: [16384]u8
+    let n444 = match EncodeJpeg(rgba[..], 32, 32, 90, JpegSubsampling.S444, enc444[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(n444 > 0)
+    assert(match Probe(enc444[0..n444]) {
+        Result.Ok(info444) => info444.format == ImageFormat.Jpeg && info444.width == 32 && info444.height == 32,
+        _ => false,
+    })
+    var dec444: [4096]u8
+    assert(match DecodeJpeg(enc444[0..n444], dec444[..]) {
+        Result.Ok(r444) => r444.width == 32 && r444.height == 32 && r444.components == 3,
+        _ => false,
+    })
+    let psnr444 = testComputePsnr(rgba[..], dec444[..], 1024)
+    assert(psnr444 >= 32.0)
+    var enc420: [16384]u8
+    let n420 = match EncodeJpeg(rgba[..], 32, 32, 90, JpegSubsampling.S420, enc420[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(n420 > 0)
+    var dec420: [4096]u8
+    assert(match DecodeJpeg(enc420[0..n420], dec420[..]) {
+        Result.Ok(r420) => r420.width == 32 && r420.height == 32,
+        _ => false,
+    })
+    let psnr420 = testComputePsnr(rgba[..], dec420[..], 1024)
+    assert(psnr420 >= 32.0)
+    // Invalid quality rejected
+    assert(match EncodeJpeg(rgba[..], 32, 32, 0, JpegSubsampling.S444, enc444[..]) {
+        ImageErr.BadQuality => true,
+        _ => false,
+    })
+}
+
+test "webp vp8l lossless encode/decode is bit-exact with alpha and runs" {
+    var rgba: [4096]u8
+    testMakeGradientRgba(rgba[..], 32, 32, 5)
+    // Add alpha variation and a flat run to exercise RLE + alpha coding.
+    var i: usize
+    while i < 128 {
+        let off = i * 4
+        rgba[off] = 10
+        rgba[off + 1] = 200
+        rgba[off + 2] = 90
+        rgba[off + 3] = 128
+        i += 1
+    }
+    var enc: [16384]u8
+    let encLen = match EncodeWebpLossless(rgba[..], 32, 32, enc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(encLen > 0)
+    assert(match Probe(enc[0..encLen]) {
+        Result.Ok(info) => info.format == ImageFormat.Webp && info.is_lossless && info.has_alpha && info.width == 32 && info.height == 32,
+        _ => false,
+    })
+    var dec: [4096]u8
+    var scratch: [16384]u32
+    assert(match DecodeWebp(enc[0..encLen], dec[..], scratch[..]) {
+        Result.Ok(res) => res.width == 32 && res.height == 32 && res.has_alpha,
+        _ => false,
+    })
+    var k: usize
+    while k < 4096 {
+        assert(dec[k] == rgba[k])
+        k += 1
+    }
+}
+
+test "negative, conformance, and short-buffer checks across codecs" {
+    // 1. PNG invalid (color_type=2, bit_depth=4) and invalid compression/filter/interlace
+    let pngBadCombo: [33]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert(match Probe(pngBadCombo[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    let pngBadInterlace: [33]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x08, 0x06, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]
+    assert(match Probe(pngBadInterlace[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    let pngBadComp: [33]u8 = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x08, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert(match Probe(pngBadComp[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    // 2. VP8L predictor mode 11 tie-break: pa == pb must select top (RFC 9649 §3.5.1)
+    let leftPx: u32 = 0xff102030
+    let topPx: u32 = 0xff405060
+    let topLeftPx: u32 = 0xff102030
+    // p = left + top - topLeft = top => pa = |top-left|, pb = 0; also exact tie:
+    let tLeft: u32 = 0xff000000
+    let tTop: u32 = 0xff020202
+    let tTopLeft: u32 = 0xff010101
+    // p = (0+2-1) = 1 => pa = |1-0| = 1, pb = |1-2| = 1 => tie => must return tTop!
+    assert(webpSelectArgb(tLeft, tTop, tTopLeft) == tTop)
+    assert(webpSelectArgb(leftPx, topPx, topLeftPx) == topPx)
+    // 3. WebP VP8X dimension mismatch rejected by DecodeWebp
+    var vp8xMismatch: [44]u8 = [0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x06, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x00, 0x00]
+    var wOut: [64]u8
+    var wScratch: [1024]u32
+    assert(match DecodeWebp(vp8xMismatch[..], wOut[..], wScratch[..]) {
+        ImageErr.BadHeader => true,
+        _ => false,
+    })
+    // 4. GIF disposal method 2 (background color) & method 3 (restore previous)
+    // Build a 2x1 GIF with GCT: [0]=(255,0,0), [1]=(0,255,0), [2]=(0,0,255), [3]=(0,0,0), bg=0.
+    // Frame 0: draw idx 1 (green), disposal=2 (restore bg red)
+    // Frame 1: draw 1x1 at x=1 with idx 2 (blue), disposal=3 (restore previous)
+    // Frame 2: draw 1x1 at x=0 with idx 1 (green), disposal=0 -> pixel 1 must revert to red (bg from frame 0 disposal)!
+    let gifDisp: [95]u8 = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x01, 0x00, 0x91, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+    // GCE frame 0: disposal=2 (0x08)
+    0x21, 0xf9, 0x04, 0x08, 0x05, 0x00, 0x00, 0x00,
+    // Image 0: 2x1 at (0,0), LZW mcs=2, codes: clear(4), 1, 1, eoi(5) -> 3-bit LSB: 0x4c, 0x0a
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4c, 0x0a, 0x00,
+    // GCE frame 1: disposal=3 (0x0c)
+    0x21, 0xf9, 0x04, 0x0c, 0x05, 0x00, 0x00, 0x00,
+    // Image 1: 1x1 at (1,0), codes: clear(4), 2, eoi(5) -> 0x54, 0x01
+    0x2c, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x54, 0x01, 0x00,
+    // GCE frame 2: disposal=0
+    0x21, 0xf9, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00,
+    // Image 2: 1x1 at (0,0), codes: clear(4), 1, eoi(5) -> 0x4c, 0x01
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4c, 0x01, 0x00, 0x3b]
+    var dispOut: [24]u8
+    assert(match DecodeGif(gifDisp[..], dispOut[..], 3) {
+        Result.Ok(r) => r.frame_count == 3,
+        _ => false,
+    })
+    // Frame 1 pixel 0 must be background red (255,0,0,255), pixel 1 blue (0,0,255,255).
+    assert(dispOut[8] == 255 && dispOut[9] == 0 && dispOut[10] == 0 && dispOut[11] == 255)
+    assert(dispOut[12] == 0 && dispOut[13] == 0 && dispOut[14] == 255 && dispOut[15] == 255)
+    // Frame 2 pixel 0 green, pixel 1 restored to red (from disposal 3 -> pre-frame-1 state).
+    assert(dispOut[16] == 0 && dispOut[17] == 255 && dispOut[18] == 0 && dispOut[19] == 255)
+    assert(dispOut[20] == 255 && dispOut[21] == 0 && dispOut[22] == 0 && dispOut[23] == 255)
+    // 5. GIF premature EOI rejected (2x1 image with only 1 pixel encoded)
+    let gifShortPx: [41]u8 = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x01, 0x00, 0x91, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x4c, 0x01, 0x00, 0x3b]
+    var shortOut: [8]u8
+    assert(match DecodeGif(gifShortPx[..], shortOut[..], 1) {
+        ImageErr.BadData => true,
+        _ => false,
+    })
+    // 6. JPEG missing EOI rejected + short output buffer rejected + truncated stream rejected
+    var smallRgba: [256]u8
+    testMakeGradientRgba(smallRgba[..], 8, 8, 0)
+    var jEnc: [4096]u8
+    let jLen = match EncodeJpeg(smallRgba[..], 8, 8, 90, JpegSubsampling.S444, jEnc[..]) {
+        Result.Ok(v) => v,
+        _ => 0,
+    }
+    assert(jLen > 20)
+    var jDec: [256]u8
+    assert(match DecodeJpeg(jEnc[0..(jLen - 2)], jDec[..]) {
+        ImageErr.Truncated => true,
+        _ => false,
+    })
+    var tinyDst: [16]u8
+    assert(match DecodeJpeg(jEnc[0..jLen], tinyDst[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    var tinyEnc: [8]u8
+    assert(match EncodeJpeg(smallRgba[..], 8, 8, 90, JpegSubsampling.S444, tinyEnc[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    assert(match EncodeWebpLossless(smallRgba[..], 8, 8, tinyEnc[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+    assert(match EncodeGif(smallRgba[..], 8, 8, false, tinyEnc[..]) {
+        ImageErr.Short => true,
+        _ => false,
+    })
+}
