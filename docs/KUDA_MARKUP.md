@@ -227,7 +227,7 @@ Save it as `page.kd`, run `kuda run page.kd` and open <http://127.0.0.1:8080/>. 
 | `site/pages/views.kdm` | The components of the Kuda website. Start here for a page that is in use |
 | `examples/app.kdm` | A layout, a page and a counter. It needs the types `Item` and `Status` from a `.kd` file in the same package |
 | `examples/verified_checkout.kdm` | A checkout with contracts, which no command checks today |
-| `kdm/testdata/ui/tokens.kdm` | A file with shared styles |
+| `testdata/kdm/tokens.kdm` | A file with shared styles |
 | `examples/fullstack_kdm/` | A site with a route for each file, written for a compiler that is retired. It does not build: its files name different packages (`KD5005`) |
 | `examples/kuda_board/` | A task board, written for the same retired compiler. It does not build: it has several `.kdm` files in one package (`KD2001`) and calls functions as `model.Name` (`KD2002`) |
 

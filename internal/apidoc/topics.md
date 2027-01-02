@@ -307,8 +307,9 @@ Pages: a .kdm file in the folder of a package holds HTML components. `kuda check
 
 <!-- topic: modules | The std and x modules inside the compiler. -->
 Import a module by name: `import std.text`, then `text.Trim...`. No download is needed.
-The compiler embeds 62 `std.*` modules (59 named `std.*` entries plus compiler-linked
-`std.text`, `std.crypto`, and `std.sort`).
+The compiler embeds 64 `std.*` modules (61 named `std.*=` entries plus compiler-linked
+`std.text`, `std.crypto`, and `std.sort`). Run `kuda api tiers` for the Tier-1 core (26)
+and Tier-2 frontier (38) split.
 
 Text and data
    std.text  std.json  std.toml  std.xml  std.csv  std.cbor  std.wire
@@ -324,8 +325,8 @@ Cryptography
 Numbers and space
    std.math  std.math3d  std.sci  std.space  std.keyframes
 Graphics, fonts, scenes and media
-   std.camera  std.color  std.gpu  std.image  std.imageqa  std.media  std.mtlx  std.render
-   std.scene  std.scene3d  std.selena  std.stage  std.studio  std.textlayout
+   std.audio  std.camera  std.color  std.gpu  std.image  std.imageqa  std.media  std.mtlx
+   std.render  std.scene  std.scene3d  std.selena  std.stage  std.studio  std.textlayout
    std.usda  std.window
 Protocols
    std.plan9  std.task
