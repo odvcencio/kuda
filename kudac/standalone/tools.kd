@@ -2342,6 +2342,20 @@ func tl_decl_uses_bits(d: usize) -> u64 uses /io/stderr:wo, /io/stdout:wo {
     return bits
 }
 
+func tl_cg_is_unsafe(entry: str) -> bool {
+    return entry == "/unsafe" || entry.starts_with("/unsafe/") || entry.starts_with("/unsafe:")
+}
+
+func tl_cg_strip_unsafe(bits: u64) -> u64 {
+    var out = bits
+    for i in 0..tl_cg_name_count {
+        if (out & (1u64 << (i as u64))) != 0u64 && tl_cg_is_unsafe(tl_cg_names[i]) {
+            out &= ~(1u64 << (i as u64))
+        }
+    }
+    return out
+}
+
 func tl_build_cap_graph() uses /io/stderr:wo, /io/stdout:wo {
     tl_cg_name_count = 0
     for f in 1..nfunc + 1 {
@@ -2350,10 +2364,10 @@ func tl_build_cap_graph() uses /io/stderr:wo, /io/stdout:wo {
         tl_cg_direct[f] = b
         tl_cg_trans[f] = b
         // The source row can omit effects inherited from an unannotated
-        // helper. Include the actual built-ins seen by the native checker.
+        // helper or callback. Include the rights seen by the native checker.
         if decls[d].ns == root {
             for i in 0..rightCount {
-                if rights[i].operation && inSet(needed, f, i) {
+                if inSet(needed, f, i) || inSet(asked, f, i) {
                     let bit = tl_cg_intern(rightText(i))
                     tl_cg_trans[f] |= 1u64 << (bit as u64)
                 }
@@ -2372,7 +2386,11 @@ func tl_build_cap_graph() uses /io/stderr:wo, /io/stdout:wo {
             for j in stackStart[f]..stackEnd[f] {
                 let target = linkTo[j]
                 if target >= 1 && target <= nfunc {
-                    next |= tl_cg_trans[target]
+                    var add = tl_cg_trans[target]
+                    if attributed(funcs[target].decl, "audited_unsafe") {
+                        add = tl_cg_strip_unsafe(add)
+                    }
+                    next |= add
                 }
             }
             if next != tl_cg_trans[f] {
@@ -2599,216 +2617,66 @@ func tl_print_cap_schemas_json() uses /io/stdout:wo {
     print("]")
 }
 
-func tl_print_explain_caps_text(path: str) uses /io/stdout:wo, /io/stderr:wo {
-    tl_build_cap_graph()
-    println("package: {} ({})", tokens[packages[root]].word, path)
-    println("")
-    println("capabilities:")
-    var capCount: usize
+func tl_print_explain_json(path: str) uses /io/stdout:wo, /io/stderr:wo {
+    explainPrintCapGraphJson(path)
+    print(",\"layouts\":[")
+    var firstLayout = true
     for d in 1..ndecl + 1 {
-        if decls[d].ns != root || decls[d].kind != Function {
+        if decls[d].ns != root || decls[d].kind != Record || decls[d].start != 0 {
             continue
         }
-        let u = tl_decl_uses_str(d)
-        if u != "" {
-            println("  func {}: uses {}", tokens[decls[d].name].word, u)
-            capCount += 1
+        let t = decls[d].ty
+        if types[t].alignment == 0 {
+            layout(d, t)
         }
-    }
-    if capCount == 0 {
-        println("  (none declared)")
-    }
-    println("")
-    tl_print_cap_schemas_text()
-    println("")
-    println("call graph:")
-    var fnCount: usize
-    for f in 1..nfunc + 1 {
-        let d = funcs[f].decl
-        if decls[d].ns != root || decls[d].kind != Function {
-            continue
-        }
-        let name = tl_func_name_str(f)
-        print("  {}: direct=", name)
-        tl_print_bits_text(tl_cg_direct[f])
-        print(" transitive=")
-        tl_print_bits_text(tl_cg_trans[f])
-        print(" calls=[")
-        var firstCallee = true
-        for j in stackStart[f]..stackEnd[f] {
-            let target = linkTo[j]
-            if target < 1 || target > nfunc {
-                continue
-            }
-            var dup = false
-            for k in stackStart[f]..j {
-                if linkTo[k] == target {
-                    dup = true
-                    break
-                }
-            }
-            if dup {
-                continue
-            }
-            let td = funcs[target].decl
-            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
-                continue
-            }
-            if !firstCallee {
-                print(", ")
-            }
-            firstCallee = false
-            print("{}", tl_func_name_str(target))
-        }
-        print("] syscalls=[")
-        factSize = 0
-        putCalls(normalCalls(f), 64, false)
-        print("{}", factText[0..factSize].as_str())
-        println("]")
-        fnCount += 1
-    }
-    if fnCount == 0 {
-        println("  (no compiled functions)")
-    }
-}
-
-func tl_print_explain_json(path: str, showCaps: bool) uses /io/stdout:wo, /io/stderr:wo {
-    tl_build_cap_graph()
-    print("{\"package\":")
-    tl_print_json_str(tokens[packages[root]].word)
-    print(",\"path\":")
-    tl_print_json_str(path)
-    print(",\"capabilities\":[")
-    var firstCap = true
-    for d in 1..ndecl + 1 {
-        if decls[d].ns != root || decls[d].kind != Function {
-            continue
-        }
-        let bits = tl_decl_uses_bits(d)
-        if bits == 0u64 {
-            continue
-        }
-        if !firstCap {
+        if !firstLayout {
             print(",")
         }
-        firstCap = false
-        print("{\"function\":")
+        firstLayout = false
+        print("{\"name\":")
         tl_print_json_str(tokens[decls[d].name].word)
-        print(",\"uses\":")
-        tl_print_bits_json(bits)
-        print("}")
-    }
-    print("],\"cap_schemas\":")
-    tl_print_cap_schemas_json()
-    print(",\"call_graph\":[")
-    var firstFn = true
-    for f in 1..nfunc + 1 {
-        let d = funcs[f].decl
-        if decls[d].ns != root || decls[d].kind != Function {
-            continue
-        }
-        if !firstFn {
-            print(",")
-        }
-        firstFn = false
-        print("{\"function\":")
-        tl_print_json_str(tl_func_name_str(f))
-        print(",\"declared_uses\":")
-        tl_print_bits_json(tl_cg_direct[f])
-        print(",\"transitive_uses\":")
-        tl_print_bits_json(tl_cg_trans[f])
-        print(",\"callees\":[")
-        var firstCallee = true
-        for j in stackStart[f]..stackEnd[f] {
-            let target = linkTo[j]
-            if target < 1 || target > nfunc {
-                continue
-            }
-            var dup = false
-            for k in stackStart[f]..j {
-                if linkTo[k] == target {
-                    dup = true
-                    break
-                }
-            }
-            if dup {
-                continue
-            }
-            let td = funcs[target].decl
-            if decls[td].ns != root && tl_cg_trans[target] == 0u64 {
-                continue
-            }
-            if !firstCallee {
+        print(",\"size\":{},\"align\":{},\"fields\":[", types[t].size, types[t].alignment)
+        var firstField = true
+        for m in types[t].first..types[t].first + types[t].fields {
+            let ft = members[m].ty
+            if !firstField {
                 print(",")
             }
-            firstCallee = false
-            tl_print_json_str(tl_func_name_str(target))
+            firstField = false
+            print("{\"offset\":{},\"name\":", members[m].offset)
+            tl_print_json_str(tokens[members[m].name].word)
+            print(",\"type\":")
+            tl_print_json_str(typeName(ft))
+            print(",\"size\":{}}", types[ft].size)
         }
-        print("],\"syscalls\":")
+        print("]}")
+    }
+    print("],\"functions\":[")
+    let n = rankFunctions("")
+    for i in 0..n {
+        if i > 0 {
+            print(",")
+        }
+        let f = ranked[i]
+        print("{\"name\":")
+        tl_print_json_str(tl_func_name_str(f))
+        print(",\"code\":{},\"frame\":{},\"stack\":", facts[f].code, ownBytes(f))
+        if facts[f].stack != Unbounded {
+            print("{}", facts[f].stack)
+        } else {
+            print("\"unbounded\"")
+        }
+        print(",\"callees\":{},\"checks\":{},\"loops\":{},\"arena\":", facts[f].callees, checkCount(f), facts[f].loops)
+        if (facts[f].reach & ArenaBit) != 0 {
+            print("true")
+        } else {
+            print("false")
+        }
+        print(",\"syscalls\":")
         tl_print_syscalls_json(normalCalls(f))
         print("}")
     }
     print("]")
-    if !showCaps {
-        print(",\"layouts\":[")
-        var firstLayout = true
-        for d in 1..ndecl + 1 {
-            if decls[d].ns != root || decls[d].kind != Record || decls[d].start != 0 {
-                continue
-            }
-            let t = decls[d].ty
-            if types[t].alignment == 0 {
-                layout(d, t)
-            }
-            if !firstLayout {
-                print(",")
-            }
-            firstLayout = false
-            print("{\"name\":")
-            tl_print_json_str(tokens[decls[d].name].word)
-            print(",\"size\":{},\"align\":{},\"fields\":[", types[t].size, types[t].alignment)
-            var firstField = true
-            for m in types[t].first..types[t].first + types[t].fields {
-                let ft = members[m].ty
-                if !firstField {
-                    print(",")
-                }
-                firstField = false
-                print("{\"offset\":{},\"name\":", members[m].offset)
-                tl_print_json_str(tokens[members[m].name].word)
-                print(",\"type\":")
-                tl_print_json_str(typeName(ft))
-                print(",\"size\":{}}", types[ft].size)
-            }
-            print("]}")
-        }
-        print("],\"functions\":[")
-        let n = rankFunctions("")
-        for i in 0..n {
-            if i > 0 {
-                print(",")
-            }
-            let f = ranked[i]
-            print("{\"name\":")
-            tl_print_json_str(tl_func_name_str(f))
-            print(",\"code\":{},\"frame\":{},\"stack\":", facts[f].code, ownBytes(f))
-            if facts[f].stack != Unbounded {
-                print("{}", facts[f].stack)
-            } else {
-                print("\"unbounded\"")
-            }
-            print(",\"callees\":{},\"checks\":{},\"loops\":{},\"arena\":", facts[f].callees, checkCount(f), facts[f].loops)
-            if (facts[f].reach & ArenaBit) != 0 {
-                print("true")
-            } else {
-                print("false")
-            }
-            print(",\"syscalls\":")
-            tl_print_syscalls_json(normalCalls(f))
-            print("}")
-        }
-        print("]")
-    }
     println("}")
 }
 
@@ -2849,12 +2717,16 @@ func explainCommand(cmd: usize) -> i32 uses /fs:rw, /proc:exec, /proc/fork:ctl, 
     if programLast == 0 {
         compileRest(0)
     }
-    if showJson {
-        tl_print_explain_json(path, showCaps)
+    if showCaps && showJson {
+        explainCapsJson(path)
         return 0
     }
     if showCaps {
-        tl_print_explain_caps_text(path)
+        explainCapsText(path)
+        return 0
+    }
+    if showJson {
+        tl_print_explain_json(path)
         return 0
     }
     println("package: {} ({})", tokens[packages[root]].word, path)

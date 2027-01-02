@@ -322,13 +322,17 @@ func noteCalleeRow(f: usize) uses /io/stderr:wo, /io/stdout:wo {
     let audited = attributed(d, "audited_unsafe")
     for i in 0..rows[row].count {
         let right = rowRight[rows[row].first + i]
-        if !audited || !rights[right].path.starts_with("/unsafe") {
+        let p = rights[right].path
+        if !audited || (p != "/unsafe" && !p.starts_with("/unsafe/")) {
             noteRight(right)
         }
     }
 }
 
 func attributed(d: usize, name: str) -> bool {
+    if decls[d].attr == 0 || decls[d].attr >= decls[d].name {
+        return false
+    }
     for at in decls[d].attr..decls[d].name {
         if tokens[at].kind == 0 && tokens[at].word == "@" && tokens[at + 1].word == name {
             return true
@@ -419,13 +423,18 @@ func forgetValues() {
     forgetClosures()
 }
 
-// Every non-hidden, non-test function must name the rights of what it calls.
+// Boundaries must name the rights of what they call (main, exported
+// functions, extern declarations, functions with an explicit uses row,
+// @pure functions, and closures). Private helpers infer rights transitively.
 func boundary(f: usize) -> bool {
     let d = funcs[f].decl
     if hiddenRoutine(f) || isTest[d] {
         return false
     }
-    return true
+    if closureOf[f] != 0 {
+        return true
+    }
+    return declIsBoundary(d)
 }
 
 func rowOfRoutine(f: usize) -> usize uses /io/stderr:wo, /io/stdout:wo {
@@ -459,8 +468,9 @@ var reachesValue: [FunctionSlots]bool
 // The rules for capability rows and calls through values that need the whole
 // program. Call it after the last function is emitted.
 func checkValues() uses /io/stderr:wo, /io/stdout:wo {
-    let checkNeeded = !testing && !wholePackage && !wholeLibrary && !fx_collect
-    if conversionCount == 0 && throughCount == 0 && scopedCallCount == 0 && !checkNeeded {
+    let checkNeeded = !testing && !wholePackage && !fx_collect
+    let checkPure = !testing && !fx_collect
+    if conversionCount == 0 && throughCount == 0 && scopedCallCount == 0 && !checkPure {
         return
     }
     if rightsLost {
@@ -499,7 +509,10 @@ func checkValues() uses /io/stderr:wo, /io/stdout:wo {
     checkScopedCalls()
     for i in 0..conversionCount {
         let c = conversions[i]
-        let right = beyond(needed, c.routine, c.row)
+        var right = beyond(needed, c.routine, c.row)
+        if right == 0 {
+            right = beyond(asked, c.routine, c.row)
+        }
         if right != 0 {
             var where = "a type without uses"
             if c.row != 0 {
@@ -513,24 +526,45 @@ func checkValues() uses /io/stderr:wo, /io/stdout:wo {
         if !boundary(f) {
             continue
         }
-        let right = beyond(asked, f, rowOfRoutine(f))
+        var row = rowOfRoutine(f)
+        if closureOf[f] == 0 && declIsPure(funcs[f].decl) {
+            row = 0
+        }
+        let right = beyond(asked, f, row)
         if right != 0 {
             let c = throughCalls[callWith(f, right - 1)]
             currentFn = c.by
             errorAt(c.at, join(rightCode(right - 1), join(shortName(f), " calls a function value that can use ", rightText(right - 1)), ": name it in uses"))
         }
     }
-    if checkNeeded {
+    if checkPure {
         let mainDecl = lookup(root, "main")
         for f in 1..nfunc + 1 {
             let d = funcs[f].decl
-            if !boundary(f) || closureOf[f] != 0 || d == mainDecl {
+            if !boundary(f) || closureOf[f] != 0 {
                 continue
             }
-            let right = beyond(needed, f, rowOfRoutine(f))
+            let isPure = declIsPure(d)
+            if !isPure && (!checkNeeded || (d == mainDecl && !wholeLibrary)) {
+                continue
+            }
+            if isPure && declHasUses(d) {
+                currentFn = f
+                errorAt(decls[d].name, join("KD4201 ", shortName(f), " is @pure and cannot declare uses"))
+                continue
+            }
+            var row = rowOfRoutine(f)
+            if isPure {
+                row = 0
+            }
+            let right = beyond(needed, f, row)
             if right != 0 {
                 currentFn = f
-                errorAt(decls[d].name, join(rightCode(right - 1), join(shortName(f), " needs ", rightText(right - 1)), " in uses"))
+                if isPure {
+                    errorAt(decls[d].name, join("KD4201 ", shortName(f), join(" is @pure and cannot use ", rightText(right - 1), "")))
+                } else {
+                    errorAt(decls[d].name, join(rightCode(right - 1), join(shortName(f), " needs ", rightText(right - 1)), " in uses"))
+                }
             }
         }
     }
@@ -549,7 +583,8 @@ func stripUnsafeBits(bits: usize, base: usize) -> usize {
         if right >= rightCount {
             break
         }
-        if ((out >> k) & 1) != 0 && rights[right].path.starts_with("/unsafe") {
+        let p = rights[right].path
+        if ((out >> k) & 1) != 0 && (p == "/unsafe" || p.starts_with("/unsafe/")) {
             out &= ~(1 << k)
         }
     }
