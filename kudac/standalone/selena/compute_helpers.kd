@@ -1,5 +1,7 @@
 pkg selena_compiler
 
+import kudac
+
 // A helper can read runtime arrays that were bound before its declaration.
 // WGSL accesses the module binding. Metal receives the same pointer and
 // element count as the kernel. No extra GPU binding or runtime copy is used.
@@ -172,4 +174,844 @@ func computeHelperChecks() -> bool {
         }
     }
     return true
+}
+
+// ── Bridge: lower a verified Kudac KernelModule kernel into Selena SirModule ──
+struct LksCtx {
+    ki: u32,
+    boolTy: u32,
+    u32Ty: u32,
+    f32Ty: u32,
+    ptrUniU32: u32,
+    ptrUniF32: u32,
+    ptrSsboF32: u32,
+    gidGlobal: u32,
+    gidVal: u32,
+    paramsGlobal: u32,
+    bufGlobal: [16]u32,
+    nodeId: [256]u32,
+    outParam: u32,
+    storeStride: u32,
+    storeOff: u32,
+    scalarCount: u32,
+    c0: u32,
+    c1: u32,
+    c31: u32,
+    failed: bool,
+    diag: SirDiag,
+}
+
+func lksFail(ctx: &mut LksCtx, code: SirDiagCode, msg: str) {
+    if ctx.failed {
+        return
+    }
+    ctx.failed = true
+    ctx.diag = sirFail(code, ctx.ki, SirNoRef, SirNoRef, msg)
+}
+
+func lksFailSir(ctx: &mut LksCtx, err: SirErr, msg: str) {
+    if ctx.failed {
+        return
+    }
+    let code = match err {
+        .TypesFull => SirDiagCode.BadTypeRef,
+        .ConstsFull => SirDiagCode.BadConstRef,
+        .GlobalsFull => SirDiagCode.BadGlobalRef,
+        .FuncsFull => SirDiagCode.BadFuncRef,
+        .BlocksFull => SirDiagCode.BadBlockRef,
+        _ => SirDiagCode.BadInstRef,
+    }
+    lksFail(ctx, code, msg)
+}
+
+func lksTy(ctx: &LksCtx, kty: u8) -> u32 {
+    if kty == kudac.KTyF32 {
+        return ctx.f32Ty
+    }
+    if kty == kudac.KTyU32 {
+        return ctx.u32Ty
+    }
+    return ctx.boolTy
+}
+
+func lksConstU32(ctx: &mut LksCtx, m: &mut SirModule, v: u32) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let ci = SirAddConstU32(m, v)
+    if ci.err != SirErr.Ok {
+        lksFailSir(ctx, ci.err, "failed to intern u32 constant")
+        return SirNoRef
+    }
+    let inst = SirEmitConst(m, ci.val)
+    if inst.err != SirErr.Ok {
+        lksFailSir(ctx, inst.err, "failed to emit u32 constant")
+        return SirNoRef
+    }
+    return inst.val
+}
+
+func lksConstBool(ctx: &mut LksCtx, m: &mut SirModule, v: bool) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let ci = SirAddConstBool(m, v)
+    if ci.err != SirErr.Ok {
+        lksFailSir(ctx, ci.err, "failed to intern bool constant")
+        return SirNoRef
+    }
+    let inst = SirEmitConst(m, ci.val)
+    if inst.err != SirErr.Ok {
+        lksFailSir(ctx, inst.err, "failed to emit bool constant")
+        return SirNoRef
+    }
+    return inst.val
+}
+
+func lksEmitGlobal(ctx: &mut LksCtx, m: &mut SirModule, g: u32) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let r = SirEmitGlobal(m, g)
+    if r.err != SirErr.Ok {
+        lksFailSir(ctx, r.err, "failed to emit global ref")
+        return SirNoRef
+    }
+    return r.val
+}
+
+func lksEmitBin(ctx: &mut LksCtx, m: &mut SirModule, op: SirOp, ty: u32, a: u32, b: u32) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let r = SirEmitBin(m, op, ty, a, b)
+    if r.err != SirErr.Ok {
+        lksFailSir(ctx, r.err, "failed to emit binary op")
+        return SirNoRef
+    }
+    return r.val
+}
+
+func lksEmitUn(ctx: &mut LksCtx, m: &mut SirModule, op: SirOp, ty: u32, a: u32) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let r = SirEmitUnary(m, op, ty, a)
+    if r.err != SirErr.Ok {
+        lksFailSir(ctx, r.err, "failed to emit unary op")
+        return SirNoRef
+    }
+    return r.val
+}
+
+func lksEmitTri(ctx: &mut LksCtx, m: &mut SirModule, op: SirOp, ty: u32, a: u32, b: u32, c: u32) -> u32 {
+    if ctx.failed {
+        return SirNoRef
+    }
+    let r = SirEmitTri(m, op, ty, a, b, c)
+    if r.err != SirErr.Ok {
+        lksFailSir(ctx, r.err, "failed to emit ternary op")
+        return SirNoRef
+    }
+    return r.val
+}
+
+func lksEmitEarlyReturnIf(ctx: &mut LksCtx, m: &mut SirModule, cond: u32) {
+    if ctx.failed {
+        return
+    }
+    let hdrBlk = m.currentBlock
+    let mergeInst = SirEmitSelectionMerge(m, 0)
+    if mergeInst.err != SirErr.Ok {
+        lksFailSir(ctx, mergeInst.err, "failed to emit SelectionMerge")
+        return
+    }
+    let brInst = SirEmitBranchCond(m, cond, 0, 0)
+    if brInst.err != SirErr.Ok {
+        lksFailSir(ctx, brInst.err, "failed to emit BranchCond")
+        return
+    }
+    let retBlk = SirAddBlock(m, "oob_ret")
+    if retBlk.err != SirErr.Ok {
+        lksFailSir(ctx, retBlk.err, "failed to add return block")
+        return
+    }
+    let rv = SirEmitReturnVoid(m)
+    if rv.err != SirErr.Ok {
+        lksFailSir(ctx, rv.err, "failed to emit ReturnVoid")
+        return
+    }
+    let okBlk = SirAddBlock(m, "ok")
+    if okBlk.err != SirErr.Ok {
+        lksFailSir(ctx, okBlk.err, "failed to add continuation block")
+        return
+    }
+    m.insts[mergeInst.val as usize].imm = okBlk.val
+    m.insts[brInst.val as usize].imm = retBlk.val
+    m.insts[brInst.val as usize].aux = okBlk.val
+    m.blocks[hdrBlk as usize].merge = okBlk.val
+}
+
+func lksEmitStrideGuard(ctx: &mut LksCtx, m: &mut SirModule, bufGlobal: u32, stride: u32, off: u32) {
+    let base = lksEmitGlobal(ctx, m, bufGlobal)
+    let lenRes = SirEmitArrayLength(m, base, 0)
+    if lenRes.err != SirErr.Ok {
+        lksFailSir(ctx, lenRes.err, "failed to emit ArrayLength")
+        return
+    }
+    let cOff = lksConstU32(ctx, m, off)
+    let isShort = lksEmitBin(ctx, m, SirOp.Le, ctx.boolTy, lenRes.val, cOff)
+    lksEmitEarlyReturnIf(ctx, m, isShort)
+    let m1 = lksEmitBin(ctx, m, SirOp.Sub, ctx.u32Ty, lenRes.val, ctx.c1)
+    var mc = m1
+    if off != 0u32 {
+        mc = lksEmitBin(ctx, m, SirOp.Sub, ctx.u32Ty, m1, cOff)
+    }
+    let cStride = lksConstU32(ctx, m, stride)
+    let lim = lksEmitBin(ctx, m, SirOp.Div, ctx.u32Ty, mc, cStride)
+    let oob = lksEmitBin(ctx, m, SirOp.Gt, ctx.boolTy, ctx.gidVal, lim)
+    lksEmitEarlyReturnIf(ctx, m, oob)
+}
+
+func lksEmitStrideIdx(ctx: &mut LksCtx, m: &mut SirModule, stride: u32, off: u32) -> u32 {
+    if stride <= 1u32 {
+        return ctx.gidVal
+    }
+    let cStride = lksConstU32(ctx, m, stride)
+    let mul = lksEmitBin(ctx, m, SirOp.Mul, ctx.u32Ty, ctx.gidVal, cStride)
+    if off == 0u32 {
+        return mul
+    }
+    let cOff = lksConstU32(ctx, m, off)
+    return lksEmitBin(ctx, m, SirOp.Add, ctx.u32Ty, mul, cOff)
+}
+
+func lksFindGuardedSel(ki: u32, ni: u32, end: u32) -> u32 {
+    var s = end
+    while s > ni {
+        s -= 1
+        if kudac.KernelNodeSelGuard(ki, s) != 0 && kudac.KernelNodeSelTStart(ki, s) == ni {
+            return s
+        }
+    }
+    return SirNoRef
+}
+
+func lksNodeStride(c: u32) -> u32 {
+    if c == 0u32 {
+        return 1u32
+    }
+    return c >> 8
+}
+
+func lksNodeOff(c: u32) -> u32 {
+    if c == 0u32 {
+        return 0u32
+    }
+    return c & 0xffu32
+}
+
+func lksEmitNode(ctx: &mut LksCtx, m: &mut SirModule, ni: u32) {
+    if ctx.failed || !kudac.KernelNodeLive(ctx.ki, ni) {
+        return
+    }
+    let ki = ctx.ki
+    let op = kudac.KernelNodeOp(ki, ni)
+    let ty = kudac.KernelNodeTy(ki, ni)
+    let a = kudac.KernelNodeA(ki, ni)
+    let b = kudac.KernelNodeB(ki, ni)
+    let c = kudac.KernelNodeC(ki, ni)
+    let rty = lksTy(ctx, ty)
+    if op == kudac.KEConstF32 {
+        let ci = SirAddConstF32(m, math.f32_from_bits(a))
+        if ci.err != SirErr.Ok {
+            lksFailSir(ctx, ci.err, "failed to intern f32 constant")
+            return
+        }
+        let inst = SirEmitConst(m, ci.val)
+        if inst.err != SirErr.Ok {
+            lksFailSir(ctx, inst.err, "failed to emit f32 constant")
+            return
+        }
+        ctx.nodeId[ni as usize] = inst.val
+        return
+    }
+    if op == kudac.KEConstU32 {
+        ctx.nodeId[ni as usize] = lksConstU32(ctx, m, a)
+        return
+    }
+    if op == kudac.KEConstBool {
+        ctx.nodeId[ni as usize] = lksConstBool(ctx, m, a != 0u32)
+        return
+    }
+    if op == kudac.KELaneId {
+        ctx.nodeId[ni as usize] = ctx.gidVal
+        return
+    }
+    if op == kudac.KEParamScalar {
+        let slot = kudac.KernelParamSlot(ki, a)
+        let base = lksEmitGlobal(ctx, m, ctx.paramsGlobal)
+        let fIdx = lksConstU32(ctx, m, slot)
+        let ptrTy = if ty == kudac.KTyU32 {
+            ctx.ptrUniU32
+        } else {
+            ctx.ptrUniF32
+        }
+        let ac = SirEmitAccessChain1(m, ptrTy, base, fIdx)
+        if ac.err != SirErr.Ok {
+            lksFailSir(ctx, ac.err, "failed to emit uniform AccessChain")
+            return
+        }
+        let ld = SirEmitLoad(m, rty, ac.val)
+        if ld.err != SirErr.Ok {
+            lksFailSir(ctx, ld.err, "failed to emit uniform Load")
+            return
+        }
+        ctx.nodeId[ni as usize] = ld.val
+        return
+    }
+    if op == kudac.KELoadSlice {
+        if b != 0u32 {
+            lksFail(ctx, SirDiagCode.TypeMismatch, "unsupported @kernel BF16 load (no SirScalar.BF16)")
+            return
+        }
+        let stride = lksNodeStride(c)
+        let off = lksNodeOff(c)
+        let alreadyChecked = a == ctx.outParam && stride == ctx.storeStride && off == ctx.storeOff
+        let g = ctx.bufGlobal[a as usize]
+        if !alreadyChecked {
+            if stride > 1u32 {
+                lksEmitStrideGuard(ctx, m, g, stride, off)
+            } else {
+                let bRef = lksEmitGlobal(ctx, m, g)
+                let lenRes = SirEmitArrayLength(m, bRef, 0)
+                if lenRes.err != SirErr.Ok {
+                    lksFailSir(ctx, lenRes.err, "failed to emit ArrayLength")
+                    return
+                }
+                let oob = lksEmitBin(ctx, m, SirOp.Ge, ctx.boolTy, ctx.gidVal, lenRes.val)
+                lksEmitEarlyReturnIf(ctx, m, oob)
+            }
+        }
+        let elemIdx = lksEmitStrideIdx(ctx, m, stride, off)
+        let base = lksEmitGlobal(ctx, m, g)
+        let ac = SirEmitAccessChain2(m, ctx.ptrSsboF32, base, ctx.c0, elemIdx)
+        if ac.err != SirErr.Ok {
+            lksFailSir(ctx, ac.err, "failed to emit storage AccessChain")
+            return
+        }
+        let ld = SirEmitLoad(m, ctx.f32Ty, ac.val)
+        if ld.err != SirErr.Ok {
+            lksFailSir(ctx, ld.err, "failed to emit storage Load")
+            return
+        }
+        ctx.nodeId[ni as usize] = ld.val
+        return
+    }
+    // Fail closed on @kernel ops with no matching SirOp.
+    if op == kudac.KETanh {
+        lksFail(ctx, SirDiagCode.TypeMismatch, "unsupported @kernel op: tanh (no SirOp.Tanh)")
+        return
+    }
+    if op == kudac.KECeil {
+        lksFail(ctx, SirDiagCode.TypeMismatch, "unsupported @kernel op: ceil (no SirOp.Ceil)")
+        return
+    }
+    if op == kudac.KERsqrt {
+        lksFail(ctx, SirDiagCode.TypeMismatch, "unsupported @kernel op: rsqrt (no SirOp.Rsqrt)")
+        return
+    }
+    let ra = ctx.nodeId[a as usize]
+    if op == kudac.KENeg {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Neg, rty, ra)
+        return
+    }
+    if op == kudac.KENot {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Not, rty, ra)
+        return
+    }
+    if op == kudac.KEAbs {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Abs, rty, ra)
+        return
+    }
+    if op == kudac.KESqrt {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Sqrt, rty, ra)
+        return
+    }
+    if op == kudac.KEExp {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Exp, rty, ra)
+        return
+    }
+    if op == kudac.KESin {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Sin, rty, ra)
+        return
+    }
+    if op == kudac.KECos {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Cos, rty, ra)
+        return
+    }
+    if op == kudac.KELog {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Log, rty, ra)
+        return
+    }
+    if op == kudac.KEFloor {
+        ctx.nodeId[ni as usize] = lksEmitUn(ctx, m, SirOp.Floor, rty, ra)
+        return
+    }
+    let rb = ctx.nodeId[b as usize]
+    if op == kudac.KEAdd || op == kudac.KEUAdd {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Add, rty, ra, rb)
+        return
+    }
+    if op == kudac.KESub || op == kudac.KEUSub {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Sub, rty, ra, rb)
+        return
+    }
+    if op == kudac.KEMul || op == kudac.KEUMul {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Mul, rty, ra, rb)
+        return
+    }
+    if op == kudac.KEDiv {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Div, rty, ra, rb)
+        return
+    }
+    if op == kudac.KEUDiv || op == kudac.KEUMod {
+        let isZ = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, rb, ctx.c0)
+        let safeD = lksEmitTri(ctx, m, SirOp.Select, ctx.u32Ty, isZ, ctx.c1, rb)
+        let sop = if op == kudac.KEUDiv {
+            SirOp.Div
+        } else {
+            SirOp.Mod
+        }
+        let q = lksEmitBin(ctx, m, sop, ctx.u32Ty, ra, safeD)
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Select, ctx.u32Ty, isZ, ctx.c0, q)
+        return
+    }
+    if op == kudac.KEUAnd {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.BitAnd, ctx.u32Ty, ra, rb)
+        return
+    }
+    if op == kudac.KEUOr {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.BitOr, ctx.u32Ty, ra, rb)
+        return
+    }
+    if op == kudac.KEUXor {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.BitXor, ctx.u32Ty, ra, rb)
+        return
+    }
+    if op == kudac.KEUShl || op == kudac.KEUShr {
+        let sh = lksEmitBin(ctx, m, SirOp.BitAnd, ctx.u32Ty, rb, ctx.c31)
+        let sop = if op == kudac.KEUShl {
+            SirOp.Shl
+        } else {
+            SirOp.Shr
+        }
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, sop, ctx.u32Ty, ra, sh)
+        return
+    }
+    if op == kudac.KEEq {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Eq, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KENe {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Ne, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KELt {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Lt, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KELe {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Le, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KEGt {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Gt, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KEGe {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Ge, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KEAnd {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.And, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KEOr {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Or, ctx.boolTy, ra, rb)
+        return
+    }
+    if op == kudac.KEMin {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Min, ctx.f32Ty, ra, rb)
+        return
+    }
+    if op == kudac.KEMax {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Max, ctx.f32Ty, ra, rb)
+        return
+    }
+    if op == kudac.KEPow {
+        ctx.nodeId[ni as usize] = lksEmitBin(ctx, m, SirOp.Pow, ctx.f32Ty, ra, rb)
+        return
+    }
+    let rc = ctx.nodeId[c as usize]
+    if op == kudac.KESelect {
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Select, rty, ra, rb, rc)
+        return
+    }
+    if op == kudac.KEFma {
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Fma, ctx.f32Ty, ra, rb, rc)
+        return
+    }
+    if op == kudac.KEClamp {
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Clamp, ctx.f32Ty, ra, rb, rc)
+        return
+    }
+    if op == kudac.KEMix {
+        ctx.nodeId[ni as usize] = lksEmitTri(ctx, m, SirOp.Mix, ctx.f32Ty, ra, rb, rc)
+        return
+    }
+    lksFail(ctx, SirDiagCode.TypeMismatch, "unsupported @kernel opcode")
+}
+
+func lksEmitRange(ctx: &mut LksCtx, m: &mut SirModule, start: u32, end: u32) {
+    let ki = ctx.ki
+    var ni = start
+    while ni < end && !ctx.failed {
+        let sel = lksFindGuardedSel(ki, ni, end)
+        if sel != SirNoRef {
+            if !kudac.KernelNodeLive(ki, sel) {
+                ni = sel + 1
+                continue
+            }
+            let gm = kudac.KernelNodeSelGuard(ki, sel)
+            let ts = kudac.KernelNodeSelTStart(ki, sel)
+            let te = kudac.KernelNodeSelTEnd(ki, sel)
+            let fs = kudac.KernelNodeSelFStart(ki, sel)
+            let fe = kudac.KernelNodeSelFEnd(ki, sel)
+            let cond = kudac.KernelNodeA(ki, sel)
+            let bNode = kudac.KernelNodeB(ki, sel)
+            let cNode = kudac.KernelNodeC(ki, sel)
+            let rty = lksTy(ctx, kudac.KernelNodeTy(ki, sel))
+            let hdrBlk = m.currentBlock
+            let mergeInst = SirEmitSelectionMerge(m, 0)
+            if mergeInst.err != SirErr.Ok {
+                lksFailSir(ctx, mergeInst.err, "failed to emit SelectionMerge")
+                return
+            }
+            let brInst = SirEmitBranchCond(m, ctx.nodeId[cond as usize], 0, 0)
+            if brInst.err != SirErr.Ok {
+                lksFailSir(ctx, brInst.err, "failed to emit BranchCond")
+                return
+            }
+            let thenBlk = SirAddBlock(m, "then")
+            if thenBlk.err != SirErr.Ok {
+                lksFailSir(ctx, thenBlk.err, "failed to add then block")
+                return
+            }
+            var thenVal = SirNoRef
+            if gm == 1 || gm == 2 {
+                lksEmitRange(ctx, m, ts, te)
+                thenVal = ctx.nodeId[bNode as usize]
+            } else {
+                thenVal = lksConstBool(ctx, m, true)
+            }
+            let thenExit = m.currentBlock
+            let thenBr = SirEmitBranch(m, 0)
+            if thenBr.err != SirErr.Ok {
+                lksFailSir(ctx, thenBr.err, "failed to emit then branch")
+                return
+            }
+            let elseBlk = SirAddBlock(m, "else")
+            if elseBlk.err != SirErr.Ok {
+                lksFailSir(ctx, elseBlk.err, "failed to add else block")
+                return
+            }
+            var elseVal = SirNoRef
+            if gm == 1 {
+                lksEmitRange(ctx, m, fs, fe)
+                elseVal = ctx.nodeId[cNode as usize]
+            } else if gm == 2 {
+                elseVal = lksConstBool(ctx, m, false)
+            } else {
+                lksEmitRange(ctx, m, ts, te)
+                elseVal = ctx.nodeId[bNode as usize]
+            }
+            let elseExit = m.currentBlock
+            let elseBr = SirEmitBranch(m, 0)
+            if elseBr.err != SirErr.Ok {
+                lksFailSir(ctx, elseBr.err, "failed to emit else branch")
+                return
+            }
+            let mergeBlk = SirAddBlock(m, "merge")
+            if mergeBlk.err != SirErr.Ok {
+                lksFailSir(ctx, mergeBlk.err, "failed to add merge block")
+                return
+            }
+            m.insts[mergeInst.val as usize].imm = mergeBlk.val
+            m.insts[brInst.val as usize].imm = thenBlk.val
+            m.insts[brInst.val as usize].aux = elseBlk.val
+            m.insts[thenBr.val as usize].imm = mergeBlk.val
+            m.insts[elseBr.val as usize].imm = mergeBlk.val
+            m.blocks[hdrBlk as usize].merge = mergeBlk.val
+            let phi = SirEmitPhi2(m, rty, thenVal, thenExit, elseVal, elseExit)
+            if phi.err != SirErr.Ok {
+                lksFailSir(ctx, phi.err, "failed to emit Phi")
+                return
+            }
+            ctx.nodeId[sel as usize] = phi.val
+            ni = sel + 1
+            continue
+        }
+        lksEmitNode(ctx, m, ni)
+        ni += 1
+    }
+}
+
+// Lower a verified `@kernel` function `ki` from `kudac`'s loaded `KernelModule`
+// into a Selena `SirModule`, failing closed on unsupported ops (tanh, ceil,
+// rsqrt, BF16) and verifying the result with `SirVerify`.
+func LowerKernelToSir(ki: u32, out: &mut SirModule) -> SirDiag {
+    SirReset(out)
+    guard ki < kudac.KernelCount() else {
+        return sirFail(SirDiagCode.BadFuncRef, ki, SirNoRef, SirNoRef, "kernel index out of range")
+    }
+    guard kudac.KernelStoreCount(ki) == 1u32 else {
+        return sirFail(SirDiagCode.BadInstRef, ki, SirNoRef, SirNoRef, "kernel missing store descriptor")
+    }
+    if kudac.KernelOutBf16(ki) {
+        return sirFail(SirDiagCode.TypeMismatch, ki, SirNoRef, SirNoRef, "unsupported @kernel BF16 output buffer (no SirScalar.BF16)")
+    }
+    let paramCount = kudac.KernelParamCount(ki)
+    for pi in 0..paramCount {
+        let pk = kudac.KernelParamKind(ki, pi)
+        if pk == kudac.KParamBF16RO || pk == kudac.KParamBF16Mut {
+            return sirFail(SirDiagCode.TypeMismatch, ki, SirNoRef, SirNoRef, "unsupported @kernel BF16 buffer (no SirScalar.BF16)")
+        }
+    }
+    var ctx: LksCtx
+    ctx.ki = ki
+    ctx.outParam = kudac.KernelStoreParam(ki, 0)
+    ctx.storeStride = kudac.KernelStoreStride(ki, 0)
+    ctx.storeOff = kudac.KernelStoreOff(ki, 0)
+    ctx.scalarCount = kudac.KernelScalarCount(ki)
+    ctx.gidGlobal = SirNoRef
+    ctx.paramsGlobal = SirNoRef
+    for i in 0..256usize {
+        ctx.nodeId[i] = SirNoRef
+    }
+    let voidTyR = SirTypeScalar(out, SirScalar.Void)
+    let boolTyR = SirTypeScalar(out, SirScalar.Bool)
+    let u32TyR = SirTypeScalar(out, SirScalar.U32)
+    let f32TyR = SirTypeScalar(out, SirScalar.F32)
+    if voidTyR.err != SirErr.Ok || boolTyR.err != SirErr.Ok || u32TyR.err != SirErr.Ok || f32TyR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create scalar SIR types")
+    }
+    ctx.boolTy = boolTyR.val
+    ctx.u32Ty = u32TyR.val
+    ctx.f32Ty = f32TyR.val
+    let v3uR = SirTypeVec(out, SirScalar.U32, 3)
+    if v3uR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create vec3<u32> type")
+    }
+    let ptrGidR = SirTypePtr(out, SirAddrSpace.Input, v3uR.val)
+    if ptrGidR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create gid pointer type")
+    }
+    let gidGR = SirAddGlobal(out, "gid", ptrGidR.val, SirAddrSpace.Input, SirStorageKind.Input, SirBuiltin.GlobalInvocationId)
+    if gidGR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadGlobalRef, ki, SirNoRef, SirNoRef, "failed to add gid global")
+    }
+    ctx.gidGlobal = gidGR.val
+    let rtArrR = SirTypeRuntimeArray(out, ctx.f32Ty, 4)
+    if rtArrR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create runtime array type")
+    }
+    let ssboMembers: [1]SirMember = [SirMember.{ name: "data", ty: rtArrR.val, offset: 0 }]
+    let ssboStructR = SirTypeStruct(out, ssboMembers[..])
+    if ssboStructR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create SSBO struct type")
+    }
+    let ptrSsboStructR = SirTypePtr(out, SirAddrSpace.Storage, ssboStructR.val)
+    let ptrSsboF32R = SirTypePtr(out, SirAddrSpace.Storage, ctx.f32Ty)
+    if ptrSsboStructR.err != SirErr.Ok || ptrSsboF32R.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create SSBO pointer types")
+    }
+    ctx.ptrSsboF32 = ptrSsboF32R.val
+    let sliceCount = kudac.KernelSliceCount(ki)
+    let bufNames: [16]str = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12", "b13", "b14", "b15"]
+    for slot in 0..sliceCount {
+        for pi in 0..paramCount {
+            let pk = kudac.KernelParamKind(ki, pi)
+            if (pk == kudac.KParamF32RO || pk == kudac.KParamF32Mut) && kudac.KernelParamSlot(ki, pi) == slot {
+                let sk = if pk == kudac.KParamF32Mut {
+                    SirStorageKind.StorageReadWrite
+                } else {
+                    SirStorageKind.StorageRead
+                }
+                let access: u8 = if pk == kudac.KParamF32Mut {
+                    2u8
+                } else {
+                    1u8
+                }
+                let bgR = SirAddBinding(out, bufNames[slot as usize], ptrSsboStructR.val, 0, slot, sk, access)
+                if bgR.err != SirErr.Ok {
+                    return sirFail(SirDiagCode.BadGlobalRef, ki, SirNoRef, SirNoRef, "failed to add storage binding")
+                }
+                ctx.bufGlobal[pi as usize] = bgR.val
+            }
+        }
+    }
+    if ctx.scalarCount > 0u32 {
+        let pNames: [17]str = ["elements", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15", "p16"]
+        var members: [17]SirMember
+        members[0] = SirMember.{ name: pNames[0], ty: ctx.u32Ty, offset: 0 }
+        var mc: usize = 1
+        for slot in 1..ctx.scalarCount + 1u32 {
+            for pi in 0..paramCount {
+                let pk = kudac.KernelParamKind(ki, pi)
+                if (pk == kudac.KParamScalarF32 || pk == kudac.KParamScalarU32) && kudac.KernelParamSlot(ki, pi) == slot {
+                    let mty = if pk == kudac.KParamScalarF32 {
+                        ctx.f32Ty
+                    } else {
+                        ctx.u32Ty
+                    }
+                    members[mc] = SirMember.{ name: pNames[mc], ty: mty, offset: (mc as u32) * 4u32 }
+                    mc += 1
+                }
+            }
+        }
+        let uStructR = SirTypeStruct(out, members[0..mc])
+        if uStructR.err != SirErr.Ok {
+            return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create uniform params struct")
+        }
+        let ptrUniStructR = SirTypePtr(out, SirAddrSpace.Uniform, uStructR.val)
+        let ptrUniU32R = SirTypePtr(out, SirAddrSpace.Uniform, ctx.u32Ty)
+        let ptrUniF32R = SirTypePtr(out, SirAddrSpace.Uniform, ctx.f32Ty)
+        if ptrUniStructR.err != SirErr.Ok || ptrUniU32R.err != SirErr.Ok || ptrUniF32R.err != SirErr.Ok {
+            return sirFail(SirDiagCode.BadTypeRef, ki, SirNoRef, SirNoRef, "failed to create uniform pointer types")
+        }
+        ctx.ptrUniU32 = ptrUniU32R.val
+        ctx.ptrUniF32 = ptrUniF32R.val
+        let pgR = SirAddBinding(out, "params", ptrUniStructR.val, 0, sliceCount, SirStorageKind.Uniform, 1)
+        if pgR.err != SirErr.Ok {
+            return sirFail(SirDiagCode.BadGlobalRef, ki, SirNoRef, SirNoRef, "failed to add uniform params binding")
+        }
+        ctx.paramsGlobal = pgR.val
+    }
+    let fnR = SirBeginFunc(out, kudac.KernelName(ki), SirStage.Compute, voidTyR.val, true, 64, 1, 1)
+    if fnR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadFuncRef, ki, SirNoRef, SirNoRef, "failed to begin compute function")
+    }
+    let entryR = SirAddBlock(out, "entry")
+    if entryR.err != SirErr.Ok {
+        return sirFail(SirDiagCode.BadBlockRef, ki, SirNoRef, SirNoRef, "failed to add entry block")
+    }
+    let gidRef = lksEmitGlobal(&mut ctx, out, ctx.gidGlobal)
+    let gidVecR = SirEmitLoad(out, v3uR.val, gidRef)
+    if gidVecR.err != SirErr.Ok {
+        lksFailSir(&mut ctx, gidVecR.err, "failed to load GlobalInvocationId")
+        return ctx.diag
+    }
+    let gidXR = SirEmitExtract(out, ctx.u32Ty, gidVecR.val, 0)
+    if gidXR.err != SirErr.Ok {
+        lksFailSir(&mut ctx, gidXR.err, "failed to extract gid.x")
+        return ctx.diag
+    }
+    ctx.gidVal = gidXR.val
+    ctx.c0 = lksConstU32(&mut ctx, out, 0u32)
+    // Pre-scan live nodes for constants needed across branches.
+    let nodeCount = kudac.KernelNodeCount(ki)
+    var needC1 = ctx.storeStride > 1u32
+    var needC31 = false
+    for ni in 0..nodeCount {
+        if !kudac.KernelNodeLive(ki, ni) {
+            continue
+        }
+        let op = kudac.KernelNodeOp(ki, ni)
+        if op == kudac.KEUDiv || op == kudac.KEUMod {
+            needC1 = true
+        } else if op == kudac.KEUShl || op == kudac.KEUShr {
+            needC31 = true
+        } else if op == kudac.KELoadSlice && lksNodeStride(kudac.KernelNodeC(ki, ni)) > 1u32 {
+            needC1 = true
+        }
+    }
+    if needC1 {
+        ctx.c1 = lksConstU32(&mut ctx, out, 1u32)
+    }
+    if needC31 {
+        ctx.c31 = lksConstU32(&mut ctx, out, 31u32)
+    }
+    // Entry bounds guard on the output slice (and uniform elements when present).
+    if ctx.storeStride > 1u32 {
+        if ctx.scalarCount > 0u32 {
+            let pBase = lksEmitGlobal(&mut ctx, out, ctx.paramsGlobal)
+            let pAc = SirEmitAccessChain1(out, ctx.ptrUniU32, pBase, ctx.c0)
+            if pAc.err != SirErr.Ok {
+                lksFailSir(&mut ctx, pAc.err, "failed to access params.elements")
+                return ctx.diag
+            }
+            let elems = SirEmitLoad(out, ctx.u32Ty, pAc.val)
+            if elems.err != SirErr.Ok {
+                lksFailSir(&mut ctx, elems.err, "failed to load params.elements")
+                return ctx.diag
+            }
+            let eOob = lksEmitBin(&mut ctx, out, SirOp.Ge, ctx.boolTy, ctx.gidVal, elems.val)
+            lksEmitEarlyReturnIf(&mut ctx, out, eOob)
+        }
+        lksEmitStrideGuard(&mut ctx, out, ctx.bufGlobal[ctx.outParam as usize], ctx.storeStride, ctx.storeOff)
+    } else {
+        let outBase = lksEmitGlobal(&mut ctx, out, ctx.bufGlobal[ctx.outParam as usize])
+        let outLen = SirEmitArrayLength(out, outBase, 0)
+        if outLen.err != SirErr.Ok {
+            lksFailSir(&mut ctx, outLen.err, "failed to emit output ArrayLength")
+            return ctx.diag
+        }
+        var oob = lksEmitBin(&mut ctx, out, SirOp.Ge, ctx.boolTy, ctx.gidVal, outLen.val)
+        if ctx.scalarCount > 0u32 {
+            let pBase = lksEmitGlobal(&mut ctx, out, ctx.paramsGlobal)
+            let pAc = SirEmitAccessChain1(out, ctx.ptrUniU32, pBase, ctx.c0)
+            if pAc.err != SirErr.Ok {
+                lksFailSir(&mut ctx, pAc.err, "failed to access params.elements")
+                return ctx.diag
+            }
+            let elems = SirEmitLoad(out, ctx.u32Ty, pAc.val)
+            if elems.err != SirErr.Ok {
+                lksFailSir(&mut ctx, elems.err, "failed to load params.elements")
+                return ctx.diag
+            }
+            let eOob = lksEmitBin(&mut ctx, out, SirOp.Ge, ctx.boolTy, ctx.gidVal, elems.val)
+            oob = lksEmitBin(&mut ctx, out, SirOp.Or, ctx.boolTy, oob, eOob)
+        }
+        lksEmitEarlyReturnIf(&mut ctx, out, oob)
+    }
+    lksEmitRange(&mut ctx, out, 0, nodeCount)
+    if ctx.failed {
+        return ctx.diag
+    }
+    let storeVal = kudac.KernelStoreVal(ki, 0)
+    guard storeVal < nodeCount && ctx.nodeId[storeVal as usize] != SirNoRef else {
+        return sirFail(SirDiagCode.BadInstRef, ki, SirNoRef, SirNoRef, "store value was not lowered")
+    }
+    let outIdx = lksEmitStrideIdx(&mut ctx, out, ctx.storeStride, ctx.storeOff)
+    let outBase2 = lksEmitGlobal(&mut ctx, out, ctx.bufGlobal[ctx.outParam as usize])
+    let outAc = SirEmitAccessChain2(out, ctx.ptrSsboF32, outBase2, ctx.c0, outIdx)
+    if outAc.err != SirErr.Ok {
+        lksFailSir(&mut ctx, outAc.err, "failed to emit output AccessChain")
+        return ctx.diag
+    }
+    let st = SirEmitStore(out, outAc.val, ctx.nodeId[storeVal as usize])
+    if st.err != SirErr.Ok {
+        lksFailSir(&mut ctx, st.err, "failed to emit output Store")
+        return ctx.diag
+    }
+    let rv = SirEmitReturnVoid(out)
+    if rv.err != SirErr.Ok {
+        lksFailSir(&mut ctx, rv.err, "failed to emit final ReturnVoid")
+        return ctx.diag
+    }
+    if ctx.failed {
+        return ctx.diag
+    }
+    return SirVerify(out)
 }
