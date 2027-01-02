@@ -34,7 +34,7 @@ func create(device: browser.Value, name: str) -> browser.Value {
     let env = browser.Global()
     require(device.features.has("timestamp-query"), "GPU profiles require timestamp-query on the device")
     require(browser.Type(env.CompressionStream) == "function", "GPU profiles require gzip compression")
-    let p = browser.Object.{ device: device, pages: [], names: [], index: browser.New(env.Map), scopes: browser.New(env.Map), stacks: [], encoders: browser.New(env.WeakSet), closed: false, skipped: 0, passes: 0, total: 0 }
+    let p = browser.Object.{ device: device, pages: [], names: [], index: browser.New(env.Map), scopes: browser.New(env.Map), stacks: [], labels: browser.New(env.Map), encoders: browser.New(env.WeakSet), closed: false, skipped: 0, passes: 0, total: 0 }
     p.root = intern(p, name)
     return p
 }
@@ -100,6 +100,48 @@ func observe(p: browser.Value, encoder: browser.Value, group: str) {
     encoder.beginComputePass = |desc: browser.Value| compute.call(encoder, stamp(p, scope, "compute", desc))
 }
 
+// A cursor counts measured passes. A pass that owns its timestamps does
+// not advance it. Save a cursor at either end of a frame or a batch.
+@export("passCount")
+func passCount(p: browser.Value) -> f64 {
+    require(!p.closed, "GPU profile is closed")
+    return p.passes
+}
+
+// Subdivide a recorded range after learning which frames were slow.
+// A pass keeps its group and contributes to exactly one leaf sample.
+@export("labelRange")
+func labelRange(p: browser.Value, first: f64, limit: f64, name: str) {
+    let env = browser.Global()
+    require(!p.closed, "GPU profile is closed")
+    require(env.Number.isSafeInteger(first) && env.Number.isSafeInteger(limit) && first >= 0 && first < limit && limit <= p.passes, "invalid GPU pass range")
+    let rows = p.labels.get(name) ?? browser.New(env.Map)
+    let pending = browser.New(env.Map)
+    // Check the entire range before changing any recorded pass.
+    for i in first..limit {
+        let page = p.pages[env.Math.floor(i / PassesPerPage)]
+        let base = page.rows[i % PassesPerPage]
+        require(!base.detail, "GPU pass ranges overlap")
+        if !rows.has(base) && !pending.has(base) {
+            pending.set(base, browser.Object.{ leaf: base.leaf, group: base.group, hits: 0, ns: 0 })
+        }
+    }
+    require(p.stacks.length + pending.size <= MaxStacks, "GPU profile has too many distinct call stacks")
+    let id = intern(p, name)
+    for base in pending.keys() {
+        let row = pending.get(base)
+        row.detail = id
+        rows.set(base, row)
+        p.stacks.push(row)
+    }
+    p.labels.set(name, rows)
+    for i in first..limit {
+        let page = p.pages[env.Math.floor(i / PassesPerPage)]
+        let slot = i % PassesPerPage
+        page.rows[slot] = rows.get(page.rows[slot])
+    }
+}
+
 func collect(p: browser.Value, data: browser.Value) {
     let env = browser.Global()
     require(data.length == 2 * p.passes, "GPU timestamp count does not match the recorded passes")
@@ -118,6 +160,9 @@ func collect(p: browser.Value, data: browser.Value) {
         }
     }
     require(i == data.length, "GPU profile was discarded during readback")
+    if p.labels.size > 0 {
+        p.stacks = p.stacks.filter(|row: browser.Value| row.hits > 0)
+    }
 }
 
 // Profile values can exceed 32 bits, even in a short capture.
@@ -161,6 +206,9 @@ func profile(p: browser.Value) -> browser.Value {
         // pprof stores the leaf first. Only the leaf owns the pass time.
         let sample = []
         number(sample, 1, row.leaf)
+        if row.detail {
+            number(sample, 1, row.detail)
+        }
         if row.group != p.root {
             number(sample, 1, row.group)
         }
