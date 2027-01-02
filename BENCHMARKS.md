@@ -15,25 +15,39 @@ kuda run bench/flagship -- /abs/path/to/kuda --json
 
 See [bench/flagship/README.md](bench/flagship/README.md) for methodology, pass criteria, and limits. Pass the same compiler binary to both `kuda run` and `-- /abs/path/to/kuda` so the in-process crypto benchmarks match the reported compiler version and digest.
 
-Measured on commit `53e94128` with `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:3e7d0b9f6fb815bf91f2d0e26242e6406d71246eda451f826977f18ed6cb790f`, `17,739,543` bytes), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
+Measured on commit `2d895410` (post-`v0.25.0` Tracks 1–3) with `kuda 0.25.0 (pure-Kuda native compiler, linux/amd64)` (`sha256:dd118f8cea5a6743eb73396af3ba2d44a8a2155b5684a1b4835ef68d00fd86c4`, `17,964,093` bytes), `Linux 6.18.58.1-microsoft-standard-WSL2 x86_64`, `Intel(R) Core(TM) Ultra 9 285` (concurrent background load present):
 
 | # | Workload | Measurement | Artifact / Verification | Status |
 | --- | --- | --- | --- | --- |
-| 1 | Tiny static exe & warm-cache launch | 176.48 us median (141.20–257.64 us, w=3, n=25) | 730 B ELF, 9.25 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
-| 2 | Self-hosted compiler (`kudac/standalone`) | 2312.0 ms compile (single run) | 17739543 B binary (startup `version` OK=true) | PASS |
-| 3 | Sealed streaming LRAT (`examples/lrat`) | 13352 B ELF (< 200 KiB: true) | 21.1 ms build median (n=3), facts 23108 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
-| 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: true (1 inv) | auto 13892 B / scalar 13828 B (parity=true), `kernel.wasm` 12371 B (sections=true, imports=0, exports=4) | PASS |
+| 1 | Tiny static exe & warm-cache launch | 158.60 us median (129.90–305.90 us, w=3, n=25) | 730 B ELF, 7.68 ms build median (n=3), checksum `0x79645822833efea0` | PASS |
+| 2 | Self-hosted compiler (`kudac/standalone`) | 2141.0 ms compile (single run) | 17964093 B binary (startup `version` OK=true) | PASS |
+| 3 | Sealed streaming LRAT (`examples/lrat`) | 17104 B ELF (< 200 KiB: true), 205.46 MB/s (4571048 B in 22.2 ms), peak RSS 4728 KiB, live 65540/262144 clauses | 18.8 ms build median (n=3), facts 28109 B, seal 1789 B, receipt OK=true, valid exit 0, invalid exit 1 | PASS |
+| 4a | Verified bounds (`examples/sci_interval_ad`) | verify PROVED: true (1 inv) | auto 13972 B / scalar 13908 B (parity=true), `kernel.wasm` 12393 B (sections=true, imports=0, exports=4) | PASS |
 | 4b | Verified bounds & builds (`examples/verified_simd`) | verify PROVED: true (2 inv) | auto 2862 B / scalar 2929 B, `simd.wasm` 2824 B (sections=true, imports=0, exports=7) | PASS |
-| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 256.22 MB/s / Open 237.98 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
-| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1627.4 ops/s (78.65 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
-| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 723.47 ops/s / Verify 4719.69 ops/s / derived Sign+Verify 627.31 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
-| 6 | Selena shader (`examples/selena/transport/path.sel`) | 5.5 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
+| 5a | `std.aead` ChaCha20-Poly1305 (16 KiB, n=512) | Seal 292.01 MB/s / Open 287.39 MB/s | round-trip OK=true, checksum `0xcc44a955258a1412` | PASS |
+| 5b | `std.x25519` key exchange (n=128, distinct=128) | 1756.5 ops/s (72.87 ms total) | agreement verified, checksum `0xc6c93de449600d72` | PASS |
+| 5c | `std.mldsa` ML-DSA-65 (n=16) | Sign 782.70 ops/s / Verify 5111.31 ops/s / derived Sign+Verify 678.76 ops/s | checksum `0x8e00c42a1ffbbcbc` | PASS |
+| 6 | Selena shader (`examples/selena/transport/path.sel`) | 4.5 ms compile median (n=3) | 100209 B total (WGSL 32095 B, Metal 34497 B, plan 33617 B, valid=true) | PASS |
 
-Parallel MIR codegen (`--no-cache --time --jobs=<N>`, single run per mode on `kudac/standalone`; all three outputs match `sha256:3e7d0b9f6fb815bf91f2d0e26242e6406d71246eda451f826977f18ed6cb790f`):
+On-demand bundled library checking (`#719`, `--no-cache --time`, median of 3 runs, bit-exact parity; single-function synthetic probes importing one bundled stdlib module and calling one helper, matching the fixture style in `scripts/test_kudac_cache.kd`):
 
-- `--jobs=1`: `codegen=1235ms`, `total=2669ms`
-- `--jobs=4`: `codegen=1096ms`, `total=2499ms` (`workers=4 dispatched=5867 spliced=5728 fallback=139 wall=1020ms`)
-- `--jobs=8`: `codegen=984ms`, `total=2525ms` (`workers=8 dispatched=5867 spliced=5728 fallback=139 wall=855ms`)
+| Target | Reachable / Total lib funcs | Check (before -> after) | Total (before -> after) | Speedup (total) |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic `import std.selena` probe (1 call) | 1 / 1773 (0.06%) | 179 ms -> 32 ms | 191 ms -> 44 ms | **4.3x** |
+| Synthetic `import std.render` probe (1 call) | 1 / 2339 (0.04%) | 220 ms -> 41 ms | 231 ms -> 57 ms | **4.1x** |
+| Synthetic `import std.http` probe (1 call) | 1 / 166 (0.6%) | 12 ms -> 4 ms | 21 ms -> 13 ms | **1.6x** |
+| `kudac/standalone` (`--bundle native.libs`) | 3597 / 4400 (81.8%) | 923 ms -> 1028 ms | 1999 ms -> 2271 ms | 0.88x (BFS overhead at high reachability) |
+
+Multi-OS `.kfc` cache & parallel MIR codegen (`#718`, Linux host, bit-exact parity):
+
+| Target | `.kfc` cold -> warm (1-fn edit) | `--jobs=1` -> `--jobs=4` (self) | Speedup |
+| --- | ---: | ---: | ---: |
+| `linux/amd64` | 32 ms -> 26 ms | 2252 ms -> 2032 ms | **1.11x** |
+| `linux/arm64` | 22 ms -> 19 ms | 2834 ms -> 2302 ms | **1.23x** |
+| `darwin/arm64` | 24 ms -> 22 ms | 2633 ms -> 2436 ms | **1.08x** |
+| `windows/amd64` | fail-closed (no Windows MIR emitter) | fail-closed | exact |
+
+Warm CoW fork server `kuda daemon` (`#720`, Linux amd64, bit-exact parity): `build --no-cache --daemon -o <out> examples/hello_cell.kd` `14.15 ms` cold vs `13.65 ms` warm `--daemon`; `check --daemon kudac` `1234.67 ms` cold vs `1222.05 ms` warm `--daemon`; `check --json --daemon examples/hello_cell.kd` `15.32 ms` cold vs `19.07 ms` warm `--daemon`.
 
 Notes:
 
