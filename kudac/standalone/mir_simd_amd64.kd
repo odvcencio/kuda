@@ -435,6 +435,7 @@ func mirSimdVecOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
 //   s == 11: i64/u64 dot   (exact)    -> mirDone1(i, 0 or 1)
 //   s == 12: f32 dot       (fastMath) -> mirFpDone(i, 0)
 //   s == 13: f64 dot       (fastMath) -> mirFpDone(i, 0)
+//   s == 14: i32 SAD       (exact)    -> mirDone1(i, 0)
 // For s >= 10, the preceding MFill stashed srcB in scratch xmm2; fetch rsi/rdi
 // first (neither touches xmm2) and read xmm2 into rax before touching xmm2/ymm2.
 func mirSimdSumOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
@@ -582,6 +583,62 @@ func mirSimdSumOut(i: usize) uses /io/stderr:wo, /io/stdout:wo {
         let tail1 = pc
         // mov ecx, [rsi]; imul ecx, [rax]; add edx, ecx; add rsi, 4; add rax, 4; dec rdi; jne tail1
         raw(b"\x8b\x0e\x0f\xaf\x08\x01\xca\x48\x83\xc6\x04\x48\x83\xc0\x04\x48\xff\xcf")
+        fix(jump(5), tail1)
+        here(done)
+        mirExtend(0, 2, t)
+        mirDone1(i, 0)
+        return
+    }
+    if s == SadI32 {
+        if cpuAvx2 {
+            // vpxor ymm0, ymm0, ymm0
+            raw(b"\xc5\xfd\xef\xc0")
+            // sub rdi, 8; jb tail8
+            raw(b"\x48\x83\xef\x08")
+            let tail8 = jump(2)
+            let loop8 = pc
+            // vmovdqu ymm1, [rsi]; vpsubd ymm1, ymm1, [rax]; vpabsd ymm1, ymm1; vpaddd ymm0, ymm0, ymm1
+            raw(b"\xc5\xfe\x6f\x0e\xc5\xf5\xfa\x08\xc4\xe2\x7d\x1e\xc9\xc5\xfd\xfe\xc1")
+            // add rsi, 32; add rax, 32; sub rdi, 8; jae loop8
+            raw(b"\x48\x83\xc6\x20\x48\x83\xc0\x20\x48\x83\xef\x08")
+            fix(jump(3), loop8)
+            here(tail8)
+            // vextracti128 xmm1, ymm0, 1; vzeroupper; paddd xmm0, xmm1
+            raw(b"\xc4\xe3\x7d\x39\xc1\x01\xc5\xf8\x77\x66\x0f\xfe\xc1")
+            // pshufd xmm1, xmm0, 0xee; paddd xmm0, xmm1; pshufd xmm1, xmm0, 0x55; paddd xmm0, xmm1
+            raw(b"\x66\x0f\x70\xc8\xee\x66\x0f\xfe\xc1\x66\x0f\x70\xc8\x55\x66\x0f\xfe\xc1")
+            // add rdi, 8
+            raw(b"\x48\x83\xc7\x08")
+        } else {
+            // pxor xmm0, xmm0
+            raw(b"\x66\x0f\xef\xc0")
+            // sub rdi, 4; jb tail4
+            raw(b"\x48\x83\xef\x04")
+            let tail4 = jump(2)
+            let loop4 = pc
+            // movdqu xmm1, [rsi]; movdqu xmm2, [rax]; psubd xmm1, xmm2
+            raw(b"\xf3\x0f\x6f\x0e\xf3\x0f\x6f\x10\x66\x0f\xfa\xca")
+            // movdqa xmm2, xmm1; psrad xmm2, 31; pxor xmm1, xmm2; psubd xmm1, xmm2; paddd xmm0, xmm1
+            raw(b"\x66\x0f\x6f\xd1\x66\x0f\x72\xe2\x1f\x66\x0f\xef\xca\x66\x0f\xfa\xca\x66\x0f\xfe\xc1")
+            // add rsi, 16; add rax, 16; sub rdi, 4; jae loop4
+            raw(b"\x48\x83\xc6\x10\x48\x83\xc0\x10\x48\x83\xef\x04")
+            fix(jump(3), loop4)
+            here(tail4)
+            // pshufd xmm1, xmm0, 0xee; paddd xmm0, xmm1; pshufd xmm1, xmm0, 0x55; paddd xmm0, xmm1
+            raw(b"\x66\x0f\x70\xc8\xee\x66\x0f\xfe\xc1\x66\x0f\x70\xc8\x55\x66\x0f\xfe\xc1")
+            // add rdi, 4
+            raw(b"\x48\x83\xc7\x04")
+        }
+        // movd edx, xmm0 (keeps srcB in rax)
+        raw(b"\x66\x0f\x7e\xc2")
+        // test rdi, rdi; je done
+        raw(b"\x48\x85\xff")
+        let done = jump(4)
+        let tail1 = pc
+        // mov ecx, [rsi]; sub ecx, [rax]; jns +2; neg ecx; add edx, ecx
+        raw(b"\x8b\x0e\x2b\x08\x79\x02\xf7\xd9\x01\xca")
+        // add rsi, 4; add rax, 4; dec rdi; jne tail1
+        raw(b"\x48\x83\xc6\x04\x48\x83\xc0\x04\x48\xff\xcf")
         fix(jump(5), tail1)
         here(done)
         mirExtend(0, 2, t)
@@ -1520,6 +1577,73 @@ func mirStripDisjoint(h: usize, phi: usize, step: usize, limit: usize, plan: &Mi
     return true
 }
 
+// Collect (writeBase, readBase) pairs needing runtime overlap checks for
+// slice-based strip loops (where bases are loop-invariant pointers rather than
+// MGlobal/MFrame). Returns false if any access cannot be safely checked.
+func mirStripAliasPairs(h: usize, phi: usize, step: usize, mut wb: []mut usize, mut rb: []mut usize) -> isize {
+    var writes: [16]usize
+    var wCount: usize
+    var reads: [16]usize
+    var rCount: usize
+    var i = insts[phi].next
+    while i != step {
+        let op = insts[i].op
+        if op == MLoad || op == MStore {
+            guard insts[i].b != 0 && insts[i].n == 0 else {
+                return -1
+            }
+            let base = mirReal(insts[i].a)
+            let br = mirReg[base]
+            guard insts[base].block != h && (br != 0 || mirSpot[base] != 0) && br != 1 && br != 2 else {
+                return -1
+            }
+            if op == MStore {
+                guard wCount < writes.len else {
+                    return -1
+                }
+                writes[wCount] = base
+                wCount += 1
+            } else {
+                guard rCount < reads.len else {
+                    return -1
+                }
+                reads[rCount] = base
+                rCount += 1
+            }
+        }
+        i = insts[i].next
+    }
+    guard wCount > 0 else {
+        return -1
+    }
+    var nPairs: usize
+    for wi in 0..wCount {
+        let w = writes[wi]
+        for ri in 0..rCount {
+            let r = reads[ri]
+            if w == r {
+                continue
+            }
+            var dup = false
+            for k in 0..nPairs {
+                if (wb[k] == w && rb[k] == r) || (wb[k] == r && rb[k] == w) {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                guard nPairs < wb.len else {
+                    return -1
+                }
+                wb[nPairs] = w
+                rb[nPairs] = r
+                nPairs += 1
+            }
+        }
+    }
+    return nPairs as isize
+}
+
 // Emit a strip-mined vector loop before the scalar epilogue of block h.
 // Sets mirPC[h] to the scalar loop entry so the back edge stays scalar.
 func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usize, back: usize) uses /io/stderr:wo, /io/stdout:wo {
@@ -1536,8 +1660,14 @@ func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usi
     guard mirPackedBody(h, phi, step, 0, &mut plan) else {
         return
     }
-    guard mirStripDisjoint(h, phi, step, limit, &plan) else {
-        return
+    var aliasW: [16]usize
+    var aliasR: [16]usize
+    var aliasCount: isize = 0
+    if !mirStripDisjoint(h, phi, step, limit, &plan) {
+        aliasCount = mirStripAliasPairs(h, phi, step, aliasW[..], aliasR[..])
+        guard aliasCount >= 0 else {
+            return
+        }
     }
     // Emit loop-invariant MAddr instructions once before the vector loop.
     var i = insts[phi].next
@@ -1546,6 +1676,56 @@ func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usi
             mirOne(i, 0)
         }
         i = insts[i].next
+    }
+    var aliasJumps: [33]usize
+    var jumpCount: usize
+    if aliasCount > 0 {
+        let lr = mirReg[limit]
+        guard lr != 1 && lr != 2 else {
+            return
+        }
+        // Preserve live rsi (reg 7) and rdx (reg 3) in scratch xmm0/xmm1;
+        // pair checks only modify rax, rcx, rdx, and xmm2.
+        raw(b"\x66\x48\x0f\x6e\xc6\x66\x48\x0f\x6e\xca") // movq xmm0, rsi; movq xmm1, rdx
+        if lr == 7 {
+            raw(b"\x66\x48\x0f\x7e\xc2") // movq rdx, xmm0
+        } else if lr == 3 {
+            raw(b"\x66\x48\x0f\x7e\xca") // movq rdx, xmm1
+        } else {
+            mirFetch(2, limit) // rdx = limit
+        }
+        arith(7, 2, constant(0x0fffffff), true) // guard limit <= 2^28-1
+        aliasJumps[jumpCount] = jump(3) // jae toScalar
+        jumpCount += 1
+        shift(4, 2, plan.scale, true) // rdx = limit * stride
+        for pi in 0..(aliasCount as usize) {
+            let wr = mirReg[aliasW[pi]]
+            if wr == 7 {
+                raw(b"\x66\x48\x0f\x7e\xc0") // movq rax, xmm0
+            } else if wr == 3 {
+                raw(b"\x66\x48\x0f\x7e\xc8") // movq rax, xmm1
+            } else {
+                mirFetch(0, aliasW[pi])
+            }
+            let rr = mirReg[aliasR[pi]]
+            if rr == 7 {
+                raw(b"\x66\x48\x0f\x7e\xc1") // movq rcx, xmm0
+            } else if rr == 3 {
+                raw(b"\x66\x48\x0f\x7e\xc9") // movq rcx, xmm1
+            } else {
+                mirFetch(1, aliasR[pi])
+            }
+            // unsigned distance checks: (w - r) < range || (r - w) < range => overlap
+            raw(b"\x66\x48\x0f\x6e\xd0") // movq xmm2, rax (save w)
+            raw(b"\x48\x29\xc8\x48\x39\xd0") // sub rax, rcx; cmp rax, rdx
+            aliasJumps[jumpCount] = jump(2) // jb toScalar
+            jumpCount += 1
+            raw(b"\x66\x48\x0f\x7e\xd0") // movq rax, xmm2 (restore w)
+            raw(b"\x48\x29\xc1\x48\x39\xd1") // sub rcx, rax; cmp rcx, rdx
+            aliasJumps[jumpCount] = jump(2) // jb toScalar
+            jumpCount += 1
+        }
+        raw(b"\x66\x48\x0f\x7e\xc6\x66\x48\x0f\x7e\xca") // movq rsi, xmm0; movq rdx, xmm1
     }
     let exit = mirLanding(insts[end].s)
     label()
@@ -1577,6 +1757,18 @@ func mirStripMinedLoop(h: usize, phi: usize, step: usize, limit: usize, end: usi
     let pEnd = mirRegister(phi, 1)
     arith(7, 0, inRegister(pEnd), true) // cmp rax, pEnd
     mirLeap(4, exit) // je exit
+    let toScalarSkip = if aliasCount > 0 {
+        jump(0)
+    } else {
+        0usize
+    }
+    for ji in 0..jumpCount {
+        here(aliasJumps[ji])
+    }
+    if aliasCount > 0 {
+        raw(b"\x66\x48\x0f\x7e\xc6\x66\x48\x0f\x7e\xca") // movq rsi, xmm0; movq rdx, xmm1
+        here(toScalarSkip)
+    }
     label()
     mirPC[h] = pc
     checkTally.loops += 1
