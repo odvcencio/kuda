@@ -1,0 +1,242 @@
+// WebGPU pass durations for kuda pprof top. Query pages stay on the
+// device until the caller has submitted the last observed encoder.
+pkg pprof
+
+import x.browser
+
+const (
+    PassesPerPage = 1024
+    MaxPages = 512
+    MaxFunctions = 4096
+    MaxStacks = 4096
+)
+
+func require(ok: browser.Value, why: str) {
+    if !ok {
+        browser.Throw(browser.New(browser.Global().Error, why))
+    }
+}
+
+func intern(p: browser.Value, name: str) -> f64 {
+    let found = p.index.get(name)
+    if found {
+        return found
+    }
+    require(p.names.length < MaxFunctions, "GPU profile has too many distinct names")
+    require(browser.Type(name) == "string" && name.length > 0 && name.length <= 256, "GPU profile names need 1 to 256 characters")
+    let id = p.names.push(name)
+    p.index.set(name, id)
+    return id
+}
+
+@export("create")
+func create(device: browser.Value, name: str) -> browser.Value {
+    let env = browser.Global()
+    require(device.features.has("timestamp-query"), "GPU profiles require timestamp-query on the device")
+    require(browser.Type(env.CompressionStream) == "function", "GPU profiles require gzip compression")
+    let p = browser.Object.{ device: device, pages: [], names: [], index: browser.New(env.Map), scopes: browser.New(env.Map), stacks: [], encoders: browser.New(env.WeakSet), closed: false, skipped: 0, passes: 0, total: 0 }
+    p.root = intern(p, name)
+    return p
+}
+
+func stack(p: browser.Value, scope: browser.Value, name: str) -> browser.Value {
+    let known = scope.rows.get(name)
+    if known {
+        return known
+    }
+    require(p.stacks.length < MaxStacks, "GPU profile has too many distinct call stacks")
+    let row = browser.Object.{ leaf: intern(p, name), group: scope.id, hits: 0, ns: 0 }
+    p.stacks.push(row)
+    scope.rows.set(name, row)
+    return row
+}
+
+func stamp(p: browser.Value, scope: browser.Value, kind: str, descriptor: browser.Value) -> browser.Value {
+    require(!p.closed, "GPU profile is closed")
+    let env = browser.Global()
+    let desc = descriptor ?? browser.Object.{  }
+    if desc.timestampWrites {
+        p.skipped += 1
+        return desc
+    }
+    let name = if desc.label {
+        kind + "." + desc.label
+    } else {
+        kind
+    }
+    let row = stack(p, scope, name)
+    let slot = p.passes % PassesPerPage
+    if slot == 0 {
+        require(p.pages.length < MaxPages, "GPU profile is full")
+        let set = p.device.createQuerySet(browser.Object.{ type: "timestamp", count: PassesPerPage * 2 })
+        p.pages.push(browser.Object.{ set: set, rows: [] })
+    }
+    let page = p.pages[p.pages.length - 1]
+    page.rows.push(row)
+    p.passes += 1
+    let result = env.Object.assign(browser.Object.{  }, desc)
+    result.timestampWrites = browser.Object.{ querySet: page.set, beginningOfPassWriteIndex: 2 * slot, endOfPassWriteIndex: 2 * slot + 1 }
+    return result
+}
+
+// Attach once to a fresh command encoder. The device, pass descriptors
+// and timestamps owned by other instruments stay untouched.
+@export("observe")
+func observe(p: browser.Value, encoder: browser.Value, group: str) {
+    require(!p.closed && !p.encoders.has(encoder), "GPU profile needs a fresh encoder")
+    var scope = p.scopes.get(group)
+    if !scope {
+        scope = browser.Object.{ id: if group == "" {
+            p.root
+        } else {
+            intern(p, group)
+        }, rows: browser.New(browser.Global().Map) }
+        p.scopes.set(group, scope)
+    }
+    p.encoders.add(encoder)
+    let render = encoder.beginRenderPass
+    let compute = encoder.beginComputePass
+    encoder.beginRenderPass = |desc: browser.Value| render.call(encoder, stamp(p, scope, "render", desc))
+    encoder.beginComputePass = |desc: browser.Value| compute.call(encoder, stamp(p, scope, "compute", desc))
+}
+
+func collect(p: browser.Value, data: browser.Value) {
+    let env = browser.Global()
+    require(data.length == 2 * p.passes, "GPU timestamp count does not match the recorded passes")
+    var i = 0
+    for page in p.pages {
+        for row in page.rows {
+            let start = data[i]
+            let end = data[i + 1]
+            require(start > 0 && end >= start, "GPU timestamp is missing or reversed")
+            let ns = env.Number(end - start)
+            require(env.Number.isSafeInteger(p.total + ns), "GPU profile duration is out of range")
+            row.ns += ns
+            row.hits += 1
+            p.total += ns
+            i += 2
+        }
+    }
+    require(i == data.length, "GPU profile was discarded during readback")
+}
+
+// Profile values can exceed 32 bits, even in a short capture.
+func varint(out: browser.Value, value: f64) {
+    var n = value
+    while n >= 128 {
+        out.push(128 + n % 128)
+        n = browser.Global().Math.floor(n / 128)
+    }
+    out.push(n)
+}
+
+func number(out: browser.Value, field: f64, n: f64) {
+    varint(out, field * 8)
+    varint(out, n)
+}
+
+func bytes(out: browser.Value, field: f64, data: browser.Value) {
+    varint(out, field * 8 + 2)
+    varint(out, data.length)
+    for b in data {
+        out.push(b)
+    }
+}
+
+func pair(a: f64, b: f64) -> browser.Value {
+    let out = []
+    number(out, 1, a)
+    number(out, 2, b)
+    return out
+}
+
+func profile(p: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let out = []
+    let strings = ["", "samples", "count", "gpu", "nanoseconds"]
+    bytes(out, 1, pair(1, 2))
+    bytes(out, 1, pair(3, 4))
+    number(out, 14, 3)
+    for row in p.stacks {
+        // pprof stores the leaf first. Only the leaf owns the pass time.
+        let sample = []
+        number(sample, 1, row.leaf)
+        if row.group != p.root {
+            number(sample, 1, row.group)
+        }
+        number(sample, 1, p.root)
+        number(sample, 2, row.hits)
+        number(sample, 2, row.ns)
+        bytes(out, 2, sample)
+    }
+    for i in 0..p.names.length {
+        let id = i + 1
+        let name = strings.length
+        strings.push(p.names[i])
+        let line = []
+        number(line, 1, id)
+        let loc = []
+        number(loc, 1, id)
+        bytes(loc, 4, line)
+        bytes(out, 4, loc)
+        let fn = pair(id, name)
+        number(fn, 3, name)
+        bytes(out, 5, fn)
+    }
+    let text = browser.New(env.TextEncoder)
+    for s in strings {
+        bytes(out, 6, text.encode(s))
+    }
+    return browser.New(env.Uint8Array, out)
+}
+
+@export("destroy")
+func destroy(p: browser.Value) {
+    p.closed = true
+    for page in p.pages {
+        page.set.destroy()
+    }
+    p.pages.length = 0
+}
+
+func resolve(p: browser.Value) -> browser.Value {
+    let env = browser.Global()
+    let d = p.device
+    require(p.passes > 0, "GPU profile contains no measured passes")
+    let size = p.passes * 16
+    let u = env.GPUBufferUsage
+    p.resolved = d.createBuffer(browser.Object.{ size: size, usage: u.QUERY_RESOLVE + u.COPY_SRC })
+    p.read = d.createBuffer(browser.Object.{ size: size, usage: u.MAP_READ + u.COPY_DST })
+    let enc = d.createCommandEncoder()
+    var offset = 0
+    for page in p.pages {
+        enc.resolveQuerySet(page.set, 0, page.rows.length * 2, p.resolved, offset)
+        offset += page.rows.length * 16
+    }
+    enc.copyBufferToBuffer(p.resolved, 0, p.read, 0, size)
+    d.queue.submit([enc.finish()])
+    browser.Await(p.read.mapAsync(env.GPUMapMode.READ))
+    collect(p, browser.New(env.BigUint64Array, p.read.getMappedRange()))
+    p.read.unmap()
+    let source = browser.New(env.Blob, [profile(p)])
+    let stream = source.stream().pipeThrough(browser.New(env.CompressionStream, "gzip"))
+    let blob = browser.Await(browser.New(env.Response, stream).blob())
+    return browser.Object.{ blob: blob, passes: p.passes, skipped: p.skipped, gpuNs: p.total, stacks: p.stacks.length }
+}
+
+// Submit every observed encoder before calling finish. A profile with a
+// missing pass would silently understate the measured GPU time.
+@export("finish")
+func finish(p: browser.Value) -> browser.Value {
+    require(!p.closed, "GPU profile is closed")
+    p.closed = true
+    return browser.Await(resolve(p).finally(|| {
+        if p.read {
+            p.read.destroy()
+        }
+        if p.resolved {
+            p.resolved.destroy()
+        }
+        destroy(p)
+    }))
+}

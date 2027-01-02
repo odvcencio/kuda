@@ -1,14 +1,15 @@
 # Find out what a program costs
 
-Kuda has three tools for this. Each answers another question:
+Choose the measurement that answers your question.
 
 | Question | Tool | Runs the program |
 | --- | --- | --- |
-| Where does the time go? | `kuda build --pprof` | yes |
+| Where does the CPU spend time? | `kuda build --pprof` | yes |
+| Which WebGPU passes take the most time? | `std.gpu.pprof` | yes |
 | How often does each part run? | `kuda build --instrument=counts` | yes |
 | What do the functions need: code, stack, checks, system calls? | `kuda facts` | no |
 
-The examples on this page use this program, saved as `work.kd`:
+The CPU examples on this page use this program, saved as `work.kd`:
 
 ```kuda
 pkg main
@@ -30,7 +31,7 @@ func main() uses /io/stdout:wo {
 }
 ```
 
-## See where the time goes
+## Profile the CPU
 
 1. Build with `--pprof`, then run with `--cpuprofile`:
 
@@ -39,11 +40,11 @@ func main() uses /io/stdout:wo {
    ./work --cpuprofile=cpu.pb.gz
    ```
 
-2. Open the profile. It is in the pprof format, which `go tool pprof` and other viewers read. The viewer is not a part of Kuda.
+2. Read the profile with Kuda’s built-in viewer.
 
    ```sh
-   go tool pprof -top cpu.pb.gz
-   go tool pprof -list Mix cpu.pb.gz
+   kuda pprof top cpu.pb.gz
+   kuda pprof top --cum cpu.pb.gz
    ```
 
    ```text
@@ -52,7 +53,7 @@ func main() uses /io/stdout:wo {
             0     0%   100%      700ms   100%  main.main
    ```
 
-`flat` is time in the function itself, `cum` is time in the function and everything it calls. `-list` shows the time for each source line, so start it in the folder of the source. `go tool pprof -http=localhost:8080 cpu.pb.gz` shows the profile in a browser; its graphs can need Graphviz. `go tool pprof -top -diff_base before.pb.gz after.pb.gz` compares two profiles.
+`flat` gives the time in the function itself. `cum` includes its callees. Use `kuda pprof top --json cpu.pb.gz` for exact counts and durations.
 
 For a short look, one command builds and runs: `kuda run --cpuprofile=cpu.pb.gz work.kd`.
 
@@ -66,6 +67,46 @@ Good to know:
 - `os.argv` still contains the `--cpuprofile` argument.
 - Without the argument, a program built with `--pprof` writes to the path in the variable `KUDA_CPUPROFILE`: `KUDA_CPUPROFILE=cpu.pb.gz ./work`. This is for a program that another one starts. The programs that it starts get the variable too, so two of them can write the same file. A program built without `--pprof` does not read it.
 - `--pprof` does not go together with `--tape` (`KD3402`) or `--instrument=counts`. If `--instrument=counts` comes second, the build does not say so: you get a program that counts and writes no profile.
+
+## Profile WebGPU render and compute passes
+
+Request `timestamp-query` when you create the WebGPU device. Check `adapter.features.has("timestamp-query")` first. If it returns false, keep drawing without profiling. The browser also needs `CompressionStream` for gzip.
+
+Pass your drawing function to `capture`. It records commands on the supplied encoder and leaves submission to the caller. Give each pass a stable `label`, such as `"opaque"` or `"lighting"`.
+
+```kuda
+pkg sample
+
+import x.browser
+import std.gpu.pprof as gpu
+
+@export("capture")
+func capture(device: browser.Value, draw: browser.Value) -> browser.Value {
+    let p = gpu.create(device, "Harbor")
+    let enc = device.createCommandEncoder()
+    gpu.observe(p, enc, "Arrival")
+    draw(enc)
+    device.queue.submit([enc.finish()])
+    return browser.Await(gpu.finish(p))
+}
+```
+
+Save `result.blob` as `harbor.pb.gz`. For example, set a download link’s `href` to `browser.Global().URL.createObjectURL(result.blob)` and its `download` to the filename. Revoke the URL when you remove the link.
+
+```sh
+kuda pprof top harbor.pb.gz
+kuda pprof top --cum harbor.pb.gz
+kuda pprof top --focus Arrival harbor.pb.gz
+kuda pprof top --json harbor.pb.gz
+```
+
+The first command ranks passes by the sum of their GPU durations. A render pass labeled `opaque` appears as `render.opaque`. The `passes` column counts executions, including any too short for the timer to distinguish from zero. The cumulative view also shows the group `Arrival` and the whole capture `Harbor`. Use `--focus` with an exact frame name to include only stacks containing it. Percentages then refer to that selection. JSON reports nanoseconds and execution counts.
+
+The profile excludes CPU work, copies outside passes, waits before submission and display time. GPU work can overlap. The sum of the pass durations can differ from elapsed time.
+
+For a longer capture, call `gpu.observe` once per fresh encoder and reuse the profile. Use a shot or phase name as the group, or `""` to omit it. Submit all observed encoders before calling `gpu.finish` once. It reads the queries together and releases them. Call `gpu.destroy(p)` if you abandon the capture.
+
+Existing `timestampWrites` stay with their owner. The result reports those passes in `skipped` and the recorded ones in `passes`, with their total in `gpuNs`. Capture up to 524,288 passes, 4,096 distinct names and 4,096 distinct stacks. A missing or reversed timestamp fails the capture. Use a separate run for frame pacing because extra timestamps can affect performance.
 
 ## Count calls and loops
 

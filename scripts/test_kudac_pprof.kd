@@ -1,6 +1,6 @@
 #!/usr/bin/env -S kuda run
 
-// End-to-end verification for native Go-style CPU profiling (--pprof / --instrument=pprof).
+// Verify native CPU sampling and WebGPU pass profiles.
 // Usage: test_kudac_pprof path-to-compiler [path-to-baseline-compiler]
 var pool: [262144]u8
 
@@ -163,7 +163,7 @@ func inspectProfile(size: usize, deep: bool) -> !usize {
     let cpu = valueType(&mut top, 1)?
     var stacks = top
     while atField(top, 2) {
-        let ignored = message(&mut top, 2)?
+        let _ = message(&mut top, 2)?
     }
     stacks.end = top.pos
     var mapping = message(&mut top, 3)?
@@ -208,7 +208,7 @@ func inspectProfile(size: usize, deep: bool) -> !usize {
         let system = value(&mut fn, 3)?
         let file = value(&mut fn, 4)?
         if fn.pos < fn.end {
-            let start = value(&mut fn, 5)?
+            let _ = value(&mut fn, 5)?
         }
         count += 1
         if id != count || id >= funcs.len || name != system || fn.pos != fn.end {
@@ -226,7 +226,7 @@ func inspectProfile(size: usize, deep: bool) -> !usize {
         strings[n] = output[s.pos..s.end].as_str()
         n += 1
     }
-    let started = value(&mut top, 9)?
+    let _ = value(&mut top, 9)?
     let duration = value(&mut top, 10)?
     let clock = valueType(&mut top, 11)?
     let period = value(&mut top, 12)?
@@ -342,7 +342,141 @@ func expectReject(label: str, args: []str, must: str) -> bool uses /proc:exec, /
     return true
 }
 
+// This fixture exercises the browser backend without a GPU. Two pages
+// include an 11 ns span above the largest exact floating-point integer.
+func checkGpu() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    let source = """
+        pkg passes
+
+        import x.browser
+        import std.gpu.pprof as gpu
+
+        func check(ok: browser.Value) {
+            if !ok {
+                browser.Throw(browser.New(browser.Global().Error, "Invalid GPU profile"))
+            }
+        }
+
+        func capture() {
+            let env = browser.Global()
+            env.GPUBufferUsage = browser.Object.{ QUERY_RESOLVE: 1, COPY_SRC: 2, MAP_READ: 4, COPY_DST: 8 }
+            env.GPUMapMode = browser.Object.{ READ: 1 }
+            let d = browser.Object.{ features: browser.New(env.Set, ["timestamp-query"]), freed: 0, resolved: 0 }
+            let stamps = browser.New(env.BigUint64Array, 2052)
+            let begin = env.BigInt("9007199254740993")
+            d.createQuerySet = |desc: browser.Value| {
+                check(desc.type == "timestamp" && desc.count == 2048)
+                return browser.Object.{ destroy: || { d.freed += 1 } }
+            }
+            d.createBuffer = |desc: browser.Value| browser.Object.{ mapAsync: || env.Promise.resolve(), getMappedRange: || stamps.buffer.slice(0, desc.size), unmap: || {}, destroy: || { d.freed += 1 } }
+            d.createCommandEncoder = || browser.Object.{ resolveQuerySet: |set: browser.Value, first: f64, n: f64, dst: browser.Value, offset: f64| {
+                check(first == 0 && offset == d.resolved * 8)
+                d.resolved += n
+            }, copyBufferToBuffer: || {}, finish: || null }
+            d.queue = browser.Object.{ submit: || {} }
+            let store = |desc: browser.Value| desc.timestampWrites
+            let one = browser.Object.{ beginRenderPass: store, beginComputePass: store }
+            let two = browser.Object.{ beginRenderPass: store, beginComputePass: store }
+            let p = gpu.create(d, "Demo")
+            gpu.observe(p, one, "Entry")
+            gpu.observe(p, two, "Exit")
+            let pass = browser.Object.{ label: "opaque" }
+            for i in 0..1024 {
+                let mark = one.beginRenderPass(pass)
+                check(mark.beginningOfPassWriteIndex == i * 2 && mark.endOfPassWriteIndex == i * 2 + 1 && !pass.timestampWrites)
+                stamps[2 * i] = begin
+                stamps[2 * i + 1] = begin + env.BigInt(5000000)
+            }
+            let own = browser.Object.{  }
+            check(two.beginComputePass(browser.Object.{ timestampWrites: own }) == own)
+            check(two.beginComputePass().beginningOfPassWriteIndex == 0)
+            stamps[2048] = begin
+            stamps[2049] = begin + env.BigInt(11)
+            check(two.beginComputePass(browser.Object.{ label: "short" }).beginningOfPassWriteIndex == 2)
+            stamps[2050] = begin
+            stamps[2051] = begin
+            let result = browser.Await(gpu.finish(p))
+            check(d.freed == 4 && d.resolved == 2052 && result.skipped == 1 && result.passes == 1026)
+            check(result.gpuNs == 5120000011 && result.stacks == 3)
+            let bad = gpu.create(d, "Invalid")
+            let invalid = browser.Object.{ beginRenderPass: store, beginComputePass: store }
+            gpu.observe(bad, invalid, "")
+            invalid.beginComputePass()
+            stamps[1] = env.BigInt(1)
+            d.resolved = 0
+            let rejected = browser.Await(browser.TryAsync(|unused: browser.Value| {
+                browser.Await(gpu.finish(bad))
+                return false
+            }, |error: browser.Value| error.message == "GPU timestamp is missing or reversed"))
+            check(rejected && d.freed == 7)
+            env.process.stdout.write(browser.New(env.Uint8Array, browser.Await(result.blob.arrayBuffer())))
+        }
+
+        func main() {
+            if browser.Type(browser.Global().CompressionStream) != "function" {
+                browser.Global().process.exit(77)
+            }
+            capture()
+        }
+        """
+    let src = path("passes.kd")
+    let script = path("passes.mjs")
+    let profile = path("passes.pb.gz")
+    let build = ["build", "--target=browser", "--compact", src, script]
+    if !save(src, source.bytes()) || run(compiler, build[..]) != 0 {
+        eprintln("FAIL building std.gpu.pprof fixture [{}]", text())
+        return false
+    }
+    let probe = ["node", "--version"]
+    if run("/usr/bin/env", probe[..]) != 0 {
+        println("SKIP GPU profile runtime check without a browser module runner")
+        return true
+    }
+    let execute = ["node", script]
+    let status = run("/usr/bin/env", execute[..])
+    if status == 77 {
+        println("SKIP GPU profile runtime check without CompressionStream")
+        return true
+    }
+    if status != 0 || !save(profile, output[0..outputSize]) || !hasMagicGzip(profile) {
+        eprintln("FAIL collecting GPU passes (status {})", status)
+        return false
+    }
+    let show = ["pprof", "top", "--json", "--cum", profile]
+    if run(compiler, show[..]) != 0 {
+        eprintln("FAIL reading GPU passes [{}]", text())
+        return false
+    }
+    let fields = ["\"type\":\"gpu\",\"unit\":\"nanoseconds\"", "\"total\":5120000011,\"total_samples\":1026", "\"flat\":5120000000,\"flat_samples\":1024", "\"cum\":11,\"cum_samples\":2", "\"function\":\"render.opaque\"", "\"function\":\"compute.short\"", "\"function\":\"Entry\"", "\"function\":\"Exit\"", "\"truncated\":false"]
+    for field in fields {
+        if !str.contains(text(), field) {
+            eprintln("FAIL GPU profile is missing {} [{}]", field, text())
+            return false
+        }
+    }
+    let focus = ["pprof", "top", "--json", "--focus", "Exit", profile]
+    if run(compiler, focus[..]) != 0 || !str.contains(text(), "\"total\":11,\"total_samples\":2") || str.contains(text(), "render.opaque") {
+        eprintln("FAIL filtering a shot [{}]", text())
+        return false
+    }
+    let short = ["pprof", "top", "--focus", "compute.short", profile]
+    if run(compiler, short[..]) != 0 || !str.contains(text(), "0ns (1 pass)") || !str.contains(text(), "passes  function") {
+        eprintln("FAIL pass below timestamp resolution [{}]", text())
+        return false
+    }
+    let absent = ["pprof", "top", "--focus", "Other", profile]
+    if run(compiler, absent[..]) != 2 || !str.contains(text(), "no sample contains") {
+        eprintln("FAIL missing profile frame [{}]", text())
+        return false
+    }
+    println("PASS browser GPU passes and kuda pprof top")
+    return true
+}
+
 func suite() -> bool uses /proc:exec, /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    if !checkGpu() {
+        return false
+    }
     let hotSrc = "pkg main\n\nfunc innerBurn(n: u64) -> u64 {\n    var acc: u64 = 1\n    var i: u64 = 0\n    while i < n {\n        acc = (acc * 6364136223846793005 + 1442695040888963407) ^ i\n        i += 1\n    }\n    return acc\n}\n\nfunc midCaller(rounds: u64) -> u64 {\n    var total: u64 = 0\n    var r: u64 = 0\n    while r < rounds {\n        total ^= innerBurn(5000000)\n        r += 1\n    }\n    return total\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    let v = midCaller(12)\n    println(\"res={}\", v)\n    return 0\n}\n"
     let rtSrc = "pkg main\n\n@realtime(max_stack = 4KiB, alloc = 0)\nfunc tick(x: u64) -> u64 {\n    return x + 1\n}\n\nfunc main() -> i32 {\n    if tick(1) == 2 { return 0 }\n    return 1\n}\n"
     let deepSrc = "pkg main\n\nfunc deepBurn(n: u64) -> u64 {\n    var acc: u64 = 1\n    var i: u64 = 0\n    while i < n {\n        acc = (acc * 6364136223846793005 + 1442695040888963407) ^ i\n        i += 1\n    }\n    return acc\n}\n\nfunc recurse(depth: u64, n: u64) -> u64 {\n    if depth == 0 {\n        return deepBurn(n)\n    }\n    return recurse(depth - 1, n) ^ depth\n}\n\nfunc main() -> i32 uses /io/stdout:wo {\n    var v: u64 = 0\n    var r: u64 = 0\n    while r < 8 {\n        v ^= recurse(80, 5000000)\n        r += 1\n    }\n    println(\"res={}\", v)\n    return 0\n}\n"
